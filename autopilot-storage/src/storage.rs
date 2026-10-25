@@ -1,0 +1,245 @@
+use std::str::FromStr;
+
+use autopilot_common::{
+    NewTask, ParseTaskStatusError, Project, StorageConfig, Task, TaskFilter, TaskStatus, TaskUpdate,
+};
+use chrono::{DateTime, Utc};
+use sqlx::error::ErrorKind;
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+
+const SCHEMA: [&str; 3] = [
+    "CREATE TABLE IF NOT EXISTS projects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT,
+        created_at INTEGER NOT NULL
+    )",
+    "CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES projects(id),
+        name TEXT,
+        status TEXT NOT NULL,
+        stage TEXT,
+        metadata JSONB,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )",
+    "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
+];
+
+macro_rules! task_columns {
+    () => {
+        "id, project_id, name, status, stage, json(metadata) AS metadata, created_at, updated_at"
+    };
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StorageError {
+    #[error("failed to open database '{url}'")]
+    Open {
+        url: String,
+        #[source]
+        source: sqlx::Error,
+    },
+    #[error("task {0} not found")]
+    TaskNotFound(i64),
+    #[error("project {0} not found")]
+    ProjectNotFound(i64),
+    #[error("stored task has an invalid status")]
+    InvalidStatus(#[from] ParseTaskStatusError),
+    #[error("stored task metadata is not valid JSON")]
+    InvalidMetadata(#[from] serde_json::Error),
+    #[error("stored timestamp {0} is out of range")]
+    InvalidTimestamp(i64),
+    #[error(transparent)]
+    Database(#[from] sqlx::Error),
+}
+
+pub struct Storage {
+    pool: SqlitePool,
+}
+
+impl Storage {
+    pub async fn connect(config: &StorageConfig) -> Result<Self, StorageError> {
+        let open_error = |source| StorageError::Open {
+            url: config.url.clone(),
+            source,
+        };
+
+        let options = SqliteConnectOptions::from_str(&config.url)
+            .map_err(open_error)?
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(config.max_connections.get())
+            .connect_with(options)
+            .await
+            .map_err(open_error)?;
+
+        let storage = Self { pool };
+        storage.create_schema().await.map_err(open_error)?;
+        Ok(storage)
+    }
+
+    async fn create_schema(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        for statement in SCHEMA {
+            sqlx::query(statement).execute(&mut *tx).await?;
+        }
+        tx.commit().await
+    }
+
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+
+    pub async fn create_project(&self, name: Option<&str>) -> Result<Project, StorageError> {
+        let (id, name, created_at) = sqlx::query_as(
+            "INSERT INTO projects (name, created_at) VALUES (?, ?)
+             RETURNING id, name, created_at",
+        )
+        .bind(name)
+        .bind(now())
+        .fetch_one(&self.pool)
+        .await?;
+
+        Ok(Project {
+            id,
+            name,
+            created_at: timestamp(created_at)?,
+        })
+    }
+
+    pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
+        let now = now();
+        let row: TaskRow = sqlx::query_as(concat!(
+            "INSERT INTO tasks (project_id, name, status, stage, metadata, created_at, updated_at)
+             VALUES (?, ?, ?, ?, jsonb(?), ?, ?)
+             RETURNING ",
+            task_columns!()
+        ))
+        .bind(task.project_id)
+        .bind(task.name)
+        .bind(task.status.unwrap_or_default().as_str())
+        .bind(task.stage)
+        .bind(task.metadata.map(|metadata| metadata.to_string()))
+        .bind(now)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|err| project_error(err, task.project_id))?;
+
+        row.try_into()
+    }
+
+    pub async fn get_tasks(&self, filter: TaskFilter) -> Result<Vec<Task>, StorageError> {
+        let rows: Vec<TaskRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            task_columns!(),
+            " FROM tasks
+             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR id = ?2)
+             ORDER BY id"
+        ))
+        .bind(filter.project_id)
+        .bind(filter.id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(Task::try_from).collect()
+    }
+
+    pub async fn update_task(&self, update: TaskUpdate) -> Result<Task, StorageError> {
+        let id = update.id;
+        if update.is_empty() {
+            let filter = TaskFilter {
+                id: Some(id),
+                ..TaskFilter::default()
+            };
+            return self
+                .get_tasks(filter)
+                .await?
+                .pop()
+                .ok_or(StorageError::TaskNotFound(id));
+        }
+
+        let project_id = update.project_id;
+        let row: Option<TaskRow> = sqlx::query_as(concat!(
+            "UPDATE tasks SET
+                project_id = COALESCE(?1, project_id),
+                name = COALESCE(?2, name),
+                stage = COALESCE(?3, stage),
+                status = COALESCE(?4, status),
+                metadata = COALESCE(jsonb(?5), metadata),
+                updated_at = ?6
+             WHERE id = ?7
+             RETURNING ",
+            task_columns!()
+        ))
+        .bind(project_id)
+        .bind(update.name)
+        .bind(update.stage)
+        .bind(update.status.map(TaskStatus::as_str))
+        .bind(update.metadata.map(|metadata| metadata.to_string()))
+        .bind(now())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|err| match project_id {
+            Some(project_id) => project_error(err, project_id),
+            None => err.into(),
+        })?;
+
+        row.ok_or(StorageError::TaskNotFound(id))?.try_into()
+    }
+}
+
+fn project_error(err: sqlx::Error, project_id: i64) -> StorageError {
+    let is_fk_violation = err
+        .as_database_error()
+        .is_some_and(|db_err| matches!(db_err.kind(), ErrorKind::ForeignKeyViolation));
+    if is_fk_violation {
+        StorageError::ProjectNotFound(project_id)
+    } else {
+        err.into()
+    }
+}
+
+fn now() -> i64 {
+    Utc::now().timestamp()
+}
+
+fn timestamp(seconds: i64) -> Result<DateTime<Utc>, StorageError> {
+    DateTime::from_timestamp(seconds, 0).ok_or(StorageError::InvalidTimestamp(seconds))
+}
+
+#[derive(sqlx::FromRow)]
+struct TaskRow {
+    id: i64,
+    project_id: i64,
+    name: Option<String>,
+    status: String,
+    stage: Option<String>,
+    metadata: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+}
+
+impl TryFrom<TaskRow> for Task {
+    type Error = StorageError;
+
+    fn try_from(row: TaskRow) -> Result<Self, Self::Error> {
+        Ok(Task {
+            id: row.id,
+            project_id: row.project_id,
+            name: row.name,
+            status: row.status.parse()?,
+            stage: row.stage,
+            metadata: row
+                .metadata
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
+            created_at: timestamp(row.created_at)?,
+            updated_at: timestamp(row.updated_at)?,
+        })
+    }
+}

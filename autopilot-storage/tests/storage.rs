@@ -1,0 +1,381 @@
+use autopilot_common::{NewTask, StorageConfig, Task, TaskFilter, TaskStatus, TaskUpdate};
+use autopilot_storage::{Storage, StorageError};
+use chrono::{DateTime, Utc};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+struct Fixture {
+    storage: Storage,
+    config: StorageConfig,
+    _dir: TempDir,
+}
+
+async fn fixture() -> Fixture {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("test.db").display()),
+        ..StorageConfig::default()
+    };
+    let storage = Storage::connect(&config).await.unwrap();
+    Fixture {
+        storage,
+        config,
+        _dir: dir,
+    }
+}
+
+fn assert_recent(at: DateTime<Utc>) {
+    assert!((Utc::now() - at).num_seconds().abs() <= 5, "{at}");
+    assert_eq!(at.timestamp_subsec_nanos(), 0, "{at}");
+}
+
+fn new_task(project_id: i64) -> NewTask {
+    NewTask {
+        project_id,
+        ..NewTask::default()
+    }
+}
+
+fn update(id: i64) -> TaskUpdate {
+    TaskUpdate {
+        id,
+        ..TaskUpdate::default()
+    }
+}
+
+async fn all_tasks(storage: &Storage) -> Vec<Task> {
+    storage.get_tasks(TaskFilter::default()).await.unwrap()
+}
+
+async fn task(storage: &Storage, id: i64) -> Task {
+    let filter = TaskFilter {
+        id: Some(id),
+        ..TaskFilter::default()
+    };
+    storage.get_tasks(filter).await.unwrap().pop().unwrap()
+}
+
+fn ids(tasks: &[Task]) -> Vec<i64> {
+    tasks.iter().map(|task| task.id).collect()
+}
+
+#[tokio::test]
+async fn reconnecting_keeps_existing_rows() {
+    let Fixture {
+        storage,
+        config,
+        _dir,
+    } = fixture().await;
+    let project = storage.create_project(Some("Alpha")).await.unwrap();
+    storage.create_task(new_task(project.id)).await.unwrap();
+    let before = all_tasks(&storage).await;
+    storage.close().await;
+
+    let storage = Storage::connect(&config).await.unwrap();
+    assert_eq!(all_tasks(&storage).await, before);
+}
+
+#[tokio::test]
+async fn connect_to_missing_directory_reports_url() {
+    let dir = TempDir::new().unwrap();
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("missing").join("x.db").display()
+    );
+    let config = StorageConfig {
+        url: url.clone(),
+        ..StorageConfig::default()
+    };
+
+    let err = Storage::connect(&config).await.err().unwrap();
+    assert!(matches!(err, StorageError::Open { .. }), "{err:?}");
+    assert!(err.to_string().contains(&url), "{err}");
+}
+
+#[tokio::test]
+async fn create_project_with_name() {
+    let f = fixture().await;
+    let project = f.storage.create_project(Some("Alpha")).await.unwrap();
+
+    assert_eq!(project.id, 1);
+    assert_eq!(project.name.as_deref(), Some("Alpha"));
+    assert_recent(project.created_at);
+}
+
+#[tokio::test]
+async fn create_project_without_name() {
+    let f = fixture().await;
+    let project = f.storage.create_project(None).await.unwrap();
+    assert_eq!(project.name, None);
+}
+
+#[tokio::test]
+async fn create_task_with_defaults() {
+    let f = fixture().await;
+    f.storage.create_project(None).await.unwrap();
+
+    let created = f.storage.create_task(new_task(1)).await.unwrap();
+
+    assert_eq!(created.id, 1);
+    assert_eq!(created.project_id, 1);
+    assert_eq!(created.status, TaskStatus::Draft);
+    assert_eq!(created.name, None);
+    assert_eq!(created.stage, None);
+    assert_eq!(created.metadata, None);
+    assert_eq!(created.created_at, created.updated_at);
+    assert_recent(created.created_at);
+    assert_eq!(task(&f.storage, 1).await, created);
+}
+
+#[tokio::test]
+async fn create_task_with_all_fields() {
+    let f = fixture().await;
+    f.storage.create_project(None).await.unwrap();
+
+    let created = f
+        .storage
+        .create_task(NewTask {
+            project_id: 1,
+            name: Some("Write docs".to_owned()),
+            stage: Some("review".to_owned()),
+            status: Some(TaskStatus::Active),
+            metadata: Some(json!({"k": 1})),
+        })
+        .await
+        .unwrap();
+
+    let stored = task(&f.storage, created.id).await;
+    assert_eq!(stored, created);
+    assert_eq!(stored.name.as_deref(), Some("Write docs"));
+    assert_eq!(stored.status, TaskStatus::Active);
+    assert_eq!(stored.stage.as_deref(), Some("review"));
+    assert_eq!(stored.metadata, Some(json!({"k": 1})));
+}
+
+#[tokio::test]
+async fn metadata_round_trips() {
+    let f = fixture().await;
+    f.storage.create_project(None).await.unwrap();
+
+    for metadata in [
+        json!({}),
+        json!({"k": 1}),
+        json!(123),
+        json!("text"),
+        json!([1, "two", null]),
+        json!({"nested": {"a": [true, 1.5]}}),
+        Value::Null,
+    ] {
+        let created = f
+            .storage
+            .create_task(NewTask {
+                metadata: Some(metadata.clone()),
+                ..new_task(1)
+            })
+            .await
+            .unwrap();
+        assert_eq!(task(&f.storage, created.id).await.metadata, Some(metadata));
+    }
+}
+
+#[tokio::test]
+async fn create_task_for_missing_project_fails() {
+    let f = fixture().await;
+    f.storage.create_project(None).await.unwrap();
+
+    let err = f.storage.create_task(new_task(999)).await.unwrap_err();
+
+    assert!(matches!(err, StorageError::ProjectNotFound(999)), "{err:?}");
+    assert!(all_tasks(&f.storage).await.is_empty());
+}
+
+async fn three_tasks() -> Fixture {
+    let f = fixture().await;
+    f.storage.create_project(None).await.unwrap();
+    f.storage.create_project(None).await.unwrap();
+    for project_id in [1, 1, 2] {
+        f.storage.create_task(new_task(project_id)).await.unwrap();
+    }
+    f
+}
+
+#[tokio::test]
+async fn get_tasks_without_filters_returns_all_in_id_order() {
+    let f = three_tasks().await;
+    assert_eq!(ids(&all_tasks(&f.storage).await), [1, 2, 3]);
+}
+
+#[tokio::test]
+async fn get_tasks_by_project() {
+    let f = three_tasks().await;
+    let filter = TaskFilter {
+        project_id: Some(1),
+        ..TaskFilter::default()
+    };
+    assert_eq!(ids(&f.storage.get_tasks(filter).await.unwrap()), [1, 2]);
+}
+
+#[tokio::test]
+async fn get_tasks_by_id() {
+    let f = three_tasks().await;
+    let filter = TaskFilter {
+        id: Some(3),
+        ..TaskFilter::default()
+    };
+    assert_eq!(ids(&f.storage.get_tasks(filter).await.unwrap()), [3]);
+}
+
+#[tokio::test]
+async fn get_tasks_filters_combine_with_and() {
+    let f = three_tasks().await;
+    let filter = TaskFilter {
+        project_id: Some(1),
+        id: Some(3),
+    };
+    assert!(f.storage.get_tasks(filter).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn get_missing_task_returns_empty() {
+    let f = three_tasks().await;
+    let filter = TaskFilter {
+        id: Some(42),
+        ..TaskFilter::default()
+    };
+    assert!(f.storage.get_tasks(filter).await.unwrap().is_empty());
+}
+
+async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
+    let f = fixture().await;
+    f.storage.create_project(None).await.unwrap();
+    f.storage.create_project(None).await.unwrap();
+    let created = f
+        .storage
+        .create_task(NewTask {
+            name: Some("A".to_owned()),
+            stage: Some("s1".to_owned()),
+            metadata,
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+    (f, created)
+}
+
+#[tokio::test]
+async fn update_changes_only_provided_fields() {
+    let (f, before) = one_task(Some(json!({"a": 1}))).await;
+
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            stage: Some("s2".to_owned()),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.stage.as_deref(), Some("s2"));
+    assert_eq!(updated.name.as_deref(), Some("A"));
+    assert_eq!(updated.project_id, before.project_id);
+    assert_eq!(updated.status, before.status);
+    assert_eq!(updated.metadata, before.metadata);
+    assert!(updated.updated_at >= before.updated_at);
+    assert_eq!(updated.created_at, before.created_at);
+    assert_eq!(task(&f.storage, 1).await, updated);
+}
+
+#[tokio::test]
+async fn update_replaces_metadata() {
+    let (f, _) = one_task(Some(json!({"a": 1}))).await;
+
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            metadata: Some(json!({"b": 2})),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.metadata, Some(json!({"b": 2})));
+    assert_eq!(task(&f.storage, 1).await.metadata, Some(json!({"b": 2})));
+}
+
+#[tokio::test]
+async fn update_status() {
+    let (f, before) = one_task(None).await;
+    assert_eq!(before.status, TaskStatus::Draft);
+
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Finished),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.status, TaskStatus::Finished);
+}
+
+#[tokio::test]
+async fn update_moves_task_to_another_project() {
+    let (f, _) = one_task(None).await;
+
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            project_id: Some(2),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.project_id, 2);
+}
+
+#[tokio::test]
+async fn update_with_only_id_changes_nothing() {
+    let (f, before) = one_task(Some(json!({"a": 1}))).await;
+
+    let returned = f.storage.update_task(update(1)).await.unwrap();
+
+    assert_eq!(returned, before);
+    assert_eq!(task(&f.storage, 1).await, before);
+}
+
+#[tokio::test]
+async fn update_missing_task_fails_with_not_found() {
+    let (f, _) = one_task(None).await;
+
+    for request in [
+        update(42),
+        TaskUpdate {
+            stage: Some("s2".to_owned()),
+            ..update(42)
+        },
+    ] {
+        let err = f.storage.update_task(request).await.unwrap_err();
+        assert!(matches!(err, StorageError::TaskNotFound(42)), "{err:?}");
+        assert!(err.to_string().contains("not found"));
+    }
+}
+
+#[tokio::test]
+async fn update_to_missing_project_fails_and_keeps_task() {
+    let (f, before) = one_task(None).await;
+
+    let err = f
+        .storage
+        .update_task(TaskUpdate {
+            project_id: Some(999),
+            stage: Some("s2".to_owned()),
+            ..update(1)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, StorageError::ProjectNotFound(999)), "{err:?}");
+    assert_eq!(task(&f.storage, 1).await, before);
+}

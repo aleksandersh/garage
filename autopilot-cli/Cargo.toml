@@ -1,0 +1,14 @@
+[package]
+name = "autopilot-cli"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+autopilot-common.workspace = true
+autopilot-storage.workspace = true
+anyhow.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+sqlx.workspace = true
+tempfile.workspace = true
