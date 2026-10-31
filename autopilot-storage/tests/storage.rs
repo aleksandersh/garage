@@ -1,4 +1,6 @@
-use autopilot_common::{NewTask, StorageConfig, Task, TaskFilter, TaskStatus, TaskUpdate};
+use autopilot_common::{
+    NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskStatus, TaskUpdate,
+};
 use autopilot_storage::{Storage, StorageError};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -107,6 +109,65 @@ async fn create_project_without_name() {
     let f = fixture().await;
     let project = f.storage.create_project(None).await.unwrap();
     assert_eq!(project.name, None);
+}
+
+async fn two_projects() -> (Fixture, [Project; 2]) {
+    let f = fixture().await;
+    let alpha = f.storage.create_project(Some("Alpha")).await.unwrap();
+    let unnamed = f.storage.create_project(None).await.unwrap();
+    (f, [alpha, unnamed])
+}
+
+#[tokio::test]
+async fn get_projects_without_filter_returns_all_in_id_order() {
+    let (f, created) = two_projects().await;
+
+    let projects = f
+        .storage
+        .get_projects(ProjectFilter::default())
+        .await
+        .unwrap();
+
+    assert_eq!(projects, created);
+}
+
+#[tokio::test]
+async fn get_projects_by_id() {
+    let (f, [_, unnamed]) = two_projects().await;
+
+    let projects = f
+        .storage
+        .get_projects(ProjectFilter { id: Some(2) })
+        .await
+        .unwrap();
+
+    assert_eq!(projects, [unnamed]);
+}
+
+#[tokio::test]
+async fn get_missing_project_returns_empty() {
+    let (f, _) = two_projects().await;
+
+    let projects = f
+        .storage
+        .get_projects(ProjectFilter { id: Some(42) })
+        .await
+        .unwrap();
+
+    assert!(projects.is_empty());
+}
+
+#[tokio::test]
+async fn get_projects_from_empty_database_returns_empty() {
+    let f = fixture().await;
+
+    let projects = f
+        .storage
+        .get_projects(ProjectFilter::default())
+        .await
+        .unwrap();
+
+    assert!(projects.is_empty());
 }
 
 #[tokio::test]

@@ -11,6 +11,8 @@ autopilot-common = { path = "autopilot-common" }
 autopilot-storage = { path = "autopilot-storage" }
 anyhow = "1.0"
 chrono = { version = "0.4.45", default-features = false, features = ["now"] }
+clap = { version = "4.6", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "derive"] }
 tempfile = "3.27"

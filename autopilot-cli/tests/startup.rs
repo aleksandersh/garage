@@ -1,25 +1,14 @@
+mod support;
+
 use std::path::Path;
-use std::process::{Command, Output};
 
 use autopilot_common::{NewTask, StorageConfig, TaskFilter};
 use autopilot_storage::Storage;
+use serde_json::json;
+use support::{fails, run, succeeds};
 use tempfile::TempDir;
 
-const DB_VARS: [&str; 2] = ["AUTOPILOT_DB_URL", "AUTOPILOT_DB_MAX_CONNECTIONS"];
-
-fn run_cli(dir: &Path, vars: &[(&str, &str)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_autopilot-cli"));
-    command.current_dir(dir);
-    for var in DB_VARS {
-        command.env_remove(var);
-    }
-    command.envs(vars.iter().copied());
-    command.output().unwrap()
-}
-
-fn stderr(output: &Output) -> String {
-    String::from_utf8_lossy(&output.stderr).into_owned()
-}
+const GET_PROJECTS: [&str; 2] = ["projects", "get"];
 
 fn sqlite_url(path: &Path) -> String {
     format!("sqlite://{}", path.display())
@@ -43,9 +32,9 @@ async fn table_names(db: &Path) -> Vec<String> {
 async fn creates_default_database_in_working_directory() {
     let dir = TempDir::new().unwrap();
 
-    let output = run_cli(dir.path(), &[]);
+    let output = run(dir.path(), &[], &GET_PROJECTS);
 
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(succeeds(&output), json!([]));
     let db = dir.path().join("autopilot.db");
     assert!(db.exists());
     assert_eq!(table_names(&db).await, ["projects", "tasks"]);
@@ -56,9 +45,13 @@ async fn uses_database_url_from_environment() {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("x.db");
 
-    let output = run_cli(dir.path(), &[("AUTOPILOT_DB_URL", &sqlite_url(&db))]);
+    let output = run(
+        dir.path(),
+        &[("AUTOPILOT_DB_URL", &sqlite_url(&db))],
+        &GET_PROJECTS,
+    );
 
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(succeeds(&output), json!([]));
     assert_eq!(table_names(&db).await, ["projects", "tasks"]);
     assert!(!dir.path().join("autopilot.db").exists());
 }
@@ -85,9 +78,9 @@ async fn rerun_keeps_existing_rows() {
     let before = storage.get_tasks(TaskFilter::default()).await.unwrap();
     storage.close().await;
 
-    let output = run_cli(dir.path(), &[]);
+    let output = run(dir.path(), &[], &GET_PROJECTS);
 
-    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(succeeds(&output)[0]["name"], "Alpha");
     let storage = Storage::connect(&config).await.unwrap();
     assert_eq!(
         storage.get_tasks(TaskFilter::default()).await.unwrap(),
@@ -98,16 +91,22 @@ async fn rerun_keeps_existing_rows() {
 #[test]
 fn rejects_invalid_max_connections() {
     let dir = TempDir::new().unwrap();
+    let commands: [&[&str]; 2] = [&GET_PROJECTS, &["tasks", "add", "--project_id", "1"]];
 
-    for value in ["abc", "0", "-1", ""] {
-        let output = run_cli(dir.path(), &[("AUTOPILOT_DB_MAX_CONNECTIONS", value)]);
+    for command in commands {
+        for value in ["abc", "0", "-1", ""] {
+            let output = run(
+                dir.path(),
+                &[("AUTOPILOT_DB_MAX_CONNECTIONS", value)],
+                command,
+            );
 
-        assert!(!output.status.success(), "accepted {value:?}");
-        assert!(
-            stderr(&output).contains("AUTOPILOT_DB_MAX_CONNECTIONS"),
-            "{}",
-            stderr(&output)
-        );
+            let stderr = fails(&output, 1);
+            assert!(
+                stderr.contains("AUTOPILOT_DB_MAX_CONNECTIONS"),
+                "{command:?} {value:?}: {stderr}"
+            );
+        }
     }
     assert!(!dir.path().join("autopilot.db").exists());
 }
@@ -117,8 +116,22 @@ fn reports_url_when_database_cannot_be_opened() {
     let dir = TempDir::new().unwrap();
     let url = sqlite_url(&dir.path().join("missing").join("x.db"));
 
-    let output = run_cli(dir.path(), &[("AUTOPILOT_DB_URL", &url)]);
+    let output = run(dir.path(), &[("AUTOPILOT_DB_URL", &url)], &GET_PROJECTS);
 
-    assert!(!output.status.success());
-    assert!(stderr(&output).contains(&url), "{}", stderr(&output));
+    let stderr = fails(&output, 1);
+    assert!(stderr.contains(&url), "{stderr}");
+}
+
+#[test]
+fn missing_command_prints_usage_without_touching_database() {
+    let dir = TempDir::new().unwrap();
+    let commands: [&[&str]; 3] = [&[], &["projects"], &["tasks"]];
+
+    for command in commands {
+        let output = run(dir.path(), &[], command);
+
+        let stderr = fails(&output, 2);
+        assert!(stderr.contains("Usage: aps"), "{command:?}: {stderr}");
+    }
+    assert!(!dir.path().join("autopilot.db").exists());
 }

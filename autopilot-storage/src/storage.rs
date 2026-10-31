@@ -1,7 +1,8 @@
 use std::str::FromStr;
 
 use autopilot_common::{
-    NewTask, ParseTaskStatusError, Project, StorageConfig, Task, TaskFilter, TaskStatus, TaskUpdate,
+    NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig, Task, TaskFilter,
+    TaskStatus, TaskUpdate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::error::ErrorKind;
@@ -25,6 +26,12 @@ const SCHEMA: [&str; 3] = [
     )",
     "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
 ];
+
+macro_rules! project_columns {
+    () => {
+        "id, name, created_at"
+    };
+}
 
 macro_rules! task_columns {
     () => {
@@ -93,20 +100,32 @@ impl Storage {
     }
 
     pub async fn create_project(&self, name: Option<&str>) -> Result<Project, StorageError> {
-        let (id, name, created_at) = sqlx::query_as(
+        let row: ProjectRow = sqlx::query_as(concat!(
             "INSERT INTO projects (name, created_at) VALUES (?, ?)
-             RETURNING id, name, created_at",
-        )
+             RETURNING ",
+            project_columns!()
+        ))
         .bind(name)
         .bind(now())
         .fetch_one(&self.pool)
         .await?;
 
-        Ok(Project {
-            id,
-            name,
-            created_at: timestamp(created_at)?,
-        })
+        row.try_into()
+    }
+
+    pub async fn get_projects(&self, filter: ProjectFilter) -> Result<Vec<Project>, StorageError> {
+        let rows: Vec<ProjectRow> = sqlx::query_as(concat!(
+            "SELECT ",
+            project_columns!(),
+            " FROM projects
+             WHERE ?1 IS NULL OR id = ?1
+             ORDER BY id"
+        ))
+        .bind(filter.id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter().map(Project::try_from).collect()
     }
 
     pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
@@ -209,6 +228,25 @@ fn now() -> i64 {
 
 fn timestamp(seconds: i64) -> Result<DateTime<Utc>, StorageError> {
     DateTime::from_timestamp(seconds, 0).ok_or(StorageError::InvalidTimestamp(seconds))
+}
+
+#[derive(sqlx::FromRow)]
+struct ProjectRow {
+    id: i64,
+    name: Option<String>,
+    created_at: i64,
+}
+
+impl TryFrom<ProjectRow> for Project {
+    type Error = StorageError;
+
+    fn try_from(row: ProjectRow) -> Result<Self, Self::Error> {
+        Ok(Project {
+            id: row.id,
+            name: row.name,
+            created_at: timestamp(row.created_at)?,
+        })
+    }
 }
 
 #[derive(sqlx::FromRow)]
