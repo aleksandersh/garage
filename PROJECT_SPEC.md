@@ -26,9 +26,17 @@ This project is a very small task-tracker based on the SQLite database.
 
 #### Autopilot server
 
+The program periodically (every 10 seconds) reads active tasks (status `Active`) from the storage
+and executes them.
+
 Binary: `aps`
 
-TBD
+##### CLI
+
+- `aps --interval ? --db_url ? db_max_connections ?`
+    - `interval` - (opt default `10`) interval of polling tasks in seconds
+    - `db_url` - (opt default `sqlite://autopilot.db`) sqlite db url
+    - `db_max_connections` - (opt default `5`) max connections for reading sqlite db
 
 #### Autopilot executor
 
@@ -75,6 +83,8 @@ to access the database directly.
 Binary: `autopilot-storage` (crate: `autopilot-storage-cli`)\
 Library: `autopilot-storage`
 
+##### CLI
+
 Commands: add project, add task, update task, get all tasks.
 Output of all the commands should be always in JSON format.
 
@@ -100,35 +110,30 @@ Output of all the commands should be always in JSON format.
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `metadata` - (opt) update task metadata if present
 
-## CLI
+##### Tables
 
-Use `clap` library as a command line argument parser.
+- projects
+    - id: pk, bigint-integer, autoincrement
+    - name: text
+    - directory: text
+    - created_at: datetime-integer
+- tasks
+    - id: pk, bigint-integer, autoincrement
+    - project_id: bigint-integer, references projects.id
+    - name: text
+    - status: text
+    - step: text
+    - metadata: jsonb
+    - created_at: datetime-integer
+    - updated_at: datetime-integer
 
-#### Environment
+##### Environment variables for storage-cli
 
 - `AUTOPILOT_DB_URL` - sqlite db url.
 - `AUTOPILOT_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
 
-## Database
+## Tech stack
 
-`sqlite` database + `sqlx` library.
-
-#### Tables
-
-projects
-
-- id: pk, bigint-integer, autoincrement
-- name: text
-- directory: text
-- created_at: datetime-integer
-
-tasks
-
-- id: pk, bigint-integer, autoincrement
-- project_id: bigint-integer, references projects.id
-- name: text
-- status: text
-- stage: text
-- metadata: jsonb
-- created_at: datetime-integer
-- updated_at: datetime-integer
+- Use `clap` library as a command line argument parser.
+- Use `sqlite` database and `sqlx` library to access the database.
+- Use `minijinja` library for templates.
