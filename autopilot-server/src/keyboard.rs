@@ -1,0 +1,197 @@
+use std::future;
+use std::io::{self, IsTerminal, Read};
+use std::mem;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
+
+const ESC: u8 = 0x1b;
+const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(1500);
+const HINT: &str = "Press Esc twice to exit";
+
+pub struct Keyboard {
+    presses: UnboundedReceiver<Instant>,
+    double_press: DoublePress,
+    _terminal: Option<TerminalMode>,
+}
+
+impl Keyboard {
+    pub fn listen() -> io::Result<Self> {
+        let (sender, presses) = mpsc::unbounded_channel();
+        let is_terminal = io::stdin().is_terminal();
+        let terminal = if is_terminal {
+            TerminalMode::enter()
+        } else {
+            None
+        };
+        if terminal.is_some() || !is_terminal {
+            thread::Builder::new()
+                .name("keyboard".to_owned())
+                .spawn(move || read_presses(sender))?;
+        }
+        Ok(Keyboard {
+            presses,
+            double_press: DoublePress::default(),
+            _terminal: terminal,
+        })
+    }
+
+    pub async fn exit_request(&mut self) {
+        while let Some(pressed) = self.presses.recv().await {
+            if self.double_press.press(pressed) {
+                return;
+            }
+            eprintln!("{HINT}");
+        }
+        future::pending().await
+    }
+}
+
+fn read_presses(sender: UnboundedSender<Instant>) {
+    let mut stdin = io::stdin().lock();
+    let mut buffer = [0; 64];
+    loop {
+        let read = match stdin.read(&mut buffer) {
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        let pressed = Instant::now();
+        for _ in 0..esc_presses(&buffer[..read]) {
+            if sender.send(pressed).is_err() {
+                return;
+            }
+        }
+    }
+}
+
+fn esc_presses(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(index, &byte)| {
+            byte == ESC && bytes.get(index + 1).is_none_or(|&next| next == ESC)
+        })
+        .count()
+}
+
+#[derive(Debug, Default)]
+struct DoublePress {
+    first: Option<Instant>,
+}
+
+impl DoublePress {
+    fn press(&mut self, at: Instant) -> bool {
+        match self.first.take() {
+            Some(first) if at.saturating_duration_since(first) <= DOUBLE_PRESS_WINDOW => true,
+            _ => {
+                self.first = Some(at);
+                false
+            }
+        }
+    }
+}
+
+struct TerminalMode {
+    original: libc::termios,
+}
+
+impl TerminalMode {
+    fn enter() -> Option<Self> {
+        if !in_foreground() {
+            return None;
+        }
+        let mut original: libc::termios = unsafe { mem::zeroed() };
+        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 {
+            return None;
+        }
+        let mut keys = original;
+        keys.c_lflag &= !(libc::ICANON | libc::ECHO);
+        keys.c_cc[libc::VMIN] = 1;
+        keys.c_cc[libc::VTIME] = 0;
+        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &keys) } != 0 {
+            return None;
+        }
+        Some(TerminalMode { original })
+    }
+}
+
+impl Drop for TerminalMode {
+    fn drop(&mut self) {
+        if in_foreground() {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
+            }
+        }
+    }
+}
+
+fn in_foreground() -> bool {
+    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counts_lone_esc_bytes_as_presses() {
+        let cases: [(&[u8], usize); 9] = [
+            (b"\x1b", 1),
+            (b"\x1b\x1b", 2),
+            (b"\x1b\x1b\x1b", 3),
+            (b"\x1b[A", 0),
+            (b"\x1bOP", 0),
+            (b"\x1bx", 0),
+            (b"abc\n", 0),
+            (b"", 0),
+            (b"\x1b[A\x1b", 1),
+        ];
+
+        for (bytes, expected) in cases {
+            assert_eq!(esc_presses(bytes), expected, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn second_press_within_window_is_a_double_press() {
+        let start = Instant::now();
+        let mut double_press = DoublePress::default();
+
+        assert!(!double_press.press(start));
+        assert!(double_press.press(start + Duration::from_millis(300)));
+    }
+
+    #[test]
+    fn second_press_at_window_end_is_a_double_press() {
+        let start = Instant::now();
+        let mut double_press = DoublePress::default();
+
+        assert!(!double_press.press(start));
+        assert!(double_press.press(start + DOUBLE_PRESS_WINDOW));
+    }
+
+    #[test]
+    fn press_after_window_starts_over() {
+        let start = Instant::now();
+        let late = start + DOUBLE_PRESS_WINDOW + Duration::from_millis(1);
+        let mut double_press = DoublePress::default();
+
+        assert!(!double_press.press(start));
+        assert!(!double_press.press(late));
+        assert!(double_press.press(late + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn press_after_double_press_starts_over() {
+        let start = Instant::now();
+        let mut double_press = DoublePress::default();
+
+        assert!(!double_press.press(start));
+        assert!(double_press.press(start + Duration::from_millis(100)));
+        assert!(!double_press.press(start + Duration::from_millis(200)));
+        assert!(double_press.press(start + Duration::from_millis(300)));
+    }
+}

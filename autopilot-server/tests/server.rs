@@ -5,13 +5,19 @@ use std::time::{Duration, Instant};
 
 use autopilot_common::{NewTask, StorageConfig, TaskStatus, TaskUpdate};
 use serde_json::{Value, json};
-use support::{Aps, EXAMPLE, Fixture, fails, is_running, sqlite_url, stderr, stdout, wait_until};
+use support::{
+    Aps, ESC, EXAMPLE, Fixture, fails, is_running, sqlite_url, stderr, stdout, wait_until,
+};
 use tempfile::TempDir;
 
 const INTERVAL: [&str; 2] = ["--interval", "1"];
 const WAIT_FOR_SIGNAL: &str = r#"touch "$dir/ready"; exec sleep 30"#;
+const WAIT_FOR_RELEASE: &str =
+    r#"touch "$dir/ready"; while [ ! -e "$dir/release" ]; do sleep 0.05; done"#;
 const GREETING: &str = "My name is Alex. What is yours?";
 const FAREWELL: &str = "OK, bye!";
+const HINT: &str = "Press Esc twice to exit";
+const WAITING: &str = "Waiting for the active task completion and exit";
 
 fn alex() -> Option<Value> {
     Some(json!({"user_name": "Alex"}))
@@ -623,4 +629,136 @@ async fn claude_handling_termination_completes_step() {
     assert_eq!(f.get(next.id).await, next);
     assert_eq!(f.prompts(), [GREETING]);
     assert!(!is_running(f.stub_pid()));
+}
+
+#[tokio::test]
+async fn single_esc_prints_hint_and_keeps_running() {
+    let f = Fixture::new("").await;
+    let first = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&INTERVAL);
+    f.wait_for(first.id, TaskStatus::Finished, "farewell").await;
+
+    aps.type_keys(ESC);
+    let second = f.task(Some("farewell"), None).await;
+    f.wait_for(second.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert_eq!(stderr.matches(HINT).count(), 1, "{stderr}");
+    assert!(!stderr.contains(WAITING), "{stderr}");
+    assert_eq!(f.prompts(), [FAREWELL, FAREWELL]);
+}
+
+#[tokio::test]
+async fn double_esc_exits_at_once_when_idle() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&["--interval", "60"]);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let pressed = Instant::now();
+    aps.type_keys(ESC);
+    aps.type_keys(ESC);
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(pressed.elapsed() < Duration::from_secs(1));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "task 1: running step 'farewell'\ntask 1: success, now FINISHED on step 'farewell'\n{HINT}\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn double_esc_waits_for_running_task_then_exits() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let running = f.task(Some("greeting"), alex()).await;
+    let next = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    aps.type_keys(ESC);
+    aps.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(aps.is_running());
+    f.write("bin/release", "");
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert_eq!(
+        stderr(&output),
+        format!(
+            "task 1: running step 'greeting'\n{HINT}\n{WAITING}\ntask 1: success, now ACTIVE on step 'farewell'\n"
+        )
+    );
+    let moved = f.get(running.id).await;
+    assert_eq!(
+        (moved.status, moved.step.as_deref()),
+        (TaskStatus::Active, Some("farewell"))
+    );
+    assert_eq!(f.get(next.id).await, next);
+    assert_eq!(f.prompts(), [GREETING]);
+    assert!(!is_running(f.stub_pid()));
+}
+
+#[tokio::test]
+async fn signal_while_waiting_for_running_task_still_stops_claude() {
+    let f = Fixture::new(WAIT_FOR_SIGNAL).await;
+    let running = f.task(Some("greeting"), alex()).await;
+    let mut aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+    aps.type_keys(ESC);
+    aps.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    aps.signal(libc::SIGINT);
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains(WAITING), "{stderr}");
+    assert!(
+        stderr.contains("task 1: signal 2, now DRAFT on step 'greeting'"),
+        "{stderr}"
+    );
+    let drafted = f.get(running.id).await;
+    assert_eq!(
+        (drafted.status, drafted.step.as_deref()),
+        (TaskStatus::Draft, Some("greeting"))
+    );
+    assert!(!is_running(f.stub_pid()));
+}
+
+#[tokio::test]
+async fn esc_presses_further_apart_than_window_do_not_exit() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&INTERVAL);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(1600)).await;
+    aps.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(aps.is_running());
+    let stderr = stderr(&aps.stop().await);
+    assert_eq!(stderr.matches(HINT).count(), 2, "{stderr}");
+}
+
+#[tokio::test]
+async fn escape_sequences_are_not_esc_presses() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&INTERVAL);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.type_keys(b"\x1b[A\x1b[A\x1bOB");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(aps.is_running());
+    let stderr = stderr(&aps.stop().await);
+    assert!(!stderr.contains(HINT), "{stderr}");
 }

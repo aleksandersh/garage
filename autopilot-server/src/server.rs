@@ -14,6 +14,8 @@ use minijinja::{Environment, UndefinedBehavior, context};
 use serde_json::Value;
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
+use crate::keyboard::Keyboard;
+
 pub struct Server {
     workflow: Workflow,
     storage: Storage,
@@ -39,15 +41,17 @@ impl Server {
 
     pub async fn run(self) -> anyhow::Result<()> {
         let mut signals = Signals::new().context("failed to listen for signals")?;
+        let mut keyboard = Keyboard::listen().context("failed to listen for keys")?;
         loop {
             let next = tokio::select! {
                 biased;
                 _ = signals.recv() => break,
+                () = keyboard.exit_request() => break,
                 next = self.next_job() => next,
             };
             match next {
                 Ok(Some(job)) => {
-                    if self.run_job(job, &mut signals).await.is_some() {
+                    if self.run_job(job, &mut signals, &mut keyboard).await {
                         break;
                     }
                     continue;
@@ -57,6 +61,7 @@ impl Server {
             }
             tokio::select! {
                 _ = signals.recv() => break,
+                () = keyboard.exit_request() => break,
                 () = tokio::time::sleep(self.interval) => {}
             }
         }
@@ -95,10 +100,10 @@ impl Server {
         self.workflow.steps.iter().find(|step| step.name == name)
     }
 
-    async fn run_job(&self, job: Job<'_>, signals: &mut Signals) -> Option<CancelSignal> {
+    async fn run_job(&self, job: Job<'_>, signals: &mut Signals, keyboard: &mut Keyboard) -> bool {
         let Job { task, step, dir } = job;
         eprintln!("task {}: running step '{}'", task.id, step.name);
-        let (outcome, received) = match self.templates.render(&step.prompt, task.metadata.as_ref())
+        let (outcome, stopping) = match self.templates.render(&step.prompt, task.metadata.as_ref())
         {
             Ok(prompt) => {
                 let request = Request {
@@ -107,15 +112,15 @@ impl Server {
                     effort: step.effort,
                     dir,
                 };
-                execute(request, signals).await
+                execute(request, signals, keyboard).await
             }
             Err(err) => {
                 let err = anyhow::Error::new(err).context("failed to render prompt");
-                (Outcome::Failed(err), None)
+                (Outcome::Failed(err), false)
             }
         };
         self.update(&task, step, &outcome).await;
-        received
+        stopping
     }
 
     async fn update(&self, task: &Task, step: &Step, outcome: &Outcome) {
@@ -142,18 +147,26 @@ impl Server {
     }
 }
 
-async fn execute(request: Request, signals: &mut Signals) -> (Outcome, Option<CancelSignal>) {
+async fn execute(
+    request: Request,
+    signals: &mut Signals,
+    keyboard: &mut Keyboard,
+) -> (Outcome, bool) {
     let executor = Executor::new(request);
     let cancel = executor.cancel_handle();
     let mut execution = pin!(executor.run());
-    let mut received = None;
+    let mut stopping = false;
     let result = loop {
         tokio::select! {
             biased;
             result = &mut execution => break result,
             signal = signals.recv() => {
-                received = Some(signal);
+                stopping = true;
                 cancel.send(signal);
+            }
+            () = keyboard.exit_request(), if !stopping => {
+                eprintln!("Waiting for the active task completion and exit");
+                stopping = true;
             }
         }
     };
@@ -166,7 +179,7 @@ async fn execute(request: Request, signals: &mut Signals) -> (Outcome, Option<Ca
         }
         Err(err) => Outcome::Failed(err.into()),
     };
-    (outcome, received)
+    (outcome, stopping)
 }
 
 fn print_output(output: &Output) -> io::Result<()> {

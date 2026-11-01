@@ -15,10 +15,10 @@ autopilot-storage.workspace = true
 autopilot-workflow.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+libc.workspace = true
 minijinja = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
-tokio = { workspace = true, features = ["signal", "time"] }
+tokio = { workspace = true, features = ["signal", "sync", "time"] }
 
 [dev-dependencies]
-libc.workspace = true
 tempfile.workspace = true

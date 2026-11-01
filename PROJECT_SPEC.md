@@ -39,6 +39,12 @@ and executes them.
   nothing to run.
 - SIGINT or SIGTERM stop the server. A running Claude gets the same signal and the server waits for
   it before exiting.
+- `Esc` prints `Press Esc twice to exit`. A second `Esc` within 1.5 seconds stops the server: at
+  once when no task is running, otherwise it prints `Waiting for the active task completion and
+  exit`, lets the running step finish without starting new tasks and then exits. Escape sequences
+  such as arrow keys are not `Esc` presses.
+- Keys are read from stdin when it is a pipe or a terminal with the server in the foreground. The
+  terminal is switched to non-canonical mode without echo and restored on exit.
 
 Binary: `aps`
 

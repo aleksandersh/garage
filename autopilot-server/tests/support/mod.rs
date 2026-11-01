@@ -1,6 +1,7 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
+use std::io::Write;
 use std::iter;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,8 @@ on_complete = "farewell"
 name = "farewell"
 prompt = "OK, bye!"
 "#;
+
+pub const ESC: &[u8] = b"\x1b";
 
 const PRELUDE: &str = r#"#!/bin/sh
 dir=${0%/*}
@@ -200,7 +203,7 @@ pub struct Aps {
 impl Aps {
     pub fn start(command: &mut Command) -> Self {
         let child = command
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -211,6 +214,12 @@ impl Aps {
     pub fn signal(&self, signal: libc::c_int) {
         let pid = self.child.as_ref().unwrap().id() as libc::pid_t;
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    }
+
+    pub fn type_keys(&mut self, keys: &[u8]) {
+        let stdin = self.child.as_mut().unwrap().stdin.as_mut().unwrap();
+        stdin.write_all(keys).unwrap();
+        stdin.flush().unwrap();
     }
 
     pub fn is_running(&mut self) -> bool {
