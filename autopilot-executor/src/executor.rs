@@ -11,6 +11,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const PROGRAM: &str = "claude";
+const PERMISSION_MODE: &str = "auto";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
@@ -36,6 +37,8 @@ impl Request {
             self.model.as_str(),
             "--effort",
             self.effort.as_str(),
+            "--permission-mode",
+            PERMISSION_MODE,
         ];
         let mut args = vec!["-p"];
         if self.prompt.starts_with('-') {
@@ -341,7 +344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passes_prompt_model_and_effort_to_claude() {
+    async fn passes_prompt_model_effort_and_auto_permission_mode_to_claude() {
         let stub = Stub::new(r#"printf '%s\n' "$@""#);
 
         let defaults = stub.run(Request::new("hi")).await.unwrap();
@@ -356,11 +359,11 @@ mod tests {
 
         assert_eq!(
             defaults.stdout,
-            b"-p\nhi\n--model\nclaude-opus-4-6\n--effort\nxhigh\n"
+            b"-p\nhi\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n"
         );
         assert_eq!(
             explicit.stdout,
-            b"-p\nhi\n--model\nclaude-sonnet-5-5\n--effort\nlow\n"
+            b"-p\nhi\n--model\nclaude-sonnet-5-5\n--effort\nlow\n--permission-mode\nauto\n"
         );
     }
 
@@ -372,7 +375,7 @@ mod tests {
 
         assert_eq!(
             output.stdout,
-            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--\n--help\n"
+            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n--\n--help\n"
         );
     }
 

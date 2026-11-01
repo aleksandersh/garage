@@ -216,8 +216,8 @@ async fn runs_task_through_every_step_until_finished() {
     assert_eq!(
         f.runs(),
         [
-            format!("-p {GREETING} --model claude-opus-4-6 --effort xhigh"),
-            format!("-p {FAREWELL} --model claude-opus-4-6 --effort xhigh"),
+            format!("-p {GREETING} --model claude-opus-4-6 --effort xhigh --permission-mode auto"),
+            format!("-p {FAREWELL} --model claude-opus-4-6 --effort xhigh --permission-mode auto"),
         ]
     );
     assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
@@ -240,7 +240,7 @@ async fn passes_model_and_effort_of_step() {
     aps.stop().await;
     assert_eq!(
         f.runs(),
-        ["-p Review it --model claude-sonnet-5-5 --effort low"]
+        ["-p Review it --model claude-sonnet-5-5 --effort low --permission-mode auto"]
     );
 }
 

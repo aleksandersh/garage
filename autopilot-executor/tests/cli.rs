@@ -14,7 +14,7 @@ const KNOWN_MODELS: &str =
 const WAIT_FOR_SIGNAL: &str = r#"printf partial; touch "$dir/ready"; exec sleep 30"#;
 
 #[test]
-fn passes_default_model_and_effort() {
+fn passes_default_model_effort_and_auto_permission_mode() {
     let stub = Stub::new("");
 
     succeeds(&stub.run(&["--prompt", "hi"]));
@@ -27,13 +27,15 @@ fn passes_default_model_and_effort() {
             "--model",
             "claude-opus-4-6",
             "--effort",
-            "xhigh"
+            "xhigh",
+            "--permission-mode",
+            "auto"
         ]
     );
 }
 
 #[test]
-fn passes_given_model_and_effort() {
+fn passes_given_model_and_effort_with_auto_permission_mode() {
     let stub = Stub::new("");
 
     succeeds(&stub.run(&[
@@ -53,7 +55,9 @@ fn passes_given_model_and_effort() {
             "--model",
             "claude-sonnet-5-5",
             "--effort",
-            "low"
+            "low",
+            "--permission-mode",
+            "auto"
         ]
     );
 }
@@ -100,6 +104,8 @@ fn passes_prompt_starting_with_dash_as_text() {
             "claude-opus-4-6",
             "--effort",
             "xhigh",
+            "--permission-mode",
+            "auto",
             "--",
             "--help"
         ]

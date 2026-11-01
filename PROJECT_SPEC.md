@@ -55,7 +55,9 @@ Binary: `aps`
 
 #### Autopilot executor
 
-Executes prompt using Claude code non-interactive mode.
+Executes prompt using Claude code non-interactive mode. Claude always runs in `auto` permission mode
+(`--permission-mode auto`): nobody can approve permission prompts in non-interactive mode, so in the
+default mode Claude is denied tools like file writes.
 
 Binary: `autopilot-executor`\
 Library: `autopilot-executor`
@@ -130,6 +132,10 @@ Output of all the commands should be always in JSON format.
     - `step` - (opt) update task step if present
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `metadata` - (opt) update task metadata if present
+- `autopilot-storage tasks add-property --id ? --key ? ?` - updates task metadata
+    - `id` - (required) update task by its ID
+    - `key` - (required) key of the property
+    - last positional argument - (required) value of the property
 
 ##### Tables
 
