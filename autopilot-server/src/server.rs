@@ -17,6 +17,9 @@ use tokio::signal::unix::{Signal, SignalKind, signal};
 use crate::keyboard::Keyboard;
 use crate::metadata::TaskMetadata;
 
+const TASK_ID: &str = "autopilot_task_id";
+const PROJECT_ID: &str = "autopilot_project_id";
+
 pub struct Server {
     workflow: Workflow,
     storage: Storage,
@@ -113,7 +116,7 @@ impl Server {
             dir,
         } = job;
         eprintln!("task {}: running step '{}'", task.id, step.name);
-        let (outcome, stopping) = match self.request(step, task.metadata.as_ref(), dir) {
+        let (outcome, stopping) = match self.request(&task, step, dir) {
             Ok(request) => execute(request, signals, keyboard).await,
             Err(err) => (Outcome::Failed(err), false),
         };
@@ -121,16 +124,11 @@ impl Server {
         stopping
     }
 
-    fn request(
-        &self,
-        step: &Step,
-        metadata: Option<&Value>,
-        dir: Option<PathBuf>,
-    ) -> anyhow::Result<Request> {
-        let metadata = TaskMetadata::parse(metadata, &self.workflow)?;
+    fn request(&self, task: &Task, step: &Step, dir: Option<PathBuf>) -> anyhow::Result<Request> {
+        let metadata = TaskMetadata::parse(task.metadata.as_ref(), &self.workflow)?;
         let prompt = self
             .templates
-            .render(&step.prompt, &metadata.variables)
+            .render(&step.prompt, task, &metadata.variables)
             .context("failed to render prompt")?;
         Ok(Request {
             prompt,
@@ -222,8 +220,12 @@ impl Templates {
     fn render(
         &self,
         template: &str,
-        variables: &Map<String, Value>,
+        task: &Task,
+        metadata: &Map<String, Value>,
     ) -> Result<String, minijinja::Error> {
+        let mut variables = metadata.clone();
+        variables.insert(TASK_ID.to_owned(), Value::from(task.id));
+        variables.insert(PROJECT_ID.to_owned(), Value::from(task.project_id));
         self.0.render_str(template, Serde(variables))
     }
 }
@@ -314,8 +316,19 @@ mod tests {
         let workflow = Workflow {
             steps: vec![step("greeting", None)],
         };
-        let metadata = TaskMetadata::parse(metadata.as_ref(), &workflow).unwrap();
-        Templates::new().render(template, &metadata.variables)
+        let task = Task {
+            id: 42,
+            project_id: 7,
+            name: None,
+            status: TaskStatus::Active,
+            target_step: Some("greeting".to_owned()),
+            passed_steps: Vec::new(),
+            metadata,
+            created_at: Default::default(),
+            updated_at: Default::default(),
+        };
+        let metadata = TaskMetadata::parse(task.metadata.as_ref(), &workflow).unwrap();
+        Templates::new().render(template, &task, &metadata.variables)
     }
 
     fn step(name: &str, on_complete: Option<&str>) -> Step {
@@ -473,6 +486,43 @@ mod tests {
         );
 
         assert_eq!(rendered.unwrap(), "feat-x main");
+    }
+
+    #[test]
+    fn renders_task_and_project_ids() {
+        for metadata in [
+            None,
+            Some(Value::Null),
+            Some(json!([1, 2])),
+            Some(json!({})),
+        ] {
+            let rendered = render(
+                "{{ autopilot_task_id }} {{ autopilot_project_id }}",
+                metadata.clone(),
+            );
+
+            assert_eq!(rendered.unwrap(), "42 7", "{metadata:?}");
+        }
+    }
+
+    #[test]
+    fn task_and_project_ids_override_metadata() {
+        let rendered = render(
+            "{{ autopilot_task_id }} {{ autopilot_project_id }}",
+            Some(json!({"autopilot_task_id": "fake", "autopilot_project_id": 1})),
+        );
+
+        assert_eq!(rendered.unwrap(), "42 7");
+    }
+
+    #[test]
+    fn task_and_project_ids_coexist_with_metadata_variables() {
+        let rendered = render(
+            "{{ branch }} {{ autopilot_task_id }}",
+            Some(json!({"branch": "feat-x"})),
+        );
+
+        assert_eq!(rendered.unwrap(), "feat-x 42");
     }
 
     #[test]

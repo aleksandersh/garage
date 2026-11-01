@@ -155,7 +155,10 @@ The server renders the prompt of the task's current step before running it:
 - Task overrides are not template variables: neither the top-level `model` and `effort` keys nor
   the `model` and `effort` keys of the object under a step name.
 - `git_worktree` stays a template variable, e.g. `{{ git_worktree }}`.
-- Metadata that is missing, `null` or not a JSON object gives the template no variables.
+- Metadata that is missing, `null` or not a JSON object gives the template no metadata variables.
+- `autopilot_task_id` and `autopilot_project_id` are template variables with the task's `id` and
+  `project_id`, e.g. `{{ autopilot_task_id }}`. They are always set, whatever the metadata is, and
+  take priority over metadata keys of the same name.
 - Rendering is strict: a variable or attribute the metadata doesn't have fails the render, and the
   task becomes `DRAFT` on the same step without running Claude.
 

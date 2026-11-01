@@ -730,6 +730,31 @@ async fn renders_nested_metadata() {
 }
 
 #[tokio::test]
+async fn renders_task_and_project_ids() {
+    let f = Fixture::new("").await;
+    f.workflow(&step(
+        "review",
+        "{{ branch }} {{ autopilot_task_id }} {{ autopilot_project_id }}",
+        None,
+    ));
+    let task = f
+        .task(
+            Some("review"),
+            Some(json!({"branch": "feat-x", "autopilot_task_id": "fake"})),
+        )
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.prompts(),
+        [format!("feat-x {} {}", task.id, f.project_id)]
+    );
+}
+
+#[tokio::test]
 async fn runs_oldest_task_through_its_workflow_first() {
     let f = Fixture::new("").await;
     f.workflow(
