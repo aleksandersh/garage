@@ -1,0 +1,15 @@
+[package]
+name = "autopilot-executor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+libc.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-util", "process", "signal", "sync"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["time"] }

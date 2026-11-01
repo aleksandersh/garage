@@ -1,0 +1,83 @@
+use std::io::{self, Write};
+use std::pin::pin;
+use std::process::ExitCode;
+
+use anyhow::Context;
+use autopilot_executor::{Effort, Executor, ExitStatus, Output, Request};
+use clap::Parser;
+use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser};
+use tokio::signal::unix::{SignalKind, signal};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "autopilot-executor",
+    about = "Run a prompt through the Claude CLI"
+)]
+struct Cli {
+    #[arg(long, value_parser = NonEmptyStringValueParser::new(), help = "Prompt to run")]
+    prompt: String,
+    #[arg(long, default_value = Request::DEFAULT_MODEL, help = "Model to run the prompt with")]
+    model: String,
+    #[arg(long, value_parser = effort_parser(), default_value_t, help = "Effort level for the run")]
+    effort: Effort,
+}
+
+impl From<Cli> for Request {
+    fn from(cli: Cli) -> Self {
+        Request {
+            prompt: cli.prompt,
+            model: cli.model,
+            effort: cli.effort,
+        }
+    }
+}
+
+fn effort_parser() -> impl TypedValueParser<Value = Effort> {
+    PossibleValuesParser::new(Effort::ALL.map(Effort::as_str))
+        .try_map(|effort| effort.parse::<Effort>())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match run(cli.into()).await {
+        Ok(code) => code,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(request: Request) -> anyhow::Result<ExitCode> {
+    let mut interrupts = signal(SignalKind::interrupt())?;
+    let mut terminations = signal(SignalKind::terminate())?;
+    let executor = Executor::new(request);
+    let cancel = executor.cancel_handle();
+    let mut execution = pin!(executor.run());
+    let output = loop {
+        tokio::select! {
+            output = &mut execution => break output?,
+            Some(()) = interrupts.recv() => cancel.interrupt(),
+            Some(()) = terminations.recv() => cancel.terminate(),
+        }
+    };
+    print_output(&output).context("failed to print claude output")?;
+    Ok(exit_code(output.status))
+}
+
+fn print_output(output: &Output) -> io::Result<()> {
+    let mut stdout = io::stdout().lock();
+    stdout.write_all(&output.stdout)?;
+    stdout.flush()?;
+    let mut stderr = io::stderr().lock();
+    stderr.write_all(&output.stderr)?;
+    stderr.flush()
+}
+
+fn exit_code(status: ExitStatus) -> ExitCode {
+    match status {
+        ExitStatus::Code(code) => ExitCode::from(code as u8),
+        ExitStatus::Signal(signal) => ExitCode::from((128 + signal) as u8),
+    }
+}
