@@ -2,9 +2,10 @@ use std::str::FromStr;
 
 use autopilot_common::{
     NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig, Task,
-    TaskFilter, TaskStatus, TaskUpdate,
+    TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
 };
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sqlx::error::ErrorKind;
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions};
 
@@ -66,6 +67,8 @@ pub enum StorageError {
     ProjectNotFound(i64),
     #[error("stored task has an invalid status")]
     InvalidStatus(#[from] ParseTaskStatusError),
+    #[error("metadata of task {0} is not a JSON object")]
+    MetadataNotObject(i64),
     #[error("stored task metadata is not valid JSON")]
     InvalidMetadata(#[from] serde_json::Error),
     #[error("stored timestamp {0} is out of range")]
@@ -193,18 +196,21 @@ impl Storage {
         rows.into_iter().map(Task::try_from).collect()
     }
 
+    async fn get_task(&self, id: i64) -> Result<Task, StorageError> {
+        let filter = TaskFilter {
+            id: Some(id),
+            ..TaskFilter::default()
+        };
+        self.get_tasks(filter)
+            .await?
+            .pop()
+            .ok_or(StorageError::TaskNotFound(id))
+    }
+
     pub async fn update_task(&self, update: TaskUpdate) -> Result<Task, StorageError> {
         let id = update.id;
         if update.is_empty() {
-            let filter = TaskFilter {
-                id: Some(id),
-                ..TaskFilter::default()
-            };
-            return self
-                .get_tasks(filter)
-                .await?
-                .pop()
-                .ok_or(StorageError::TaskNotFound(id));
+            return self.get_task(id).await;
         }
 
         let project_id = update.project_id;
@@ -235,6 +241,38 @@ impl Storage {
         })?;
 
         row.ok_or(StorageError::TaskNotFound(id))?.try_into()
+    }
+
+    pub async fn set_task_property(&self, property: TaskProperty) -> Result<Task, StorageError> {
+        let id = property.task_id;
+        let path = format!("$.{}", Value::String(property.key));
+        let row: Option<TaskRow> = sqlx::query_as(concat!(
+            "UPDATE tasks SET
+                metadata = jsonb_set(
+                    IIF(json_type(metadata) = 'object', metadata, jsonb_object()),
+                    ?1,
+                    jsonb(?2)
+                ),
+                updated_at = ?3
+             WHERE id = ?4
+               AND (metadata IS NULL OR json_type(metadata) IN ('object', 'null'))
+             RETURNING ",
+            task_columns!()
+        ))
+        .bind(path)
+        .bind(property.value.to_string())
+        .bind(now())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(row) => row.try_into(),
+            None => {
+                self.get_task(id).await?;
+                Err(StorageError::MetadataNotObject(id))
+            }
+        }
     }
 }
 

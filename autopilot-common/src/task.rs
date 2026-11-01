@@ -93,6 +93,13 @@ impl TaskUpdate {
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskProperty {
+    pub task_id: i64,
+    pub key: String,
+    pub value: Value,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TaskFilter {
     pub project_id: Option<i64>,

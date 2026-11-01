@@ -1,6 +1,6 @@
 use autopilot_common::{
-    NewProject, NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskStatus,
-    TaskUpdate,
+    NewProject, NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskProperty,
+    TaskStatus, TaskUpdate,
 };
 use autopilot_storage::{Storage, StorageError};
 use chrono::{DateTime, Utc};
@@ -51,6 +51,14 @@ fn update(id: i64) -> TaskUpdate {
     TaskUpdate {
         id,
         ..TaskUpdate::default()
+    }
+}
+
+fn property(task_id: i64, key: &str, value: Value) -> TaskProperty {
+    TaskProperty {
+        task_id,
+        key: key.to_owned(),
+        value,
     }
 }
 
@@ -644,4 +652,119 @@ async fn update_to_missing_project_fails_and_keeps_task() {
 
     assert!(matches!(err, StorageError::ProjectNotFound(999)), "{err:?}");
     assert_eq!(task(&f.storage, 1).await, before);
+}
+
+#[tokio::test]
+async fn set_property_keeps_other_keys() {
+    let (f, before) = one_task(Some(json!({"branch": "main"}))).await;
+
+    let updated = f
+        .storage
+        .set_task_property(property(1, "prd_path", json!("/path/to/prd.md")))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        updated.metadata,
+        Some(json!({"branch": "main", "prd_path": "/path/to/prd.md"}))
+    );
+    assert_eq!(updated.name, before.name);
+    assert_eq!(updated.step, before.step);
+    assert_eq!(updated.status, before.status);
+    assert_eq!(updated.created_at, before.created_at);
+    assert!(updated.updated_at >= before.updated_at);
+    assert_eq!(task(&f.storage, 1).await, updated);
+}
+
+#[tokio::test]
+async fn set_property_overwrites_existing_key() {
+    let (f, _) = one_task(Some(json!({"prd_path": "/old.md", "nested": {"a": 1}}))).await;
+
+    f.storage
+        .set_task_property(property(1, "prd_path", json!("/new.md")))
+        .await
+        .unwrap();
+    let updated = f
+        .storage
+        .set_task_property(property(1, "nested", json!({"b": 2})))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        updated.metadata,
+        Some(json!({"prd_path": "/new.md", "nested": {"b": 2}}))
+    );
+    assert_eq!(task(&f.storage, 1).await, updated);
+}
+
+#[tokio::test]
+async fn set_property_creates_missing_metadata() {
+    for metadata in [None, Some(Value::Null)] {
+        let (f, _) = one_task(metadata.clone()).await;
+
+        let updated = f
+            .storage
+            .set_task_property(property(1, "prd_path", json!("/path/to/prd.md")))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            updated.metadata,
+            Some(json!({"prd_path": "/path/to/prd.md"})),
+            "{metadata:?}"
+        );
+        assert_eq!(task(&f.storage, 1).await, updated);
+    }
+}
+
+#[tokio::test]
+async fn set_property_takes_key_literally() {
+    let (f, _) = one_task(Some(json!({"a": {"b": 1}}))).await;
+    let keys = ["a.b", "a[0]", r#"say "hi""#, r"back\slash", "$", "é", ""];
+
+    for key in keys {
+        f.storage
+            .set_task_property(property(1, key, json!(key)))
+            .await
+            .unwrap();
+    }
+
+    let mut expected = json!({"a": {"b": 1}});
+    for key in keys {
+        expected[key] = json!(key);
+    }
+    assert_eq!(task(&f.storage, 1).await.metadata, Some(expected));
+}
+
+#[tokio::test]
+async fn set_property_on_missing_task_fails_with_not_found() {
+    let (f, _) = one_task(None).await;
+
+    let err = f
+        .storage
+        .set_task_property(property(999, "k", json!("v")))
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, StorageError::TaskNotFound(999)), "{err:?}");
+    assert!(err.to_string().contains("not found"));
+}
+
+#[tokio::test]
+async fn set_property_on_non_object_metadata_fails_and_keeps_task() {
+    for metadata in [json!([1, 2]), json!("text"), json!(42), json!(true)] {
+        let (f, before) = one_task(Some(metadata.clone())).await;
+
+        let err = f
+            .storage
+            .set_task_property(property(1, "k", json!("v")))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, StorageError::MetadataNotObject(1)),
+            "{metadata}: {err:?}"
+        );
+        assert_eq!(task(&f.storage, 1).await, before);
+    }
 }

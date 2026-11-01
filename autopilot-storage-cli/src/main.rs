@@ -54,5 +54,9 @@ async fn execute(storage: &Storage, command: Command) -> anyhow::Result<()> {
             let task = storage.update_task(args.into()).await?;
             print_json(&TaskJson::from(&task))
         }
+        Command::Tasks(TaskCommand::AddProperty(args)) => {
+            let task = storage.set_task_property(args.into()).await?;
+            print_json(&TaskJson::from(&task))
+        }
     }
 }

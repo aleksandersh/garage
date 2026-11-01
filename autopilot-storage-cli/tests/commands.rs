@@ -557,3 +557,131 @@ fn update_to_missing_project_fails_and_keeps_task() {
     assert!(stderr.contains("error: project 999 not found"), "{stderr}");
     assert_eq!(db.task(1), before);
 }
+
+#[test]
+fn add_property_keeps_other_keys() {
+    let (db, before) = one_task(r#"{"branch": "main"}"#);
+
+    let updated = db.ok(&[
+        "tasks",
+        "add-property",
+        "--id",
+        "1",
+        "--key",
+        "prd_path",
+        "/path/to/prd.md",
+    ]);
+
+    assert_keys(&updated, &TASK_KEYS);
+    assert_eq!(
+        updated["metadata"],
+        json!({"branch": "main", "prd_path": "/path/to/prd.md"})
+    );
+    assert_eq!(updated["name"], before["name"]);
+    assert_eq!(updated["step"], before["step"]);
+    assert_eq!(updated["status"], before["status"]);
+    assert_eq!(updated["created_at"], before["created_at"]);
+    assert!(updated["updated_at"].as_i64() >= before["updated_at"].as_i64());
+    assert_eq!(db.task(1), updated);
+}
+
+#[test]
+fn add_property_overwrites_existing_key() {
+    let (db, _) = one_task(r#"{"prd_path": "/old.md"}"#);
+
+    let updated = db.ok(&[
+        "tasks",
+        "add-property",
+        "--id",
+        "1",
+        "--key",
+        "prd_path",
+        "/new.md",
+    ]);
+
+    assert_eq!(updated["metadata"], json!({"prd_path": "/new.md"}));
+    assert_eq!(db.task(1), updated);
+}
+
+#[test]
+fn add_property_creates_missing_metadata() {
+    let db = two_projects();
+    db.ok(&["tasks", "add", "--project_id", "1"]);
+
+    let updated = db.ok(&[
+        "tasks",
+        "add-property",
+        "--id",
+        "1",
+        "--key",
+        "prd_path",
+        "/path/to/prd.md",
+    ]);
+
+    assert_eq!(updated["metadata"], json!({"prd_path": "/path/to/prd.md"}));
+    assert_eq!(db.task(1), updated);
+}
+
+#[test]
+fn add_property_stores_value_as_string() {
+    let (db, _) = one_task("{}");
+
+    for value in ["42", "true", "null", r#"{"a": 1}"#, ""] {
+        let updated = db.ok(&["tasks", "add-property", "--id", "1", "--key", "k", value]);
+
+        assert_eq!(updated["metadata"], json!({"k": value}), "{value:?}");
+    }
+}
+
+#[test]
+fn add_property_to_missing_task_fails() {
+    let (db, before) = one_task("{}");
+
+    let stderr = db.fails(
+        1,
+        &["tasks", "add-property", "--id", "999", "--key", "k", "v"],
+    );
+
+    assert!(stderr.contains("error: task 999 not found"), "{stderr}");
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn add_property_to_non_object_metadata_fails() {
+    let (db, before) = one_task("[1, 2]");
+
+    let stderr = db.fails(
+        1,
+        &["tasks", "add-property", "--id", "1", "--key", "k", "v"],
+    );
+
+    assert!(
+        stderr.contains("error: metadata of task 1 is not a JSON object"),
+        "{stderr}"
+    );
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn add_property_without_id_key_or_value_is_usage_error() {
+    let (db, before) = one_task("{}");
+    let commands: [(&[&str], &str); 4] = [
+        (&["tasks", "add-property", "--key", "k", "v"], "--id"),
+        (&["tasks", "add-property", "--id", "1", "v"], "--key"),
+        (
+            &["tasks", "add-property", "--id", "1", "--key", "k"],
+            "<VALUE>",
+        ),
+        (
+            &["tasks", "add-property", "--id", "x", "--key", "k", "v"],
+            "--id",
+        ),
+    ];
+
+    for (command, missing) in commands {
+        let stderr = db.fails(2, command);
+
+        assert!(stderr.contains(missing), "{command:?}: {stderr}");
+    }
+    assert_eq!(db.task(1), before);
+}

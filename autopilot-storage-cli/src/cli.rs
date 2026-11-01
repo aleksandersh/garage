@@ -2,7 +2,7 @@ use std::fs;
 use std::io;
 use std::str::FromStr;
 
-use autopilot_common::{NewTask, TaskFilter, TaskStatus, TaskUpdate};
+use autopilot_common::{NewTask, TaskFilter, TaskProperty, TaskStatus, TaskUpdate};
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
@@ -49,6 +49,8 @@ pub enum TaskCommand {
     Add(AddTaskArgs),
     #[command(about = "Update the given fields of a task")]
     Update(UpdateTaskArgs),
+    #[command(about = "Set one top-level property of the task metadata, keeping the others")]
+    AddProperty(AddTaskPropertyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -87,6 +89,16 @@ pub struct UpdateTaskArgs {
     pub status: Option<TaskStatus>,
     #[arg(long, value_parser = Value::from_str, help = "New task metadata as JSON, replaces the old one")]
     pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Args)]
+pub struct AddTaskPropertyArgs {
+    #[arg(long, help = "ID of the task to update")]
+    pub id: i64,
+    #[arg(long, help = "Top-level key of the metadata property")]
+    pub key: String,
+    #[arg(help = "Value of the property, stored as a string")]
+    pub value: String,
 }
 
 fn status_parser() -> impl TypedValueParser<Value = TaskStatus> {
@@ -135,6 +147,16 @@ impl From<UpdateTaskArgs> for TaskUpdate {
             step: args.step,
             status: args.status,
             metadata: args.metadata,
+        }
+    }
+}
+
+impl From<AddTaskPropertyArgs> for TaskProperty {
+    fn from(args: AddTaskPropertyArgs) -> Self {
+        TaskProperty {
+            task_id: args.id,
+            key: args.key,
+            value: Value::String(args.value),
         }
     }
 }
