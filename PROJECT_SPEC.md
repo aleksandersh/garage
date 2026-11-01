@@ -29,6 +29,17 @@ This project is a very small task-tracker based on the SQLite database.
 The program periodically (every 10 seconds) reads active tasks (status `Active`) from the storage
 and executes them.
 
+- It runs one task at a time: the oldest active task whose step names a step of the workflow. Active
+  tasks with an empty or unknown step are skipped.
+- It renders the step prompt with the task metadata and runs it in the project directory (or the
+  server's working directory) with the step's model and effort.
+- On success the task moves to the step's `on_complete` step, or becomes `FINISHED` on the last
+  step. On failure it becomes `DRAFT` on the same step.
+- After a run it looks for the next task right away. It waits `interval` only when there is
+  nothing to run.
+- SIGINT or SIGTERM stop the server. A running Claude gets the same signal and the server waits for
+  it before exiting.
+
 Binary: `aps`
 
 ##### CLI
@@ -77,7 +88,13 @@ Step properties:
 
 Use `minijinja` library.
 
-TBD
+The server renders the prompt of the task's current step before running it:
+
+- Each top-level key of the task metadata is a template variable with its JSON value. Nested values
+  are reachable with template syntax, e.g. `{{ git.branch }}`.
+- Metadata that is missing, `null` or not a JSON object gives the template no variables.
+- Rendering is strict: a variable or attribute the metadata doesn't have fails the render, and the
+  task becomes `DRAFT` on the same step without running Claude.
 
 #### Autopilot storage
 

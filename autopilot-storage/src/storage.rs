@@ -179,11 +179,14 @@ impl Storage {
             "SELECT ",
             task_columns!(),
             " FROM tasks
-             WHERE (?1 IS NULL OR project_id = ?1) AND (?2 IS NULL OR id = ?2)
+             WHERE (?1 IS NULL OR project_id = ?1)
+               AND (?2 IS NULL OR id = ?2)
+               AND (?3 IS NULL OR status = ?3)
              ORDER BY id"
         ))
         .bind(filter.project_id)
         .bind(filter.id)
+        .bind(filter.status.map(TaskStatus::as_str))
         .fetch_all(&self.pool)
         .await?;
 

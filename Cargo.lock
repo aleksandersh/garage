@@ -102,6 +102,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "autopilot-server"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "autopilot-common",
+ "autopilot-executor",
+ "autopilot-storage",
+ "autopilot-workflow",
+ "clap",
+ "libc",
+ "minijinja",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "autopilot-storage"
 version = "0.1.0"
 dependencies = [
@@ -703,6 +720,9 @@ name = "minijinja"
 version = "3.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00f5a04892e86ddb4fc254e9160835370b63a0d44042d3ab4725bc2dbcbab136"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "mio"

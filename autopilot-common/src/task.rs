@@ -97,6 +97,7 @@ impl TaskUpdate {
 pub struct TaskFilter {
     pub project_id: Option<i64>,
     pub id: Option<i64>,
+    pub status: Option<TaskStatus>,
 }
 
 #[cfg(test)]

@@ -455,11 +455,42 @@ async fn get_tasks_by_id() {
 }
 
 #[tokio::test]
+async fn get_tasks_by_status() {
+    let f = three_tasks().await;
+    for id in [1, 3] {
+        f.storage
+            .update_task(TaskUpdate {
+                status: Some(TaskStatus::Active),
+                ..update(id)
+            })
+            .await
+            .unwrap();
+    }
+
+    for (status, expected) in [
+        (TaskStatus::Active, &[1, 3][..]),
+        (TaskStatus::Draft, &[2]),
+        (TaskStatus::Finished, &[]),
+    ] {
+        let filter = TaskFilter {
+            status: Some(status),
+            ..TaskFilter::default()
+        };
+        assert_eq!(
+            ids(&f.storage.get_tasks(filter).await.unwrap()),
+            expected,
+            "{status}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn get_tasks_filters_combine_with_and() {
     let f = three_tasks().await;
     let filter = TaskFilter {
         project_id: Some(1),
         id: Some(3),
+        ..TaskFilter::default()
     };
     assert!(f.storage.get_tasks(filter).await.unwrap().is_empty());
 }

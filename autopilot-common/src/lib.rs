@@ -7,5 +7,5 @@ pub mod task;
 pub use effort::{Effort, ParseEffortError};
 pub use model::{Model, ParseModelError};
 pub use project::{NewProject, Project, ProjectFilter};
-pub use storage_config::StorageConfig;
+pub use storage_config::{StorageConfig, StorageConfigError};
 pub use task::{NewTask, ParseTaskStatusError, Task, TaskFilter, TaskStatus, TaskUpdate};

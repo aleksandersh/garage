@@ -1,5 +1,7 @@
 # Agent rules
 
+Always consult with the project specification @PROJECT_SPEC.md first.
+
 ## Code style
 
 - Do not write comments in code. This includes line comments (`//`), block comments (`/* */`) and

@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "autopilot-common",
     "autopilot-executor",
+    "autopilot-server",
     "autopilot-storage",
     "autopilot-storage-cli",
     "autopilot-workflow",

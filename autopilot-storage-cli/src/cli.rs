@@ -109,6 +109,7 @@ impl From<GetTasksArgs> for TaskFilter {
         TaskFilter {
             project_id: args.project_id,
             id: args.id,
+            status: None,
         }
     }
 }

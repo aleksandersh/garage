@@ -1,0 +1,626 @@
+mod support;
+
+use std::fs;
+use std::time::{Duration, Instant};
+
+use autopilot_common::{NewTask, StorageConfig, TaskStatus, TaskUpdate};
+use serde_json::{Value, json};
+use support::{Aps, EXAMPLE, Fixture, fails, is_running, sqlite_url, stderr, stdout, wait_until};
+use tempfile::TempDir;
+
+const INTERVAL: [&str; 2] = ["--interval", "1"];
+const WAIT_FOR_SIGNAL: &str = r#"touch "$dir/ready"; exec sleep 30"#;
+const GREETING: &str = "My name is Alex. What is yours?";
+const FAREWELL: &str = "OK, bye!";
+
+fn alex() -> Option<Value> {
+    Some(json!({"user_name": "Alex"}))
+}
+
+fn step(name: &str, prompt: &str, on_complete: Option<&str>) -> String {
+    let on_complete = on_complete
+        .map(|target| format!("on_complete = \"{target}\"\n"))
+        .unwrap_or_default();
+    format!("[[steps]]\nname = \"{name}\"\nprompt = \"{prompt}\"\n{on_complete}\n")
+}
+
+#[tokio::test]
+async fn prints_usage() {
+    let f = Fixture::new("").await;
+
+    let output = f.run(&["--help"]).await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stdout = stdout(&output);
+    for expected in [
+        "Usage: aps",
+        "--interval",
+        "[default: 10]",
+        "--workflow",
+        "[default: autopilot_workflow.toml]",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+}
+
+#[tokio::test]
+async fn usage_errors_exit_with_2_without_running_tasks() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let cases: [(&[&str], &str); 7] = [
+        (&["--interval", "0"], "--interval"),
+        (&["--interval=0"], "--interval"),
+        (&["--interval", "-5"], "-5"),
+        (&["--interval", "abc"], "--interval"),
+        (&["--interval", "1.5"], "--interval"),
+        (&["--interval"], "--interval"),
+        (&["--unknown"], "--unknown"),
+    ];
+
+    for (args, expected) in cases {
+        let stderr = fails(&f.run(args).await, 2);
+
+        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+    }
+    assert!(!f.started());
+    assert_eq!(f.get(task.id).await, task);
+}
+
+#[tokio::test]
+async fn invalid_workflow_exits_with_1_without_opening_storage() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("greeting"), alex()).await;
+    f.write(
+        "cycle.toml",
+        &[step("a", "Hi", Some("b")), step("b", "Bye", Some("a"))].concat(),
+    );
+    let unopened = f.path("unopened.db");
+    let cases = [
+        (
+            "missing.toml",
+            "error: cannot read workflow file 'missing.toml': No such file or directory",
+        ),
+        (
+            "cycle.toml",
+            "error: workflow file 'cycle.toml' is invalid:\n  on_complete links form a cycle: 'a' -> 'b' -> 'a'\n",
+        ),
+    ];
+
+    for (workflow, expected) in cases {
+        let default_db = f.run(&["--workflow", workflow]).await;
+        let other_db = Aps::start(
+            f.command()
+                .args(["--workflow", workflow])
+                .env(StorageConfig::URL_VAR, sqlite_url(&unopened)),
+        )
+        .finish()
+        .await;
+
+        for output in [default_db, other_db] {
+            let stderr = fails(&output, 1);
+            assert!(stderr.starts_with(expected), "{stderr}");
+        }
+    }
+    assert!(!unopened.exists());
+    assert!(!f.started());
+    assert_eq!(f.get(task.id).await, task);
+}
+
+#[tokio::test]
+async fn invalid_max_connections_exits_with_1() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+
+    for value in ["0", "-1", "abc", ""] {
+        let output = Aps::start(
+            f.command()
+                .args(INTERVAL)
+                .env(StorageConfig::MAX_CONNECTIONS_VAR, value),
+        )
+        .finish()
+        .await;
+
+        let stderr = fails(&output, 1);
+        assert!(
+            stderr.contains(StorageConfig::MAX_CONNECTIONS_VAR),
+            "{value:?}: {stderr}"
+        );
+    }
+    assert!(!f.started());
+    assert_eq!(f.get(task.id).await, task);
+}
+
+#[tokio::test]
+async fn unopenable_database_exits_with_1() {
+    let f = Fixture::new("").await;
+    let url = sqlite_url(&f.path("missing").join("x.db"));
+
+    let output = Aps::start(f.command().args(INTERVAL).env(StorageConfig::URL_VAR, &url))
+        .finish()
+        .await;
+
+    let stderr = fails(&output, 1);
+    assert!(stderr.contains(&url), "{stderr}");
+}
+
+#[tokio::test]
+async fn runs_with_default_workflow_and_database_in_working_directory() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(f.prompts(), [FAREWELL]);
+}
+
+#[tokio::test]
+async fn uses_database_url_from_environment() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let elsewhere = f.path("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("autopilot_workflow.toml"), EXAMPLE).unwrap();
+    let aps = Aps::start(
+        f.command()
+            .current_dir(&elsewhere)
+            .args(INTERVAL)
+            .env(StorageConfig::URL_VAR, sqlite_url(&f.path("autopilot.db"))),
+    );
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert!(!elsewhere.join("autopilot.db").exists());
+}
+
+#[tokio::test]
+async fn accepts_flags_with_and_without_equals_sign() {
+    let f = Fixture::new("").await;
+    let workflow = f.write("flows/custom.toml", &step("custom", "Custom", None));
+    let absolute = workflow.to_str().unwrap();
+    let cases: [&[&str]; 2] = [
+        &["--interval", "1", "--workflow", "flows/custom.toml"],
+        &["--interval=1", &format!("--workflow={absolute}")],
+    ];
+
+    for args in cases {
+        let task = f.task(Some("custom"), None).await;
+        let aps = f.spawn(args);
+
+        f.wait_for(task.id, TaskStatus::Finished, "custom").await;
+
+        aps.stop().await;
+    }
+    assert_eq!(f.prompts(), ["Custom", "Custom"]);
+}
+
+#[tokio::test]
+async fn runs_task_through_every_step_until_finished() {
+    let f = Fixture::new("").await;
+    let task = f
+        .add_task(NewTask {
+            project_id: f.project_id,
+            name: Some("Say hi".to_owned()),
+            step: Some("greeting".to_owned()),
+            status: Some(TaskStatus::Active),
+            metadata: alex(),
+        })
+        .await;
+    let aps = f.spawn(&["--interval", "60"]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            format!("-p {GREETING} --model claude-opus-4-6 --effort xhigh"),
+            format!("-p {FAREWELL} --model claude-opus-4-6 --effort xhigh"),
+        ]
+    );
+    assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
+    assert_eq!(finished.name, task.name);
+    assert_eq!(finished.project_id, task.project_id);
+    assert_eq!(finished.metadata, task.metadata);
+}
+
+#[tokio::test]
+async fn passes_model_and_effort_of_step() {
+    let f = Fixture::new("").await;
+    f.workflow(
+        "[[steps]]\nname = \"review\"\nprompt = \"Review it\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
+    );
+    let task = f.task(Some("review"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.runs(),
+        ["-p Review it --model claude-sonnet-5-5 --effort low"]
+    );
+}
+
+#[tokio::test]
+async fn runs_in_server_directory_when_project_has_no_directory() {
+    let f = Fixture::new("").await;
+    let project_id = f.add_project(None).await;
+    let task = f
+        .add_task(NewTask {
+            project_id,
+            step: Some("farewell".to_owned()),
+            status: Some(TaskStatus::Active),
+            ..NewTask::default()
+        })
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(f.cwds(), [f.root()]);
+}
+
+#[tokio::test]
+async fn renders_nested_metadata() {
+    let f = Fixture::new("").await;
+    f.workflow(&step("review", "Review {{ git.branch }}", None));
+    let task = f
+        .task(Some("review"), Some(json!({"git": {"branch": "feat-x"}})))
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    aps.stop().await;
+    assert_eq!(f.prompts(), ["Review feat-x"]);
+}
+
+#[tokio::test]
+async fn runs_oldest_task_through_its_workflow_first() {
+    let f = Fixture::new("").await;
+    f.workflow(
+        &[
+            step("greeting", "greeting {{ user_name }}", Some("farewell")),
+            step("farewell", "farewell {{ user_name }}", None),
+        ]
+        .concat(),
+    );
+    let one = f
+        .task(Some("greeting"), Some(json!({"user_name": "one"})))
+        .await;
+    let two = f
+        .task(Some("greeting"), Some(json!({"user_name": "two"})))
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
+    f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.prompts(),
+        [
+            "greeting one",
+            "farewell one",
+            "greeting two",
+            "farewell two"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn skips_active_tasks_without_a_workflow_step() {
+    let f = Fixture::new("").await;
+    let no_step = f.task(None, alex()).await;
+    let unknown = f.task(Some("unknown"), alex()).await;
+    let blank = f.task(Some(""), alex()).await;
+    let known = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(known.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    for task in [no_step, unknown, blank] {
+        assert_eq!(f.get(task.id).await, task);
+        assert!(!stderr.contains(&format!("task {}", task.id)), "{stderr}");
+    }
+    assert_eq!(f.prompts(), [GREETING, FAREWELL]);
+}
+
+#[tokio::test]
+async fn never_runs_inactive_tasks() {
+    let f = Fixture::new("").await;
+    let mut inactive = Vec::new();
+    for status in [
+        TaskStatus::Draft,
+        TaskStatus::Finished,
+        TaskStatus::Cancelled,
+    ] {
+        let task = f
+            .add_task(NewTask {
+                project_id: f.project_id,
+                step: Some("greeting".to_owned()),
+                status: Some(status),
+                metadata: alex(),
+                ..NewTask::default()
+            })
+            .await;
+        inactive.push(task);
+    }
+    let sentinel = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    aps.stop().await;
+    for task in inactive {
+        assert_eq!(f.get(task.id).await, task);
+    }
+    assert_eq!(f.prompts(), [FAREWELL]);
+}
+
+#[tokio::test]
+async fn picks_up_newly_activated_task_within_interval() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let draft = f
+        .add_task(NewTask {
+            project_id: f.project_id,
+            step: Some("farewell".to_owned()),
+            ..NewTask::default()
+        })
+        .await;
+    let aps = f.spawn(&["--interval", "2"]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    let activated = Instant::now();
+    f.storage
+        .update_task(TaskUpdate {
+            id: draft.id,
+            status: Some(TaskStatus::Active),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.wait_for(draft.id, TaskStatus::Finished, "farewell").await;
+
+    assert!(activated.elapsed() < Duration::from_millis(3500));
+    aps.stop().await;
+}
+
+#[tokio::test]
+async fn runs_one_claude_at_a_time() {
+    let f = Fixture::new(concat!(
+        r#"mkdir "$dir/lock" || touch "$dir/overlap"; "#,
+        r#"sleep 0.2; rmdir "$dir/lock""#
+    ))
+    .await;
+    let one = f.task(Some("greeting"), alex()).await;
+    let two = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
+    f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(f.prompts().len(), 4);
+    assert!(!f.stub_has("overlap"));
+}
+
+#[tokio::test]
+async fn missing_variable_drafts_task_without_starting_claude() {
+    let f = Fixture::new("").await;
+    let mut tasks = Vec::new();
+    for metadata in [
+        None,
+        Some(json!({})),
+        Some(Value::Null),
+        Some(json!([1, 2])),
+    ] {
+        tasks.push(f.task(Some("greeting"), metadata).await);
+    }
+    let aps = f.spawn(&INTERVAL);
+
+    for task in &tasks {
+        let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
+        assert_eq!(drafted.metadata, task.metadata);
+    }
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(!f.started());
+    for task in &tasks {
+        let reason = format!("task {}: failed to render prompt: ", task.id);
+        assert!(stderr.contains(&reason), "{stderr}");
+    }
+    assert!(stderr.contains("user_name"), "{stderr}");
+}
+
+#[tokio::test]
+async fn runs_prompt_without_variables_when_metadata_is_missing() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(f.prompts(), [FAREWELL]);
+}
+
+#[tokio::test]
+async fn non_zero_exit_drafts_task_on_its_step() {
+    let f = Fixture::new("exit 3").await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("task 1: exit code 3, now DRAFT on step 'greeting'"),
+        "{stderr}"
+    );
+    assert_eq!(f.prompts(), [GREETING]);
+}
+
+#[tokio::test]
+async fn missing_project_directory_drafts_task_without_starting_claude() {
+    let f = Fixture::new("").await;
+    let gone = f.path("gone");
+    let project_id = f.add_project(gone.to_str()).await;
+    let task = f
+        .add_task(NewTask {
+            project_id,
+            step: Some("farewell".to_owned()),
+            status: Some(TaskStatus::Active),
+            ..NewTask::default()
+        })
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(!f.started());
+    assert!(stderr.contains(gone.to_str().unwrap()), "{stderr}");
+}
+
+#[tokio::test]
+async fn missing_claude_drafts_tasks_and_keeps_running() {
+    let f = Fixture::new("").await;
+    let empty = TempDir::new().unwrap();
+    let one = f.task(Some("farewell"), None).await;
+    let two = f.task(Some("greeting"), alex()).await;
+    let mut aps = Aps::start(f.command().args(INTERVAL).env("PATH", empty.path()));
+
+    f.wait_for(one.id, TaskStatus::Draft, "farewell").await;
+    f.wait_for(two.id, TaskStatus::Draft, "greeting").await;
+
+    assert!(aps.is_running());
+    let stderr = stderr(&aps.stop().await);
+    assert!(stderr.contains("failed to start claude"), "{stderr}");
+}
+
+#[tokio::test]
+async fn empty_rendered_prompt_drafts_task() {
+    let f = Fixture::new("").await;
+    f.workflow(&step("echo", "{{ user_name }}", None));
+    let task = f.task(Some("echo"), Some(json!({"user_name": ""}))).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Draft, "echo").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(!f.started());
+    assert!(stderr.contains("prompt must not be empty"), "{stderr}");
+}
+
+#[tokio::test]
+async fn reactivated_task_reruns_failed_step() {
+    let f = Fixture::new(r#"[ -e "$dir/failed" ] || { touch "$dir/failed"; exit 3; }"#).await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+    f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Active),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+    aps.stop().await;
+    assert_eq!(f.prompts(), [GREETING, GREETING, FAREWELL]);
+}
+
+#[tokio::test]
+async fn prints_claude_output_between_progress_lines() {
+    let f = Fixture::new("echo out; echo err >&2").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let output = aps.stop().await;
+    assert_eq!(stdout(&output), "out\n");
+    assert_eq!(
+        stderr(&output),
+        "task 1: running step 'farewell'\nerr\ntask 1: success, now FINISHED on step 'farewell'\n"
+    );
+}
+
+#[tokio::test]
+async fn exits_at_once_on_signal_when_idle() {
+    for signal in [libc::SIGTERM, libc::SIGINT] {
+        let f = Fixture::new("").await;
+        let task = f.task(Some("farewell"), None).await;
+        let aps = f.spawn(&["--interval", "60"]);
+        f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+        let signalled = Instant::now();
+        aps.signal(signal);
+        let output = aps.finish().await;
+
+        assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+        assert!(signalled.elapsed() < Duration::from_secs(1), "{signal}");
+    }
+}
+
+#[tokio::test]
+async fn interrupt_stops_running_claude_and_drafts_task() {
+    let f = Fixture::new(WAIT_FOR_SIGNAL).await;
+    let running = f.task(Some("greeting"), alex()).await;
+    let next = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    aps.signal(libc::SIGINT);
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: signal 2, now DRAFT on step 'greeting'"),
+        "{stderr}"
+    );
+    let drafted = f.get(running.id).await;
+    assert_eq!(
+        (drafted.status, drafted.step.as_deref()),
+        (TaskStatus::Draft, Some("greeting"))
+    );
+    assert_eq!(f.get(next.id).await, next);
+    assert_eq!(f.prompts(), [GREETING]);
+    assert!(!is_running(f.stub_pid()));
+}
+
+#[tokio::test]
+async fn claude_handling_termination_completes_step() {
+    let f = Fixture::new(r#"trap 'exit 0' TERM; touch "$dir/ready"; while :; do sleep 0.1; done"#)
+        .await;
+    let running = f.task(Some("greeting"), alex()).await;
+    let next = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    aps.signal(libc::SIGTERM);
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let moved = f.get(running.id).await;
+    assert_eq!(
+        (moved.status, moved.step.as_deref()),
+        (TaskStatus::Active, Some("farewell"))
+    );
+    assert_eq!(f.get(next.id).await, next);
+    assert_eq!(f.prompts(), [GREETING]);
+    assert!(!is_running(f.stub_pid()));
+}
