@@ -1,7 +1,9 @@
 use std::ffi::OsString;
 use std::fmt;
+use std::fs;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
+use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 use std::str::FromStr;
 
@@ -67,6 +69,7 @@ pub struct Request {
     pub prompt: String,
     pub model: String,
     pub effort: Effort,
+    pub dir: Option<PathBuf>,
 }
 
 impl Request {
@@ -77,6 +80,7 @@ impl Request {
             prompt: prompt.into(),
             model: Self::DEFAULT_MODEL.to_owned(),
             effort: Effort::default(),
+            dir: None,
         }
     }
 
@@ -120,6 +124,12 @@ pub struct Output {
 pub enum ExecutorError {
     #[error("prompt must not be empty")]
     EmptyPrompt,
+    #[error("cannot run claude in directory '{}'", .dir.display())]
+    InvalidDir {
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("failed to start {program}")]
     Spawn {
         program: String,
@@ -193,8 +203,13 @@ impl Executor {
         if self.request.prompt.is_empty() {
             return Err(ExecutorError::EmptyPrompt);
         }
+        let mut command = Command::new(&self.program);
+        if let Some(dir) = &self.request.dir {
+            check_dir(dir)?;
+            command.current_dir(dir);
+        }
         while self.signals.try_recv().is_ok() {}
-        let mut child = Command::new(&self.program)
+        let mut child = command
             .args(self.request.claude_args())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -216,6 +231,18 @@ impl Executor {
             status: status.into(),
         })
     }
+}
+
+fn check_dir(dir: &Path) -> Result<(), ExecutorError> {
+    match fs::metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(()),
+        Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
+        Err(err) => Err(err),
+    }
+    .map_err(|source| ExecutorError::InvalidDir {
+        dir: dir.to_owned(),
+        source,
+    })
 }
 
 async fn read_to_end(stream: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
@@ -329,6 +356,57 @@ mod tests {
         let request = Request::new("hi");
         assert_eq!(request.model, "claude-opus-4-6");
         assert_eq!(request.effort, Effort::Xhigh);
+        assert_eq!(request.dir, None);
+    }
+
+    #[tokio::test]
+    async fn runs_claude_in_requested_dir() {
+        let stub = Stub::new(r#"pwd -P > "$dir/cwd""#);
+        let work = TempDir::new().unwrap();
+
+        stub.run(Request {
+            dir: Some(work.path().to_owned()),
+            ..Request::new("hi")
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(stub.path("cwd")).unwrap().trim_end(),
+            work.path().canonicalize().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_dir_is_rejected_without_starting_claude() {
+        let stub = Stub::new(r#"touch "$dir/started""#);
+        let work = TempDir::new().unwrap();
+        let file = work.path().join("file");
+        fs::write(&file, "").unwrap();
+
+        for (dir, kind) in [
+            (work.path().join("missing"), io::ErrorKind::NotFound),
+            (file, io::ErrorKind::NotADirectory),
+        ] {
+            let request = Request {
+                dir: Some(dir.clone()),
+                ..Request::new("hi")
+            };
+
+            let err = stub.run(request).await.unwrap_err();
+
+            match err {
+                ExecutorError::InvalidDir {
+                    dir: reported,
+                    source,
+                } => {
+                    assert_eq!(reported, dir);
+                    assert_eq!(source.kind(), kind);
+                }
+                err => panic!("unexpected error: {err:?}"),
+            }
+            assert!(!stub.path("started").exists());
+        }
     }
 
     #[tokio::test]

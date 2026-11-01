@@ -37,22 +37,29 @@ Executes prompt using Claude code non-interactive mode.
 Binary: `autopilot-executor`\
 Library: `autopilot-executor`
 
-- `autopilot-executor --model ? --effort ? --prompt ?`
+- `autopilot-executor --dir ? --model ? --effort ? --prompt ?`
+    - `dir` - (opt, default current directory)
     - `model` - (opt, default `claude-opus-4-6`)
     - `effort` - (opt, default `xhigh`)
     - `prompt` - (required) prompt to execute
 
 #### Autopilot workflow
 
-Stores projects and tasks using sqlite database. Provides API for other crates and standalone binary to access the
-database directly.
+Receives workflow TOML configuration and returns parsed and valid model.
 
 Binary: `autopilot-workflow`\
 Library: `autopilot-workflow`
 
-Input: TOML config of workflow.
+Input: TOML config of the workflow\
+Output: Workflow model
 
-TBD
+Step properties:
+
+- `name` (required)
+- `prompt` (required)
+- `model` (opt, default `claude-opus-4-6`)
+- `effort` (opt, default `xhigh`)
+- `on_complete` (opt)
 
 ##### Template for prompts
 
@@ -62,7 +69,8 @@ TBD
 
 #### Autopilot storage
 
-Database for task tracking.
+Stores projects and tasks using sqlite database. Provides API for other crates and standalone binary
+to access the database directly.
 
 Binary: `autopilot-storage` (crate: `autopilot-storage-cli`)\
 Library: `autopilot-storage`
@@ -72,8 +80,9 @@ Output of all the commands should be always in JSON format.
 
 - `autopilot-storage projects get --id ?`
     - `id` - (opt) get a single project by its ID
-- `autopilot-storage projects add --name ?`
+- `autopilot-storage projects add --name ? --directory`
     - `name` - (opt) name of the project
+    - `directory` - (opt) directory of the project
 - `autopilot-storage tasks get --project_id ? --id ?`
     - `project_id` - (opt) filter tasks by project_id
     - `id` - (opt) get a single task by its ID
@@ -110,6 +119,7 @@ projects
 
 - id: pk, bigint-integer, autoincrement
 - name: text
+- directory: text
 - created_at: datetime-integer
 
 tasks

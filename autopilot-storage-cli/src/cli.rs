@@ -1,3 +1,5 @@
+use std::fs;
+use std::io;
 use std::str::FromStr;
 
 use autopilot_common::{NewTask, TaskFilter, TaskStatus, TaskUpdate};
@@ -34,6 +36,8 @@ pub enum ProjectCommand {
     Add {
         #[arg(long, help = "Name of the project")]
         name: Option<String>,
+        #[arg(long, value_parser = canonical_directory, help = "Directory of the project, must exist")]
+        directory: Option<String>,
     },
 }
 
@@ -88,6 +92,16 @@ pub struct UpdateTaskArgs {
 fn status_parser() -> impl TypedValueParser<Value = TaskStatus> {
     PossibleValuesParser::new(TaskStatus::ALL.map(TaskStatus::as_str))
         .try_map(|status| status.parse::<TaskStatus>())
+}
+
+fn canonical_directory(path: &str) -> io::Result<String> {
+    let path = fs::canonicalize(path)?;
+    if !path.is_dir() {
+        return Err(io::ErrorKind::NotADirectory.into());
+    }
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "path is not valid Unicode"))
 }
 
 impl From<GetTasksArgs> for TaskFilter {

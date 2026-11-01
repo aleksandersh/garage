@@ -1,8 +1,8 @@
 use std::str::FromStr;
 
 use autopilot_common::{
-    NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig, Task, TaskFilter,
-    TaskStatus, TaskUpdate,
+    NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig, Task,
+    TaskFilter, TaskStatus, TaskUpdate,
 };
 use chrono::{DateTime, Utc};
 use sqlx::error::ErrorKind;
@@ -12,6 +12,7 @@ const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS projects (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT,
+        directory TEXT,
         created_at INTEGER NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS tasks (
@@ -27,9 +28,15 @@ const SCHEMA: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
 ];
 
+const ADDED_COLUMNS: [(&str, &str, &str); 1] = [(
+    "projects",
+    "directory",
+    "ALTER TABLE projects ADD COLUMN directory TEXT",
+)];
+
 macro_rules! project_columns {
     () => {
-        "id, name, created_at"
+        "id, name, directory, created_at"
     };
 }
 
@@ -92,6 +99,18 @@ impl Storage {
         for statement in SCHEMA {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
+        for (table, column, add_column) in ADDED_COLUMNS {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            )
+            .bind(table)
+            .bind(column)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !exists {
+                sqlx::query(add_column).execute(&mut *tx).await?;
+            }
+        }
         tx.commit().await
     }
 
@@ -99,13 +118,14 @@ impl Storage {
         self.pool.close().await;
     }
 
-    pub async fn create_project(&self, name: Option<&str>) -> Result<Project, StorageError> {
+    pub async fn create_project(&self, project: NewProject) -> Result<Project, StorageError> {
         let row: ProjectRow = sqlx::query_as(concat!(
-            "INSERT INTO projects (name, created_at) VALUES (?, ?)
+            "INSERT INTO projects (name, directory, created_at) VALUES (?, ?, ?)
              RETURNING ",
             project_columns!()
         ))
-        .bind(name)
+        .bind(project.name)
+        .bind(project.directory)
         .bind(now())
         .fetch_one(&self.pool)
         .await?;
@@ -234,6 +254,7 @@ fn timestamp(seconds: i64) -> Result<DateTime<Utc>, StorageError> {
 struct ProjectRow {
     id: i64,
     name: Option<String>,
+    directory: Option<String>,
     created_at: i64,
 }
 
@@ -244,6 +265,7 @@ impl TryFrom<ProjectRow> for Project {
         Ok(Project {
             id: row.id,
             name: row.name,
+            directory: row.directory,
             created_at: timestamp(row.created_at)?,
         })
     }

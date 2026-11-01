@@ -1,9 +1,11 @@
 use autopilot_common::{
-    NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskStatus, TaskUpdate,
+    NewProject, NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskStatus,
+    TaskUpdate,
 };
 use autopilot_storage::{Storage, StorageError};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
+use sqlx::SqlitePool;
 use tempfile::TempDir;
 
 struct Fixture {
@@ -29,6 +31,13 @@ async fn fixture() -> Fixture {
 fn assert_recent(at: DateTime<Utc>) {
     assert!((Utc::now() - at).num_seconds().abs() <= 5, "{at}");
     assert_eq!(at.timestamp_subsec_nanos(), 0, "{at}");
+}
+
+fn named(name: &str) -> NewProject {
+    NewProject {
+        name: Some(name.to_owned()),
+        ..NewProject::default()
+    }
 }
 
 fn new_task(project_id: i64) -> NewTask {
@@ -68,7 +77,7 @@ async fn reconnecting_keeps_existing_rows() {
         config,
         _dir,
     } = fixture().await;
-    let project = storage.create_project(Some("Alpha")).await.unwrap();
+    let project = storage.create_project(named("Alpha")).await.unwrap();
     storage.create_task(new_task(project.id)).await.unwrap();
     let before = all_tasks(&storage).await;
     storage.close().await;
@@ -95,26 +104,109 @@ async fn connect_to_missing_directory_reports_url() {
 }
 
 #[tokio::test]
+async fn connect_adds_directory_to_old_projects_table() {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("old.db").display()),
+        ..StorageConfig::default()
+    };
+    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+        .await
+        .unwrap();
+    sqlx::query(
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            created_at INTEGER NOT NULL
+        )",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO projects (name, created_at) VALUES ('Old', 1700000000)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let storage = Storage::connect(&config).await.unwrap();
+    storage
+        .create_project(NewProject {
+            name: Some("New".to_owned()),
+            directory: Some("/work/new".to_owned()),
+        })
+        .await
+        .unwrap();
+    storage.close().await;
+    let storage = Storage::connect(&config).await.unwrap();
+
+    let projects = storage
+        .get_projects(ProjectFilter::default())
+        .await
+        .unwrap();
+    let names_and_directories: Vec<_> = projects
+        .iter()
+        .map(|project| (project.name.as_deref(), project.directory.as_deref()))
+        .collect();
+    assert_eq!(
+        names_and_directories,
+        [(Some("Old"), None), (Some("New"), Some("/work/new"))]
+    );
+}
+
+#[tokio::test]
 async fn create_project_with_name() {
     let f = fixture().await;
-    let project = f.storage.create_project(Some("Alpha")).await.unwrap();
+    let project = f.storage.create_project(named("Alpha")).await.unwrap();
 
     assert_eq!(project.id, 1);
     assert_eq!(project.name.as_deref(), Some("Alpha"));
+    assert_eq!(project.directory, None);
     assert_recent(project.created_at);
+}
+
+#[tokio::test]
+async fn create_project_with_directory() {
+    let f = fixture().await;
+
+    let created = f
+        .storage
+        .create_project(NewProject {
+            directory: Some("/work/alpha".to_owned()),
+            ..named("Alpha")
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(created.directory.as_deref(), Some("/work/alpha"));
+    assert_eq!(
+        f.storage
+            .get_projects(ProjectFilter::default())
+            .await
+            .unwrap(),
+        [created]
+    );
 }
 
 #[tokio::test]
 async fn create_project_without_name() {
     let f = fixture().await;
-    let project = f.storage.create_project(None).await.unwrap();
+    let project = f
+        .storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
     assert_eq!(project.name, None);
 }
 
 async fn two_projects() -> (Fixture, [Project; 2]) {
     let f = fixture().await;
-    let alpha = f.storage.create_project(Some("Alpha")).await.unwrap();
-    let unnamed = f.storage.create_project(None).await.unwrap();
+    let alpha = f.storage.create_project(named("Alpha")).await.unwrap();
+    let unnamed = f
+        .storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
     (f, [alpha, unnamed])
 }
 
@@ -173,7 +265,10 @@ async fn get_projects_from_empty_database_returns_empty() {
 #[tokio::test]
 async fn create_task_with_defaults() {
     let f = fixture().await;
-    f.storage.create_project(None).await.unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
 
     let created = f.storage.create_task(new_task(1)).await.unwrap();
 
@@ -191,7 +286,10 @@ async fn create_task_with_defaults() {
 #[tokio::test]
 async fn create_task_with_all_fields() {
     let f = fixture().await;
-    f.storage.create_project(None).await.unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
 
     let created = f
         .storage
@@ -216,7 +314,10 @@ async fn create_task_with_all_fields() {
 #[tokio::test]
 async fn metadata_round_trips() {
     let f = fixture().await;
-    f.storage.create_project(None).await.unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
 
     for metadata in [
         json!({}),
@@ -242,7 +343,10 @@ async fn metadata_round_trips() {
 #[tokio::test]
 async fn create_task_for_missing_project_fails() {
     let f = fixture().await;
-    f.storage.create_project(None).await.unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
 
     let err = f.storage.create_task(new_task(999)).await.unwrap_err();
 
@@ -252,8 +356,14 @@ async fn create_task_for_missing_project_fails() {
 
 async fn three_tasks() -> Fixture {
     let f = fixture().await;
-    f.storage.create_project(None).await.unwrap();
-    f.storage.create_project(None).await.unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
     for project_id in [1, 1, 2] {
         f.storage.create_task(new_task(project_id)).await.unwrap();
     }
@@ -308,8 +418,14 @@ async fn get_missing_task_returns_empty() {
 
 async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
     let f = fixture().await;
-    f.storage.create_project(None).await.unwrap();
-    f.storage.create_project(None).await.unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
     let created = f
         .storage
         .create_task(NewTask {

@@ -1,12 +1,13 @@
 mod support;
 
+use std::fs;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 use support::{fails, run, succeeds};
 use tempfile::TempDir;
 
-const PROJECT_KEYS: [&str; 3] = ["id", "name", "created_at"];
+const PROJECT_KEYS: [&str; 4] = ["id", "name", "directory", "created_at"];
 const TASK_KEYS: [&str; 8] = [
     "id",
     "project_id",
@@ -128,7 +129,7 @@ fn example_user_flow() {
     let project = db.ok(&["projects", "add", "--name", "Backend project"]);
     assert_eq!(
         without_timestamps(&project),
-        json!({"id": 1, "name": "Backend project"})
+        json!({"id": 1, "name": "Backend project", "directory": null})
     );
 
     let task = db.ok(&[
@@ -229,8 +230,35 @@ fn add_project_without_name() {
 
     assert_keys(&project, &PROJECT_KEYS);
     assert_eq!(project["name"], Value::Null);
+    assert_eq!(project["directory"], Value::Null);
     assert!(project["id"].is_i64());
     assert_recent(&project["created_at"]);
+}
+
+#[test]
+fn add_project_with_directory_stores_canonical_path() {
+    let db = Db::new();
+    let sub = db.dir.path().join("sub");
+    fs::create_dir(&sub).unwrap();
+    let canonical = sub.canonicalize().unwrap();
+
+    let project = db.ok(&["projects", "add", "--name", "Alpha", "--directory", "sub"]);
+
+    assert_eq!(project["directory"], canonical.to_str().unwrap());
+    assert_eq!(db.ok(&["projects", "get"]), json!([project]));
+}
+
+#[test]
+fn add_project_with_invalid_directory_is_usage_error() {
+    let db = Db::new();
+    fs::write(db.dir.path().join("file"), "").unwrap();
+
+    for directory in ["missing", "file", ""] {
+        let stderr = db.fails(2, &["projects", "add", "--directory", directory]);
+
+        assert!(stderr.contains("--directory"), "{directory:?}: {stderr}");
+    }
+    assert!(!db.dir.path().join("autopilot.db").exists());
 }
 
 #[test]

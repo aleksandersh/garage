@@ -1,5 +1,6 @@
 mod support;
 
+use std::fs;
 use std::process::Stdio;
 
 use support::{
@@ -84,9 +85,10 @@ fn passes_prompt_starting_with_dash_as_text() {
 
 #[test]
 fn usage_errors_do_not_start_claude() {
-    let cases: [(&[&str], &str); 5] = [
+    let cases: [(&[&str], &str); 6] = [
         (&[], "--prompt"),
         (&["--prompt", ""], "--prompt"),
+        (&["--prompt", "hi", "--dir", ""], "--dir"),
         (
             &["--prompt", "hi", "--effort", "extreme"],
             "low, medium, high, xhigh, max",
@@ -117,6 +119,7 @@ fn prints_usage() {
         "--prompt",
         "--model",
         "--effort",
+        "--dir",
         "claude-opus-4-6",
         "xhigh",
     ] {
@@ -167,6 +170,50 @@ fn claude_runs_in_callers_directory_and_environment() {
         work.path().canonicalize().unwrap().to_str().unwrap()
     );
     assert_eq!(stub.read("env"), "visible");
+}
+
+#[test]
+fn claude_runs_in_given_dir() {
+    let caller = TempDir::new().unwrap();
+    let work = caller.path().join("work");
+    fs::create_dir(&work).unwrap();
+    let absolute = work.to_str().unwrap();
+
+    for dir in [absolute, "work"] {
+        let stub = Stub::new(r#"pwd -P > "$dir/cwd""#);
+
+        let output = stub
+            .command()
+            .args(["--prompt", "hi", "--dir", dir])
+            .current_dir(caller.path())
+            .output()
+            .unwrap();
+
+        succeeds(&output);
+        assert_eq!(
+            stub.read("cwd").trim_end(),
+            work.canonicalize().unwrap().to_str().unwrap(),
+            "{dir}"
+        );
+    }
+}
+
+#[test]
+fn reports_invalid_dir() {
+    let work = TempDir::new().unwrap();
+    let file = work.path().join("file");
+    fs::write(&file, "").unwrap();
+
+    for dir in [work.path().join("missing"), file] {
+        let stub = Stub::new("");
+        let dir = dir.to_str().unwrap();
+
+        let stderr = fails(&stub.run(&["--prompt", "hi", "--dir", dir]), 1);
+
+        assert!(stderr.starts_with("error:"), "{stderr}");
+        assert!(stderr.contains(dir), "{stderr}");
+        assert!(!stub.started(), "{dir}");
+    }
 }
 
 #[test]

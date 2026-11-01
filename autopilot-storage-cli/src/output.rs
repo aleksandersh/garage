@@ -8,6 +8,7 @@ use serde_json::Value;
 pub struct ProjectJson<'a> {
     id: i64,
     name: Option<&'a str>,
+    directory: Option<&'a str>,
     created_at: i64,
 }
 
@@ -16,6 +17,7 @@ impl<'a> From<&'a Project> for ProjectJson<'a> {
         ProjectJson {
             id: project.id,
             name: project.name.as_deref(),
+            directory: project.directory.as_deref(),
             created_at: project.created_at.timestamp(),
         }
     }
@@ -64,16 +66,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn project_keys_are_ordered_and_unset_name_is_null() {
+    fn project_keys_are_ordered_and_unset_fields_are_null() {
         let project = Project {
             id: 1,
             name: None,
+            directory: None,
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
         };
 
         assert_eq!(
             serde_json::to_string(&ProjectJson::from(&project)).unwrap(),
-            r#"{"id":1,"name":null,"created_at":1700000000}"#
+            r#"{"id":1,"name":null,"directory":null,"created_at":1700000000}"#
+        );
+    }
+
+    #[test]
+    fn project_directory_is_a_string() {
+        let project = Project {
+            id: 2,
+            name: Some("Backend".to_owned()),
+            directory: Some("/work/backend".to_owned()),
+            created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
+        };
+
+        assert_eq!(
+            serde_json::to_string(&ProjectJson::from(&project)).unwrap(),
+            r#"{"id":2,"name":"Backend","directory":"/work/backend","created_at":1700000000}"#
         );
     }
 

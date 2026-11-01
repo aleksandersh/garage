@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::pin::pin;
 use std::process::ExitCode;
 
@@ -20,6 +21,11 @@ struct Cli {
     model: String,
     #[arg(long, value_parser = effort_parser(), default_value_t, help = "Effort level for the run")]
     effort: Effort,
+    #[arg(
+        long,
+        help = "Directory to run claude in, defaults to the current directory"
+    )]
+    dir: Option<PathBuf>,
 }
 
 impl From<Cli> for Request {
@@ -28,6 +34,7 @@ impl From<Cli> for Request {
             prompt: cli.prompt,
             model: cli.model,
             effort: cli.effort,
+            dir: cli.dir,
         }
     }
 }

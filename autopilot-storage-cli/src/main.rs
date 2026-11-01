@@ -6,7 +6,7 @@ use std::num::NonZeroU32;
 use std::process::ExitCode;
 
 use anyhow::{Context, bail};
-use autopilot_common::{ProjectFilter, StorageConfig};
+use autopilot_common::{NewProject, ProjectFilter, StorageConfig};
 use autopilot_storage::Storage;
 use clap::Parser;
 
@@ -42,8 +42,10 @@ async fn execute(storage: &Storage, command: Command) -> anyhow::Result<()> {
             let projects = storage.get_projects(ProjectFilter { id }).await?;
             print_json(&projects.iter().map(ProjectJson::from).collect::<Vec<_>>())
         }
-        Command::Projects(ProjectCommand::Add { name }) => {
-            let project = storage.create_project(name.as_deref()).await?;
+        Command::Projects(ProjectCommand::Add { name, directory }) => {
+            let project = storage
+                .create_project(NewProject { name, directory })
+                .await?;
             print_json(&ProjectJson::from(&project))
         }
         Command::Tasks(TaskCommand::Get(args)) => {

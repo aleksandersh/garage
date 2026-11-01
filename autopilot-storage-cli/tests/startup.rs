@@ -2,7 +2,7 @@ mod support;
 
 use std::path::Path;
 
-use autopilot_common::{NewTask, StorageConfig, TaskFilter};
+use autopilot_common::{NewProject, NewTask, StorageConfig, TaskFilter};
 use autopilot_storage::Storage;
 use serde_json::json;
 use support::{fails, run, succeeds};
@@ -64,7 +64,13 @@ async fn rerun_keeps_existing_rows() {
         ..StorageConfig::default()
     };
     let storage = Storage::connect(&config).await.unwrap();
-    let project = storage.create_project(Some("Alpha")).await.unwrap();
+    let project = storage
+        .create_project(NewProject {
+            name: Some("Alpha".to_owned()),
+            ..NewProject::default()
+        })
+        .await
+        .unwrap();
     for name in ["one", "two"] {
         storage
             .create_task(NewTask {
