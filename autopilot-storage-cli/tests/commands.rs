@@ -8,12 +8,13 @@ use support::{fails, run, succeeds};
 use tempfile::TempDir;
 
 const PROJECT_KEYS: [&str; 4] = ["id", "name", "directory", "created_at"];
-const TASK_KEYS: [&str; 8] = [
+const TASK_KEYS: [&str; 9] = [
     "id",
     "project_id",
     "name",
     "status",
-    "step",
+    "target_step",
+    "passed_steps",
     "metadata",
     "created_at",
     "updated_at",
@@ -114,7 +115,7 @@ fn one_task(metadata: &str) -> (Db, Value) {
         "1",
         "--name",
         "A",
-        "--step",
+        "--target_step",
         "s1",
         "--metadata",
         metadata,
@@ -139,7 +140,7 @@ fn example_user_flow() {
         "1",
         "--name",
         "Code review",
-        "--step",
+        "--target_step",
         "git_code_review",
         "--metadata",
         r#"{"git_branch": "feature-1"}"#,
@@ -151,7 +152,8 @@ fn example_user_flow() {
             "project_id": 1,
             "name": "Code review",
             "status": "DRAFT",
-            "step": "git_code_review",
+            "target_step": "git_code_review",
+            "passed_steps": [],
             "metadata": {"git_branch": "feature-1"},
         })
     );
@@ -164,7 +166,8 @@ fn example_user_flow() {
             "project_id": 1,
             "name": "Code review",
             "status": "ACTIVE",
-            "step": "git_code_review",
+            "target_step": "git_code_review",
+            "passed_steps": [],
             "metadata": {"git_branch": "feature-1"},
         })
     );
@@ -338,7 +341,8 @@ fn add_task_with_defaults() {
             "project_id": 1,
             "name": null,
             "status": "DRAFT",
-            "step": null,
+            "target_step": null,
+            "passed_steps": [],
             "metadata": null,
         })
     );
@@ -465,9 +469,10 @@ fn metadata_round_trips_as_json_value() {
 fn update_changes_only_given_fields() {
     let (db, before) = one_task(r#"{"a": 1}"#);
 
-    let updated = db.ok(&["tasks", "update", "--id", "1", "--step", "s2"]);
+    let updated = db.ok(&["tasks", "update", "--id", "1", "--target_step", "s2"]);
 
-    assert_eq!(updated["step"], "s2");
+    assert_eq!(updated["target_step"], "s2");
+    assert_eq!(updated["passed_steps"], before["passed_steps"]);
     assert_eq!(updated["name"], "A");
     assert_eq!(updated["project_id"], before["project_id"]);
     assert_eq!(updated["status"], before["status"]);
@@ -475,6 +480,82 @@ fn update_changes_only_given_fields() {
     assert_eq!(updated["created_at"], before["created_at"]);
     assert!(updated["updated_at"].as_i64() >= before["updated_at"].as_i64());
     assert_eq!(db.task(1), updated);
+}
+
+#[test]
+fn update_replaces_and_resets_passed_steps() {
+    let (db, before) = one_task("{}");
+
+    let updated = db.ok(&[
+        "tasks",
+        "update",
+        "--id",
+        "1",
+        "--passed_steps",
+        r#"["create_worktree", "checkout_branch"]"#,
+    ]);
+
+    assert_eq!(
+        updated["passed_steps"],
+        json!(["create_worktree", "checkout_branch"])
+    );
+    assert_eq!(updated["target_step"], before["target_step"]);
+    assert_eq!(db.task(1), updated);
+
+    let renamed = db.ok(&["tasks", "update", "--id", "1", "--target_step", "s2"]);
+    assert_eq!(renamed["passed_steps"], updated["passed_steps"]);
+
+    let reset = db.ok(&["tasks", "update", "--id", "1", "--passed_steps", "[]"]);
+    assert_eq!(reset["passed_steps"], json!([]));
+    assert_eq!(db.task(1), reset);
+}
+
+#[test]
+fn invalid_passed_steps_are_usage_errors() {
+    let (db, before) = one_task("{}");
+
+    for passed_steps in [
+        "",
+        "create_worktree",
+        r#""create_worktree""#,
+        "[1]",
+        "{}",
+        "[null]",
+    ] {
+        let stderr = db.fails(
+            2,
+            &[
+                "tasks",
+                "update",
+                "--id",
+                "1",
+                "--passed_steps",
+                passed_steps,
+            ],
+        );
+
+        assert!(
+            stderr.contains("--passed_steps"),
+            "{passed_steps:?}: {stderr}"
+        );
+    }
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn step_option_is_gone_and_add_takes_no_passed_steps() {
+    let (db, before) = one_task("{}");
+
+    for args in [
+        &["tasks", "add", "--project_id", "1", "--step", "s1"][..],
+        &["tasks", "update", "--id", "1", "--step", "s2"],
+        &["tasks", "add", "--project_id", "1", "--passed_steps", "[]"],
+    ] {
+        let stderr = db.fails(2, args);
+
+        assert!(stderr.contains("unexpected argument"), "{args:?}: {stderr}");
+    }
+    assert_eq!(db.all_tasks(), json!([before]));
 }
 
 #[test]
@@ -521,7 +602,7 @@ fn update_with_only_id_changes_nothing() {
 fn update_without_id_is_usage_error() {
     let (db, before) = one_task("{}");
 
-    let stderr = db.fails(2, &["tasks", "update", "--step", "s2"]);
+    let stderr = db.fails(2, &["tasks", "update", "--target_step", "s2"]);
 
     assert!(stderr.contains("--id"), "{stderr}");
     assert_eq!(db.task(1), before);
@@ -531,7 +612,7 @@ fn update_without_id_is_usage_error() {
 fn update_missing_task_fails() {
     let (db, _) = one_task("{}");
 
-    let stderr = db.fails(1, &["tasks", "update", "--id", "42", "--step", "s2"]);
+    let stderr = db.fails(1, &["tasks", "update", "--id", "42", "--target_step", "s2"]);
 
     assert!(stderr.contains("error: task 42 not found"), "{stderr}");
 }
@@ -549,7 +630,7 @@ fn update_to_missing_project_fails_and_keeps_task() {
             "1",
             "--project_id",
             "999",
-            "--step",
+            "--target_step",
             "s2",
         ],
     );
@@ -578,7 +659,8 @@ fn add_property_keeps_other_keys() {
         json!({"branch": "main", "prd_path": "/path/to/prd.md"})
     );
     assert_eq!(updated["name"], before["name"]);
-    assert_eq!(updated["step"], before["step"]);
+    assert_eq!(updated["target_step"], before["target_step"]);
+    assert_eq!(updated["passed_steps"], before["passed_steps"]);
     assert_eq!(updated["status"], before["status"]);
     assert_eq!(updated["created_at"], before["created_at"]);
     assert!(updated["updated_at"].as_i64() >= before["updated_at"].as_i64());

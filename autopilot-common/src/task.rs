@@ -58,7 +58,8 @@ pub struct Task {
     pub project_id: i64,
     pub name: Option<String>,
     pub status: TaskStatus,
-    pub step: Option<String>,
+    pub target_step: Option<String>,
+    pub passed_steps: Vec<String>,
     pub metadata: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -68,7 +69,7 @@ pub struct Task {
 pub struct NewTask {
     pub project_id: i64,
     pub name: Option<String>,
-    pub step: Option<String>,
+    pub target_step: Option<String>,
     pub status: Option<TaskStatus>,
     pub metadata: Option<Value>,
 }
@@ -78,7 +79,8 @@ pub struct TaskUpdate {
     pub id: i64,
     pub project_id: Option<i64>,
     pub name: Option<String>,
-    pub step: Option<String>,
+    pub target_step: Option<String>,
+    pub passed_steps: Option<Vec<String>>,
     pub status: Option<TaskStatus>,
     pub metadata: Option<Value>,
 }
@@ -87,7 +89,8 @@ impl TaskUpdate {
     pub fn is_empty(&self) -> bool {
         self.project_id.is_none()
             && self.name.is_none()
-            && self.step.is_none()
+            && self.target_step.is_none()
+            && self.passed_steps.is_none()
             && self.status.is_none()
             && self.metadata.is_none()
     }
@@ -148,7 +151,14 @@ mod tests {
         assert!(update.is_empty());
         assert!(
             !TaskUpdate {
-                step: Some("s2".to_owned()),
+                target_step: Some("s2".to_owned()),
+                ..update.clone()
+            }
+            .is_empty()
+        );
+        assert!(
+            !TaskUpdate {
+                passed_steps: Some(Vec::new()),
                 ..update
             }
             .is_empty()

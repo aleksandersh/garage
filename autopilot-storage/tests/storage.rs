@@ -163,7 +163,7 @@ async fn connect_adds_directory_to_old_projects_table() {
 }
 
 #[tokio::test]
-async fn connect_renames_stage_to_step_in_old_tasks_table() {
+async fn connect_renames_stage_to_target_step_in_old_tasks_table() {
     let dir = TempDir::new().unwrap();
     let config = StorageConfig {
         url: format!("sqlite://{}", dir.path().join("old.db").display()),
@@ -201,23 +201,80 @@ async fn connect_renames_stage_to_step_in_old_tasks_table() {
     storage.close().await;
     let storage = Storage::connect(&config).await.unwrap();
 
-    assert_eq!(task(&storage, 1).await.step.as_deref(), Some("review"));
+    let old = task(&storage, 1).await;
+    assert_eq!(old.target_step.as_deref(), Some("review"));
+    assert!(old.passed_steps.is_empty());
     let created = storage
         .create_task(NewTask {
-            step: Some("plan".to_owned()),
+            target_step: Some("plan".to_owned()),
             ..new_task(1)
         })
         .await
         .unwrap();
     let updated = storage
         .update_task(TaskUpdate {
-            step: Some("implement".to_owned()),
+            target_step: Some("implement".to_owned()),
             ..update(created.id)
         })
         .await
         .unwrap();
-    assert_eq!(updated.step.as_deref(), Some("implement"));
+    assert_eq!(updated.target_step.as_deref(), Some("implement"));
     assert_eq!(task(&storage, created.id).await, updated);
+}
+
+#[tokio::test]
+async fn connect_renames_step_to_target_step_and_adds_passed_steps() {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("old.db").display()),
+        ..StorageConfig::default()
+    };
+    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+        .await
+        .unwrap();
+    for statement in [
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            directory TEXT,
+            created_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            name TEXT,
+            status TEXT NOT NULL,
+            step TEXT,
+            metadata JSONB,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        "INSERT INTO projects (name, created_at) VALUES ('Old', 1700000000)",
+        "INSERT INTO tasks (project_id, name, status, step, metadata, created_at, updated_at)
+         VALUES (1, 'Old task', 'ACTIVE', 'write_code', jsonb('{\"k\": 1}'), 1700000000, 1700000000)",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let storage = Storage::connect(&config).await.unwrap();
+    storage.close().await;
+    let storage = Storage::connect(&config).await.unwrap();
+
+    let old = task(&storage, 1).await;
+    assert_eq!(old.target_step.as_deref(), Some("write_code"));
+    assert!(old.passed_steps.is_empty());
+    assert_eq!(old.metadata, Some(json!({"k": 1})));
+    let updated = storage
+        .update_task(TaskUpdate {
+            passed_steps: Some(vec!["create_worktree".to_owned()]),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.passed_steps, ["create_worktree"]);
+    assert_eq!(updated.target_step.as_deref(), Some("write_code"));
+    assert_eq!(task(&storage, 1).await, updated);
 }
 
 #[tokio::test]
@@ -342,7 +399,8 @@ async fn create_task_with_defaults() {
     assert_eq!(created.project_id, 1);
     assert_eq!(created.status, TaskStatus::Draft);
     assert_eq!(created.name, None);
-    assert_eq!(created.step, None);
+    assert_eq!(created.target_step, None);
+    assert!(created.passed_steps.is_empty());
     assert_eq!(created.metadata, None);
     assert_eq!(created.created_at, created.updated_at);
     assert_recent(created.created_at);
@@ -362,7 +420,7 @@ async fn create_task_with_all_fields() {
         .create_task(NewTask {
             project_id: 1,
             name: Some("Write docs".to_owned()),
-            step: Some("review".to_owned()),
+            target_step: Some("review".to_owned()),
             status: Some(TaskStatus::Active),
             metadata: Some(json!({"k": 1})),
         })
@@ -373,7 +431,7 @@ async fn create_task_with_all_fields() {
     assert_eq!(stored, created);
     assert_eq!(stored.name.as_deref(), Some("Write docs"));
     assert_eq!(stored.status, TaskStatus::Active);
-    assert_eq!(stored.step.as_deref(), Some("review"));
+    assert_eq!(stored.target_step.as_deref(), Some("review"));
     assert_eq!(stored.metadata, Some(json!({"k": 1})));
 }
 
@@ -527,7 +585,7 @@ async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
         .storage
         .create_task(NewTask {
             name: Some("A".to_owned()),
-            step: Some("s1".to_owned()),
+            target_step: Some("s1".to_owned()),
             metadata,
             ..new_task(1)
         })
@@ -543,13 +601,14 @@ async fn update_changes_only_provided_fields() {
     let updated = f
         .storage
         .update_task(TaskUpdate {
-            step: Some("s2".to_owned()),
+            target_step: Some("s2".to_owned()),
             ..update(1)
         })
         .await
         .unwrap();
 
-    assert_eq!(updated.step.as_deref(), Some("s2"));
+    assert_eq!(updated.target_step.as_deref(), Some("s2"));
+    assert_eq!(updated.passed_steps, before.passed_steps);
     assert_eq!(updated.name.as_deref(), Some("A"));
     assert_eq!(updated.project_id, before.project_id);
     assert_eq!(updated.status, before.status);
@@ -574,6 +633,75 @@ async fn update_replaces_metadata() {
 
     assert_eq!(updated.metadata, Some(json!({"b": 2})));
     assert_eq!(task(&f.storage, 1).await.metadata, Some(json!({"b": 2})));
+}
+
+#[tokio::test]
+async fn update_replaces_passed_steps() {
+    let (f, before) = one_task(None).await;
+    let steps = vec!["create_worktree".to_owned(), "checkout_branch".to_owned()];
+
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            passed_steps: Some(steps.clone()),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(updated.passed_steps, steps);
+    assert_eq!(updated.target_step, before.target_step);
+    assert_eq!(task(&f.storage, 1).await, updated);
+
+    let kept = f
+        .storage
+        .update_task(TaskUpdate {
+            target_step: Some("s2".to_owned()),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(kept.passed_steps, steps);
+
+    let reset = f
+        .storage
+        .update_task(TaskUpdate {
+            passed_steps: Some(Vec::new()),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+    assert!(reset.passed_steps.is_empty());
+    assert_eq!(task(&f.storage, 1).await, reset);
+}
+
+#[tokio::test]
+async fn stored_passed_steps_other_than_a_string_array_fail() {
+    let (f, _) = one_task(None).await;
+    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
+
+    for stored in [r#"{"a": 1}"#, "[1, 2]", r#""create_worktree""#] {
+        sqlx::query("UPDATE tasks SET passed_steps = jsonb(?1) WHERE id = 1")
+            .bind(stored)
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let err = f
+            .storage
+            .get_tasks(TaskFilter::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::InvalidPassedSteps(1)),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "stored passed steps of task 1 are not a JSON array of strings"
+        );
+    }
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -626,7 +754,7 @@ async fn update_missing_task_fails_with_not_found() {
     for request in [
         update(42),
         TaskUpdate {
-            step: Some("s2".to_owned()),
+            target_step: Some("s2".to_owned()),
             ..update(42)
         },
     ] {
@@ -644,7 +772,7 @@ async fn update_to_missing_project_fails_and_keeps_task() {
         .storage
         .update_task(TaskUpdate {
             project_id: Some(999),
-            step: Some("s2".to_owned()),
+            target_step: Some("s2".to_owned()),
             ..update(1)
         })
         .await
@@ -669,7 +797,7 @@ async fn set_property_keeps_other_keys() {
         Some(json!({"branch": "main", "prd_path": "/path/to/prd.md"}))
     );
     assert_eq!(updated.name, before.name);
-    assert_eq!(updated.step, before.step);
+    assert_eq!(updated.target_step, before.target_step);
     assert_eq!(updated.status, before.status);
     assert_eq!(updated.created_at, before.created_at);
     assert!(updated.updated_at >= before.updated_at);

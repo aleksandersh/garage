@@ -6,8 +6,9 @@ use support::{EXAMPLE, Workspace, fails, succeeds};
 
 const EXAMPLE_JSON: &str = concat!(
     r#"{"steps":[{"name":"greeting","prompt":"My name is {{ user_name }}. What is yours?","#,
-    r#""model":"claude-opus-4-6","effort":"xhigh","on_complete":"farewell"},"#,
-    r#"{"name":"farewell","prompt":"OK, bye!","model":"claude-opus-4-6","effort":"xhigh","on_complete":null}]}"#,
+    r#""model":"claude-opus-4-6","effort":"xhigh","on_complete":"farewell","dependencies":[]},"#,
+    r#"{"name":"farewell","prompt":"OK, bye!","model":"claude-opus-4-6","effort":"xhigh","on_complete":null,"#,
+    r#""dependencies":[]}]}"#,
     "\n"
 );
 
@@ -70,6 +71,36 @@ on_complete = "missing"
     assert!(lines[1].contains("duplicate name 'greeting'"), "{stderr}");
     assert!(lines[2].contains("invalid effort 'extreme'"), "{stderr}");
     assert!(lines[3].contains("on_complete 'missing'"), "{stderr}");
+}
+
+#[test]
+fn prints_dependencies_and_names_undefined_ones() {
+    let workspace = Workspace::new();
+    workspace.write(
+        "pipeline.toml",
+        "[[steps]]\nname = \"prepare\"\nprompt = \"Prepare\"\n\n[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"prepare\"]\n",
+    );
+    workspace.write(
+        "undefined.toml",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"undefined_step\"]\n",
+    );
+
+    let stdout = succeeds(&workspace.run(&["--path", "pipeline.toml"]));
+    let stderr = fails(&workspace.run(&["--path", "undefined.toml"]), 1);
+
+    assert!(
+        stdout.contains(r#""name":"prepare","prompt":"Prepare","model":"claude-opus-4-6","effort":"xhigh","on_complete":null,"dependencies":[]"#),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(r#""on_complete":null,"dependencies":["prepare"]}"#),
+        "{stdout}"
+    );
+    assert_eq!(
+        stderr.lines().nth(1),
+        Some("  step #1 'code': dependency 'undefined_step' does not match any step name"),
+        "{stderr}"
+    );
 }
 
 #[test]

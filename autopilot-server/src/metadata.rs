@@ -123,6 +123,7 @@ mod tests {
             model,
             effort,
             on_complete: None,
+            dependencies: Vec::new(),
         }
     }
 

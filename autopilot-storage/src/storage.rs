@@ -21,7 +21,8 @@ const SCHEMA: [&str; 3] = [
         project_id INTEGER NOT NULL REFERENCES projects(id),
         name TEXT,
         status TEXT NOT NULL,
-        step TEXT,
+        target_step TEXT,
+        passed_steps JSONB,
         metadata JSONB,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -29,17 +30,31 @@ const SCHEMA: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
 ];
 
-const ADDED_COLUMNS: [(&str, &str, &str); 1] = [(
-    "projects",
-    "directory",
-    "ALTER TABLE projects ADD COLUMN directory TEXT",
-)];
+const ADDED_COLUMNS: [(&str, &str, &str); 2] = [
+    (
+        "projects",
+        "directory",
+        "ALTER TABLE projects ADD COLUMN directory TEXT",
+    ),
+    (
+        "tasks",
+        "passed_steps",
+        "ALTER TABLE tasks ADD COLUMN passed_steps JSONB",
+    ),
+];
 
-const RENAMED_COLUMNS: [(&str, &str, &str); 1] = [(
-    "tasks",
-    "stage",
-    "ALTER TABLE tasks RENAME COLUMN stage TO step",
-)];
+const RENAMED_COLUMNS: [(&str, &str, &str); 2] = [
+    (
+        "tasks",
+        "stage",
+        "ALTER TABLE tasks RENAME COLUMN stage TO step",
+    ),
+    (
+        "tasks",
+        "step",
+        "ALTER TABLE tasks RENAME COLUMN step TO target_step",
+    ),
+];
 
 macro_rules! project_columns {
     () => {
@@ -49,7 +64,8 @@ macro_rules! project_columns {
 
 macro_rules! task_columns {
     () => {
-        "id, project_id, name, status, step, json(metadata) AS metadata, created_at, updated_at"
+        "id, project_id, name, status, target_step, json(passed_steps) AS passed_steps, \
+         json(metadata) AS metadata, created_at, updated_at"
     };
 }
 
@@ -69,6 +85,8 @@ pub enum StorageError {
     InvalidStatus(#[from] ParseTaskStatusError),
     #[error("metadata of task {0} is not a JSON object")]
     MetadataNotObject(i64),
+    #[error("stored passed steps of task {0} are not a JSON array of strings")]
+    InvalidPassedSteps(i64),
     #[error("stored task metadata is not valid JSON")]
     InvalidMetadata(#[from] serde_json::Error),
     #[error("stored timestamp {0} is out of range")]
@@ -158,15 +176,17 @@ impl Storage {
     pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
         let now = now();
         let row: TaskRow = sqlx::query_as(concat!(
-            "INSERT INTO tasks (project_id, name, status, step, metadata, created_at, updated_at)
-             VALUES (?, ?, ?, ?, jsonb(?), ?, ?)
+            "INSERT INTO tasks (
+                project_id, name, status, target_step, passed_steps, metadata, created_at, updated_at
+             )
+             VALUES (?, ?, ?, ?, jsonb('[]'), jsonb(?), ?, ?)
              RETURNING ",
             task_columns!()
         ))
         .bind(task.project_id)
         .bind(task.name)
         .bind(task.status.unwrap_or_default().as_str())
-        .bind(task.step)
+        .bind(task.target_step)
         .bind(task.metadata.map(|metadata| metadata.to_string()))
         .bind(now)
         .bind(now)
@@ -218,17 +238,23 @@ impl Storage {
             "UPDATE tasks SET
                 project_id = COALESCE(?1, project_id),
                 name = COALESCE(?2, name),
-                step = COALESCE(?3, step),
-                status = COALESCE(?4, status),
-                metadata = COALESCE(jsonb(?5), metadata),
-                updated_at = ?6
-             WHERE id = ?7
+                target_step = COALESCE(?3, target_step),
+                passed_steps = COALESCE(jsonb(?4), passed_steps),
+                status = COALESCE(?5, status),
+                metadata = COALESCE(jsonb(?6), metadata),
+                updated_at = ?7
+             WHERE id = ?8
              RETURNING ",
             task_columns!()
         ))
         .bind(project_id)
         .bind(update.name)
-        .bind(update.step)
+        .bind(update.target_step)
+        .bind(
+            update
+                .passed_steps
+                .map(|passed_steps| Value::from(passed_steps).to_string()),
+        )
         .bind(update.status.map(TaskStatus::as_str))
         .bind(update.metadata.map(|metadata| metadata.to_string()))
         .bind(now())
@@ -334,7 +360,8 @@ struct TaskRow {
     project_id: i64,
     name: Option<String>,
     status: String,
-    step: Option<String>,
+    target_step: Option<String>,
+    passed_steps: Option<String>,
     metadata: Option<String>,
     created_at: i64,
     updated_at: i64,
@@ -349,7 +376,14 @@ impl TryFrom<TaskRow> for Task {
             project_id: row.project_id,
             name: row.name,
             status: row.status.parse()?,
-            step: row.step,
+            target_step: row.target_step,
+            passed_steps: row
+                .passed_steps
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()
+                .map_err(|_| StorageError::InvalidPassedSteps(row.id))?
+                .unwrap_or_default(),
             metadata: row
                 .metadata
                 .as_deref()

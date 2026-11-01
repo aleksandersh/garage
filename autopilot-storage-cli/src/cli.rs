@@ -67,8 +67,8 @@ pub struct AddTaskArgs {
     pub project_id: i64,
     #[arg(long, help = "Name of the task")]
     pub name: Option<String>,
-    #[arg(long, help = "Current step of the task")]
-    pub step: Option<String>,
+    #[arg(long = "target_step", help = "Target step of the task")]
+    pub target_step: Option<String>,
     #[arg(long, value_parser = status_parser(), default_value_t, help = "Current status of the task")]
     pub status: TaskStatus,
     #[arg(long, value_parser = Value::from_str, help = "Task metadata as JSON")]
@@ -83,8 +83,14 @@ pub struct UpdateTaskArgs {
     pub project_id: Option<i64>,
     #[arg(long, help = "New name of the task")]
     pub name: Option<String>,
-    #[arg(long, help = "New step of the task")]
-    pub step: Option<String>,
+    #[arg(long = "target_step", help = "New target step of the task")]
+    pub target_step: Option<String>,
+    #[arg(
+        long = "passed_steps",
+        value_parser = step_names,
+        help = "New passed steps of the task as a JSON array of step names, replaces the old ones"
+    )]
+    pub passed_steps: Option<::std::vec::Vec<String>>,
     #[arg(long, value_parser = status_parser(), help = "New status of the task")]
     pub status: Option<TaskStatus>,
     #[arg(long, value_parser = Value::from_str, help = "New task metadata as JSON, replaces the old one")]
@@ -104,6 +110,10 @@ pub struct AddTaskPropertyArgs {
 fn status_parser() -> impl TypedValueParser<Value = TaskStatus> {
     PossibleValuesParser::new(TaskStatus::ALL.map(TaskStatus::as_str))
         .try_map(|status| status.parse::<TaskStatus>())
+}
+
+fn step_names(json: &str) -> serde_json::Result<Vec<String>> {
+    serde_json::from_str(json)
 }
 
 fn canonical_directory(path: &str) -> io::Result<String> {
@@ -131,7 +141,7 @@ impl From<AddTaskArgs> for NewTask {
         NewTask {
             project_id: args.project_id,
             name: args.name,
-            step: args.step,
+            target_step: args.target_step,
             status: Some(args.status),
             metadata: args.metadata,
         }
@@ -144,7 +154,8 @@ impl From<UpdateTaskArgs> for TaskUpdate {
             id: args.id,
             project_id: args.project_id,
             name: args.name,
-            step: args.step,
+            target_step: args.target_step,
+            passed_steps: args.passed_steps,
             status: args.status,
             metadata: args.metadata,
         }

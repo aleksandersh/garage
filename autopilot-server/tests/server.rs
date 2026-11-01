@@ -18,9 +18,47 @@ const GREETING: &str = "My name is Alex. What is yours?";
 const FAREWELL: &str = "OK, bye!";
 const HINT: &str = "Press Esc twice to exit";
 const WAITING: &str = "Waiting for the active task completion and exit";
+const PIPELINE: &str = r#"[[steps]]
+name = "create_worktree"
+prompt = "create git worktree {{ feature_name }}"
+
+[[steps]]
+name = "checkout_branch"
+prompt = "checkout git branch {{ feature_name }}"
+
+[[steps]]
+name = "write_prd"
+prompt = "/prd {{ prd_file }}"
+dependencies = ["create_worktree", "checkout_branch"]
+
+[[steps]]
+name = "setup_environment"
+prompt = "run init.sh script to set up environment."
+
+[[steps]]
+name = "write_code"
+prompt = "Implement {{ prd_file }} PRD."
+dependencies = ["write_prd", "setup_environment"]
+"#;
+const PIPELINE_STEPS: [&str; 5] = [
+    "create_worktree",
+    "checkout_branch",
+    "write_prd",
+    "setup_environment",
+    "write_code",
+];
+const CREATE_WORKTREE: &str = "create git worktree feat-x";
+const CHECKOUT_BRANCH: &str = "checkout git branch feat-x";
+const WRITE_PRD: &str = "/prd prd/feat-x.md";
+const SETUP_ENVIRONMENT: &str = "run init.sh script to set up environment.";
+const WRITE_CODE: &str = "Implement prd/feat-x.md PRD.";
 
 fn alex() -> Option<Value> {
     Some(json!({"user_name": "Alex"}))
+}
+
+fn feature() -> Option<Value> {
+    Some(json!({"feature_name": "feat-x", "prd_file": "prd/feat-x.md"}))
 }
 
 fn step(name: &str, prompt: &str, on_complete: Option<&str>) -> String {
@@ -80,6 +118,10 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         "cycle.toml",
         &[step("a", "Hi", Some("b")), step("b", "Bye", Some("a"))].concat(),
     );
+    f.write(
+        "undefined.toml",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"undefined_step\"]\n",
+    );
     let unopened = f.path("unopened.db");
     let cases = [
         (
@@ -89,6 +131,10 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         (
             "cycle.toml",
             "error: workflow file 'cycle.toml' is invalid:\n  on_complete links form a cycle: 'a' -> 'b' -> 'a'\n",
+        ),
+        (
+            "undefined.toml",
+            "error: workflow file 'undefined.toml' is invalid:\n  step #1 'code': dependency 'undefined_step' does not match any step name\n",
         ),
     ];
 
@@ -209,7 +255,7 @@ async fn runs_task_through_every_step_until_finished() {
         .add_task(NewTask {
             project_id: f.project_id,
             name: Some("Say hi".to_owned()),
-            step: Some("greeting".to_owned()),
+            target_step: Some("greeting".to_owned()),
             status: Some(TaskStatus::Active),
             metadata: alex(),
         })
@@ -388,13 +434,202 @@ async fn override_keys_are_not_template_variables() {
 }
 
 #[tokio::test]
+async fn runs_dependencies_in_order_before_target_step() {
+    let f = Fixture::new("").await;
+    f.workflow(PIPELINE);
+    let task = f
+        .task(
+            Some("write_code"),
+            Some(json!({
+                "feature_name": "feat-x",
+                "prd_file": "prd/feat-x.md",
+                "create_worktree": {"model": "claude-haiku-5-5"},
+            })),
+        )
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    let finished = f
+        .wait_for(task.id, TaskStatus::Finished, "write_code")
+        .await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert_eq!(
+        f.prompts(),
+        [
+            CREATE_WORKTREE,
+            CHECKOUT_BRANCH,
+            WRITE_PRD,
+            SETUP_ENVIRONMENT,
+            WRITE_CODE
+        ]
+    );
+    assert_eq!(finished.passed_steps, PIPELINE_STEPS);
+    assert_eq!(finished.metadata, task.metadata);
+    let runs = f.runs();
+    assert!(runs[0].contains("--model claude-haiku-5-5"), "{runs:?}");
+    assert!(runs[1].contains("--model claude-opus-4-6"), "{runs:?}");
+    assert!(
+        stderr.starts_with(concat!(
+            "task 1: running step 'create_worktree'\n",
+            "task 1: success, now ACTIVE on target step 'write_code'\n",
+            "task 1: running step 'checkout_branch'\n",
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.ends_with(concat!(
+            "task 1: running step 'write_code'\n",
+            "task 1: success, now FINISHED on target step 'write_code'\n",
+        )),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn failed_dependency_drafts_task_keeping_passed_steps() {
+    let f = Fixture::new(&format!(
+        r#"if [ "$2" = "{CHECKOUT_BRANCH}" ] && [ ! -e "$dir/failed" ]; then touch "$dir/failed"; exit 3; fi"#
+    ))
+    .await;
+    f.workflow(PIPELINE);
+    let task = f.task(Some("write_code"), feature()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    let drafted = f.wait_for(task.id, TaskStatus::Draft, "write_code").await;
+    assert_eq!(drafted.passed_steps, ["create_worktree"]);
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Active),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    let finished = f
+        .wait_for(task.id, TaskStatus::Finished, "write_code")
+        .await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains(concat!(
+            "task 1: running step 'checkout_branch'\n",
+            "task 1: exit code 3, now DRAFT on target step 'write_code'\n",
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        f.prompts(),
+        [
+            CREATE_WORKTREE,
+            CHECKOUT_BRANCH,
+            CHECKOUT_BRANCH,
+            WRITE_PRD,
+            SETUP_ENVIRONMENT,
+            WRITE_CODE
+        ]
+    );
+    assert_eq!(finished.passed_steps, PIPELINE_STEPS);
+}
+
+#[tokio::test]
+async fn skips_dependencies_already_passed() {
+    let f = Fixture::new("").await;
+    f.workflow(PIPELINE);
+    let cases: [(&[&str], &[&str]); 2] = [
+        (
+            &["create_worktree", "checkout_branch", "write_prd"],
+            &[
+                "create_worktree",
+                "checkout_branch",
+                "write_prd",
+                "setup_environment",
+                "write_code",
+            ],
+        ),
+        (
+            &["write_prd"],
+            &[
+                "write_prd",
+                "create_worktree",
+                "checkout_branch",
+                "setup_environment",
+                "write_code",
+            ],
+        ),
+    ];
+    let mut tasks = Vec::new();
+    for (passed, _) in cases {
+        let task = f.task(Some("write_code"), feature()).await;
+        let passed_steps = passed.iter().map(|&step| step.to_owned()).collect();
+        f.storage
+            .update_task(TaskUpdate {
+                id: task.id,
+                passed_steps: Some(passed_steps),
+                ..TaskUpdate::default()
+            })
+            .await
+            .unwrap();
+        tasks.push(task);
+    }
+    let aps = f.spawn(&INTERVAL);
+
+    for (task, (_, expected)) in tasks.iter().zip(cases) {
+        let finished = f
+            .wait_for(task.id, TaskStatus::Finished, "write_code")
+            .await;
+        assert_eq!(finished.passed_steps, expected);
+    }
+
+    aps.stop().await;
+    assert_eq!(
+        f.prompts(),
+        [
+            SETUP_ENVIRONMENT,
+            WRITE_CODE,
+            CREATE_WORKTREE,
+            CHECKOUT_BRANCH,
+            SETUP_ENVIRONMENT,
+            WRITE_CODE
+        ]
+    );
+}
+
+#[tokio::test]
+async fn target_success_moves_to_on_complete_skipping_passed_dependencies() {
+    let f = Fixture::new("").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"prepare\"\nprompt = \"Prepare\"\n\n",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"prepare\"]\n",
+        "on_complete = \"review\"\n\n",
+        "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
+    ));
+    let task = f.task(Some("code"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert_eq!(f.prompts(), ["Prepare", "Code", "Review"]);
+    assert_eq!(finished.passed_steps, ["prepare", "code", "review"]);
+    assert!(
+        stderr.contains(concat!(
+            "task 1: running step 'code'\n",
+            "task 1: success, now ACTIVE on target step 'review'\n",
+            "task 1: running step 'review'\n",
+        )),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
 async fn runs_in_server_directory_when_project_has_no_directory() {
     let f = Fixture::new("").await;
     let project_id = f.add_project(None).await;
     let task = f
         .add_task(NewTask {
             project_id,
-            step: Some("farewell".to_owned()),
+            target_step: Some("farewell".to_owned()),
             status: Some(TaskStatus::Active),
             ..NewTask::default()
         })
@@ -486,7 +721,7 @@ async fn never_runs_inactive_tasks() {
         let task = f
             .add_task(NewTask {
                 project_id: f.project_id,
-                step: Some("greeting".to_owned()),
+                target_step: Some("greeting".to_owned()),
                 status: Some(status),
                 metadata: alex(),
                 ..NewTask::default()
@@ -514,7 +749,7 @@ async fn picks_up_newly_activated_task_within_interval() {
     let draft = f
         .add_task(NewTask {
             project_id: f.project_id,
-            step: Some("farewell".to_owned()),
+            target_step: Some("farewell".to_owned()),
             ..NewTask::default()
         })
         .await;
@@ -606,7 +841,7 @@ async fn non_zero_exit_drafts_task_on_its_step() {
 
     let stderr = stderr(&aps.stop().await);
     assert!(
-        stderr.contains("task 1: exit code 3, now DRAFT on step 'greeting'"),
+        stderr.contains("task 1: exit code 3, now DRAFT on target step 'greeting'"),
         "{stderr}"
     );
     assert_eq!(f.prompts(), [GREETING]);
@@ -620,7 +855,7 @@ async fn missing_project_directory_drafts_task_without_starting_claude() {
     let task = f
         .add_task(NewTask {
             project_id,
-            step: Some("farewell".to_owned()),
+            target_step: Some("farewell".to_owned()),
             status: Some(TaskStatus::Active),
             ..NewTask::default()
         })
@@ -697,7 +932,7 @@ async fn prints_claude_output_between_progress_lines() {
     assert_eq!(stdout(&output), "out\n");
     assert_eq!(
         stderr(&output),
-        "task 1: running step 'farewell'\nerr\ntask 1: success, now FINISHED on step 'farewell'\n"
+        "task 1: running step 'farewell'\nerr\ntask 1: success, now FINISHED on target step 'farewell'\n"
     );
 }
 
@@ -732,12 +967,12 @@ async fn interrupt_stops_running_claude_and_drafts_task() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task 1: signal 2, now DRAFT on step 'greeting'"),
+        stderr.contains("task 1: signal 2, now DRAFT on target step 'greeting'"),
         "{stderr}"
     );
     let drafted = f.get(running.id).await;
     assert_eq!(
-        (drafted.status, drafted.step.as_deref()),
+        (drafted.status, drafted.target_step.as_deref()),
         (TaskStatus::Draft, Some("greeting"))
     );
     assert_eq!(f.get(next.id).await, next);
@@ -760,7 +995,7 @@ async fn claude_handling_termination_completes_step() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let moved = f.get(running.id).await;
     assert_eq!(
-        (moved.status, moved.step.as_deref()),
+        (moved.status, moved.target_step.as_deref()),
         (TaskStatus::Active, Some("farewell"))
     );
     assert_eq!(f.get(next.id).await, next);
@@ -803,7 +1038,7 @@ async fn double_esc_exits_at_once_when_idle() {
     assert_eq!(
         stderr(&output),
         format!(
-            "task 1: running step 'farewell'\ntask 1: success, now FINISHED on step 'farewell'\n{HINT}\n"
+            "task 1: running step 'farewell'\ntask 1: success, now FINISHED on target step 'farewell'\n{HINT}\n"
         )
     );
 }
@@ -827,12 +1062,12 @@ async fn double_esc_waits_for_running_task_then_exits() {
     assert_eq!(
         stderr(&output),
         format!(
-            "task 1: running step 'greeting'\n{HINT}\n{WAITING}\ntask 1: success, now ACTIVE on step 'farewell'\n"
+            "task 1: running step 'greeting'\n{HINT}\n{WAITING}\ntask 1: success, now ACTIVE on target step 'farewell'\n"
         )
     );
     let moved = f.get(running.id).await;
     assert_eq!(
-        (moved.status, moved.step.as_deref()),
+        (moved.status, moved.target_step.as_deref()),
         (TaskStatus::Active, Some("farewell"))
     );
     assert_eq!(f.get(next.id).await, next);
@@ -857,12 +1092,12 @@ async fn signal_while_waiting_for_running_task_still_stops_claude() {
     let stderr = stderr(&output);
     assert!(stderr.contains(WAITING), "{stderr}");
     assert!(
-        stderr.contains("task 1: signal 2, now DRAFT on step 'greeting'"),
+        stderr.contains("task 1: signal 2, now DRAFT on target step 'greeting'"),
         "{stderr}"
     );
     let drafted = f.get(running.id).await;
     assert_eq!(
-        (drafted.status, drafted.step.as_deref()),
+        (drafted.status, drafted.target_step.as_deref()),
         (TaskStatus::Draft, Some("greeting"))
     );
     assert!(!is_running(f.stub_pid()));

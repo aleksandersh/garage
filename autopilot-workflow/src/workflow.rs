@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::io;
@@ -21,6 +21,7 @@ pub struct Step {
     pub model: Model,
     pub effort: Effort,
     pub on_complete: Option<String>,
+    pub dependencies: Vec<String>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -80,6 +81,8 @@ pub enum Violation {
     },
     #[error("{step}: on_complete '{target}' does not match any step name")]
     UnknownOnComplete { step: StepRef, target: String },
+    #[error("{step}: dependency '{dependency}' does not match any step name")]
+    UnknownDependency { step: StepRef, dependency: String },
     #[error("on_complete links form a cycle: {}", cycle_path(.0))]
     Cycle(Vec<String>),
 }
@@ -99,6 +102,8 @@ struct StepEntry {
     model: Option<String>,
     effort: Option<String>,
     on_complete: Option<String>,
+    #[serde(default)]
+    dependencies: Vec<String>,
 }
 
 impl Workflow {
@@ -117,6 +122,33 @@ impl Workflow {
             path: path.to_owned(),
             violations,
         })
+    }
+
+    pub fn step(&self, name: &str) -> Option<&Step> {
+        self.steps.iter().find(|step| step.name == name)
+    }
+
+    pub fn dependencies<'a>(&'a self, target: &'a Step) -> Vec<&'a Step> {
+        let mut visited = HashSet::from([target.name.as_str()]);
+        let mut ordered = Vec::new();
+        self.collect_dependencies(target, &mut visited, &mut ordered);
+        ordered
+    }
+
+    fn collect_dependencies<'a>(
+        &'a self,
+        step: &Step,
+        visited: &mut HashSet<&'a str>,
+        ordered: &mut Vec<&'a Step>,
+    ) {
+        for name in &step.dependencies {
+            if let Some(dependency) = self.step(name)
+                && visited.insert(&dependency.name)
+            {
+                self.collect_dependencies(dependency, visited, ordered);
+                ordered.push(dependency);
+            }
+        }
     }
 }
 
@@ -168,9 +200,17 @@ fn validate(entries: Vec<StepEntry>) -> Result<Workflow, Vec<Violation>> {
             && !first_by_name.contains_key(target.as_str())
         {
             violations.push(Violation::UnknownOnComplete {
-                step,
+                step: step.clone(),
                 target: target.clone(),
             });
+        }
+        for dependency in &entry.dependencies {
+            if !first_by_name.contains_key(dependency.as_str()) {
+                violations.push(Violation::UnknownDependency {
+                    step: step.clone(),
+                    dependency: dependency.clone(),
+                });
+            }
         }
         steps.push(Step {
             name: entry.name.clone(),
@@ -178,6 +218,7 @@ fn validate(entries: Vec<StepEntry>) -> Result<Workflow, Vec<Violation>> {
             model,
             effort,
             on_complete: entry.on_complete.clone(),
+            dependencies: entry.dependencies.clone(),
         });
     }
     violations.extend(
@@ -295,6 +336,30 @@ name = "farewell"
 prompt = "OK, bye!"
 "#;
 
+    const PIPELINE: &str = r#"
+[[steps]]
+name = "create_worktree"
+prompt = "create git worktree {{ feature_name }}"
+
+[[steps]]
+name = "checkout_branch"
+prompt = "checkout git branch {{ feature_name }}"
+
+[[steps]]
+name = "write_prd"
+prompt = "/prd {{ prd_file }}"
+dependencies = ["create_worktree", "checkout_branch"]
+
+[[steps]]
+name = "setup_environment"
+prompt = "run init.sh script to set up environment."
+
+[[steps]]
+name = "write_code"
+prompt = "Implement {{ prd_file }} PRD."
+dependencies = ["write_prd", "setup_environment"]
+"#;
+
     fn load(source: &str) -> Result<Workflow, WorkflowError> {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("workflow.toml");
@@ -334,6 +399,26 @@ prompt = "OK, bye!"
             .collect()
     }
 
+    fn with_dependencies(name: &str, dependencies: &[&str]) -> String {
+        let dependencies = dependencies
+            .iter()
+            .map(|dependency| format!("\"{dependency}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "[[steps]]\nname = \"{name}\"\nprompt = \"Hi\"\ndependencies = [{dependencies}]\n\n"
+        )
+    }
+
+    fn dependency_names(workflow: &Workflow, target: &str) -> Vec<String> {
+        let target = workflow.step(target).unwrap();
+        workflow
+            .dependencies(target)
+            .into_iter()
+            .map(|step| step.name.clone())
+            .collect()
+    }
+
     fn at(position: usize, name: &str) -> StepRef {
         StepRef {
             position,
@@ -353,6 +438,7 @@ prompt = "OK, bye!"
                         model: Model::ClaudeOpus4_6,
                         effort: Effort::Xhigh,
                         on_complete: Some("farewell".to_owned()),
+                        dependencies: Vec::new(),
                     },
                     Step {
                         name: "farewell".to_owned(),
@@ -360,10 +446,110 @@ prompt = "OK, bye!"
                         model: Model::ClaudeOpus4_6,
                         effort: Effort::Xhigh,
                         on_complete: None,
+                        dependencies: Vec::new(),
                     },
                 ],
             }
         );
+    }
+
+    #[test]
+    fn parses_dependencies_in_declared_order() {
+        let workflow = parse(PIPELINE);
+
+        let dependencies: Vec<(&str, &[String])> = workflow
+            .steps
+            .iter()
+            .map(|step| (step.name.as_str(), step.dependencies.as_slice()))
+            .collect();
+        assert_eq!(
+            dependencies,
+            [
+                ("create_worktree", &[][..]),
+                ("checkout_branch", &[]),
+                (
+                    "write_prd",
+                    &["create_worktree".to_owned(), "checkout_branch".to_owned()]
+                ),
+                ("setup_environment", &[]),
+                (
+                    "write_code",
+                    &["write_prd".to_owned(), "setup_environment".to_owned()]
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn accepts_dependencies_on_steps_defined_later_and_empty_dependencies() {
+        let workflow =
+            parse(&[with_dependencies("a", &["b"]), with_dependencies("b", &[])].concat());
+
+        assert_eq!(workflow.steps[0].dependencies, ["b"]);
+        assert!(workflow.steps[1].dependencies.is_empty());
+    }
+
+    #[test]
+    fn finds_steps_by_exact_name() {
+        let workflow = parse(EXAMPLE);
+
+        assert_eq!(workflow.step("farewell"), Some(&workflow.steps[1]));
+        for missing in ["Farewell", "farewell ", ""] {
+            assert_eq!(workflow.step(missing), None, "{missing:?}");
+        }
+    }
+
+    #[test]
+    fn orders_dependencies_depth_first_before_their_dependents() {
+        let workflow = parse(PIPELINE);
+
+        assert_eq!(
+            dependency_names(&workflow, "write_code"),
+            [
+                "create_worktree",
+                "checkout_branch",
+                "write_prd",
+                "setup_environment"
+            ]
+        );
+        assert_eq!(
+            dependency_names(&workflow, "write_prd"),
+            ["create_worktree", "checkout_branch"]
+        );
+        assert!(dependency_names(&workflow, "create_worktree").is_empty());
+    }
+
+    #[test]
+    fn lists_shared_dependencies_once() {
+        let workflow = parse(
+            &[
+                with_dependencies("base", &[]),
+                with_dependencies("left", &["base"]),
+                with_dependencies("right", &["base", "left"]),
+                with_dependencies("top", &["left", "right", "base"]),
+            ]
+            .concat(),
+        );
+
+        assert_eq!(
+            dependency_names(&workflow, "top"),
+            ["base", "left", "right"]
+        );
+    }
+
+    #[test]
+    fn dependency_cycles_end_the_walk() {
+        let workflow = parse(
+            &[
+                with_dependencies("a", &["b"]),
+                with_dependencies("b", &["a", "c"]),
+                with_dependencies("c", &["c"]),
+            ]
+            .concat(),
+        );
+
+        assert_eq!(dependency_names(&workflow, "a"), ["c", "b"]);
+        assert_eq!(dependency_names(&workflow, "c"), Vec::<String>::new());
     }
 
     #[test]
@@ -551,6 +737,39 @@ prompt = "OK, bye!"
     }
 
     #[test]
+    fn rejects_unknown_dependencies() {
+        let violations = violations(
+            &[
+                with_dependencies("a", &["undefined_step", "b", ""]),
+                with_dependencies("b", &["A"]),
+            ]
+            .concat(),
+        );
+
+        assert_eq!(
+            violations,
+            [
+                Violation::UnknownDependency {
+                    step: at(1, "a"),
+                    dependency: "undefined_step".to_owned(),
+                },
+                Violation::UnknownDependency {
+                    step: at(1, "a"),
+                    dependency: String::new(),
+                },
+                Violation::UnknownDependency {
+                    step: at(2, "b"),
+                    dependency: "A".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'a': dependency 'undefined_step' does not match any step name"
+        );
+    }
+
+    #[test]
     fn rejects_cycles_in_link_order() {
         let cases: [(Links, &[&str], &str); 3] = [
             (&[("a", Some("a"))], &["a"], "'a' -> 'a'"),
@@ -619,6 +838,14 @@ prompt = "OK, bye!"
                 "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\non_complete = [\"b\"]\n",
                 "invalid type",
             ),
+            (
+                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = \"a\"\n",
+                "invalid type",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = [1]\n",
+                "invalid type",
+            ),
         ];
 
         for (source, expected) in cases {
@@ -646,7 +873,7 @@ prompt = "OK, bye!"
         let source = [
             step("greeting", "Hi", None),
             step("greeting", "Hi again", None),
-            "[[steps]]\nname = \"work\"\nprompt = \"Do it\"\neffort = \"extreme\"\n\n".to_owned(),
+            "[[steps]]\nname = \"work\"\nprompt = \"Do it\"\neffort = \"extreme\"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
             step("done", "Bye", Some("missing")),
         ]
         .concat();
@@ -661,6 +888,10 @@ prompt = "OK, bye!"
                 Violation::UnknownEffort {
                     step: at(3, "work"),
                     error: ParseEffortError("extreme".to_owned()),
+                },
+                Violation::UnknownDependency {
+                    step: at(3, "work"),
+                    dependency: "nowhere".to_owned(),
                 },
                 Violation::UnknownOnComplete {
                     step: at(4, "done"),

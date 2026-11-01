@@ -29,7 +29,8 @@ pub struct TaskJson<'a> {
     project_id: i64,
     name: Option<&'a str>,
     status: &'static str,
-    step: Option<&'a str>,
+    target_step: Option<&'a str>,
+    passed_steps: &'a [String],
     metadata: Option<&'a Value>,
     created_at: i64,
     updated_at: i64,
@@ -42,7 +43,8 @@ impl<'a> From<&'a Task> for TaskJson<'a> {
             project_id: task.project_id,
             name: task.name.as_deref(),
             status: task.status.as_str(),
-            step: task.step.as_deref(),
+            target_step: task.target_step.as_deref(),
+            passed_steps: &task.passed_steps,
             metadata: task.metadata.as_ref(),
             created_at: task.created_at.timestamp(),
             updated_at: task.updated_at.timestamp(),
@@ -102,7 +104,8 @@ mod tests {
             project_id: 2,
             name: Some("Code review".to_owned()),
             status: TaskStatus::Active,
-            step: None,
+            target_step: Some("write_code".to_owned()),
+            passed_steps: vec!["create_worktree".to_owned(), "checkout_branch".to_owned()],
             metadata: Some(json!({"git_branch": "feature-1"})),
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             updated_at: DateTime::from_timestamp(1_700_000_060, 0).unwrap(),
@@ -111,20 +114,22 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&TaskJson::from(&task)).unwrap(),
             concat!(
-                r#"{"id":3,"project_id":2,"name":"Code review","status":"ACTIVE","step":null,"#,
+                r#"{"id":3,"project_id":2,"name":"Code review","status":"ACTIVE","target_step":"write_code","#,
+                r#""passed_steps":["create_worktree","checkout_branch"],"#,
                 r#""metadata":{"git_branch":"feature-1"},"created_at":1700000000,"updated_at":1700000060}"#
             )
         );
     }
 
     #[test]
-    fn unset_task_metadata_is_null() {
+    fn unset_task_fields_are_null_and_passed_steps_are_empty() {
         let task = Task {
             id: 1,
             project_id: 1,
             name: None,
             status: TaskStatus::Draft,
-            step: None,
+            target_step: None,
+            passed_steps: Vec::new(),
             metadata: None,
             created_at: DateTime::from_timestamp(0, 0).unwrap(),
             updated_at: DateTime::from_timestamp(0, 0).unwrap(),
@@ -132,7 +137,10 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&TaskJson::from(&task)).unwrap(),
-            r#"{"id":1,"project_id":1,"name":null,"status":"DRAFT","step":null,"metadata":null,"created_at":0,"updated_at":0}"#
+            concat!(
+                r#"{"id":1,"project_id":1,"name":null,"status":"DRAFT","target_step":null,"passed_steps":[],"#,
+                r#""metadata":null,"created_at":0,"updated_at":0}"#
+            )
         );
     }
 }

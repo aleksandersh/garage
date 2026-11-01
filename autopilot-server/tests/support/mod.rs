@@ -159,10 +159,10 @@ impl Fixture {
         self.storage.create_task(task).await.unwrap()
     }
 
-    pub async fn task(&self, step: Option<&str>, metadata: Option<Value>) -> Task {
+    pub async fn task(&self, target_step: Option<&str>, metadata: Option<Value>) -> Task {
         self.add_task(NewTask {
             project_id: self.project_id,
-            step: step.map(str::to_owned),
+            target_step: target_step.map(str::to_owned),
             status: Some(TaskStatus::Active),
             metadata,
             ..NewTask::default()
@@ -178,18 +178,18 @@ impl Fixture {
         self.storage.get_tasks(filter).await.unwrap().pop().unwrap()
     }
 
-    pub async fn wait_for(&self, id: i64, status: TaskStatus, step: &str) -> Task {
+    pub async fn wait_for(&self, id: i64, status: TaskStatus, target_step: &str) -> Task {
         let deadline = Instant::now() + TIMEOUT;
         loop {
             let task = self.get(id).await;
-            if task.status == status && task.step.as_deref() == Some(step) {
+            if task.status == status && task.target_step.as_deref() == Some(target_step) {
                 return task;
             }
             assert!(
                 Instant::now() < deadline,
-                "task {id} is {} on {:?}, expected {status} on '{step}'",
+                "task {id} is {} on {:?}, expected {status} on '{target_step}'",
                 task.status,
-                task.step
+                task.target_step
             );
             tokio::time::sleep(POLL_INTERVAL).await;
         }

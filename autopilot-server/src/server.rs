@@ -27,6 +27,7 @@ pub struct Server {
 struct Job<'a> {
     task: Task,
     step: &'a Step,
+    target: &'a Step,
     dir: Option<PathBuf>,
 }
 
@@ -76,9 +77,9 @@ impl Server {
             ..TaskFilter::default()
         };
         let tasks = self.storage.get_tasks(active).await?;
-        let Some((task, step)) = tasks.into_iter().find_map(|task| {
-            let step = self.step(task.step.as_deref()?)?;
-            Some((task, step))
+        let Some((task, target)) = tasks.into_iter().find_map(|task| {
+            let target = self.workflow.step(task.target_step.as_deref()?)?;
+            Some((task, target))
         }) else {
             return Ok(None);
         };
@@ -90,25 +91,33 @@ impl Server {
             .await?
             .pop()
             .ok_or(StorageError::ProjectNotFound(task.project_id))?;
+        let step = self
+            .workflow
+            .dependencies(target)
+            .into_iter()
+            .find(|dependency| !task.passed_steps.contains(&dependency.name))
+            .unwrap_or(target);
         Ok(Some(Job {
             task,
             step,
+            target,
             dir: project.directory.map(PathBuf::from),
         }))
     }
 
-    fn step(&self, name: &str) -> Option<&Step> {
-        self.workflow.steps.iter().find(|step| step.name == name)
-    }
-
     async fn run_job(&self, job: Job<'_>, signals: &mut Signals, keyboard: &mut Keyboard) -> bool {
-        let Job { task, step, dir } = job;
+        let Job {
+            task,
+            step,
+            target,
+            dir,
+        } = job;
         eprintln!("task {}: running step '{}'", task.id, step.name);
         let (outcome, stopping) = match self.request(step, task.metadata.as_ref(), dir) {
             Ok(request) => execute(request, signals, keyboard).await,
             Err(err) => (Outcome::Failed(err), false),
         };
-        self.update(&task, step, &outcome).await;
+        self.update(&task, step, target, &outcome).await;
         stopping
     }
 
@@ -131,20 +140,21 @@ impl Server {
         })
     }
 
-    async fn update(&self, task: &Task, step: &Step, outcome: &Outcome) {
-        let (status, next_step) = next_state(step, outcome);
+    async fn update(&self, task: &Task, step: &Step, target: &Step, outcome: &Outcome) {
+        let next = next_state(&task.passed_steps, step, target, outcome);
         let update = TaskUpdate {
             id: task.id,
-            status: Some(status),
-            step: Some(next_step),
+            status: Some(next.status),
+            target_step: Some(next.target_step),
+            passed_steps: Some(next.passed_steps),
             ..TaskUpdate::default()
         };
         match self.storage.update_task(update).await {
             Ok(task) => eprintln!(
-                "task {}: {outcome}, now {} on step '{}'",
+                "task {}: {outcome}, now {} on target step '{}'",
                 task.id,
                 task.status,
-                task.step.as_deref().unwrap_or_default()
+                task.target_step.as_deref().unwrap_or_default()
             ),
             Err(err) => eprintln!(
                 "error: task {}: {outcome}, failed to update the task: {:#}",
@@ -261,11 +271,34 @@ impl fmt::Display for Outcome {
     }
 }
 
-fn next_state(step: &Step, outcome: &Outcome) -> (TaskStatus, String) {
-    match &step.on_complete {
-        Some(next) if outcome.succeeded() => (TaskStatus::Active, next.clone()),
-        None if outcome.succeeded() => (TaskStatus::Finished, step.name.clone()),
-        _ => (TaskStatus::Draft, step.name.clone()),
+#[derive(Debug, PartialEq, Eq)]
+struct NextState {
+    status: TaskStatus,
+    target_step: String,
+    passed_steps: Vec<String>,
+}
+
+fn next_state(passed_steps: &[String], step: &Step, target: &Step, outcome: &Outcome) -> NextState {
+    let mut passed_steps = passed_steps.to_vec();
+    if !outcome.succeeded() {
+        return NextState {
+            status: TaskStatus::Draft,
+            target_step: target.name.clone(),
+            passed_steps,
+        };
+    }
+    if !passed_steps.contains(&step.name) {
+        passed_steps.push(step.name.clone());
+    }
+    let (status, target_step) = match &target.on_complete {
+        _ if step.name != target.name => (TaskStatus::Active, target.name.clone()),
+        Some(next) => (TaskStatus::Active, next.clone()),
+        None => (TaskStatus::Finished, target.name.clone()),
+    };
+    NextState {
+        status,
+        target_step,
+        passed_steps,
     }
 }
 
@@ -278,20 +311,37 @@ mod tests {
 
     fn render(template: &str, metadata: Option<Value>) -> Result<String, minijinja::Error> {
         let workflow = Workflow {
-            steps: vec![step(None)],
+            steps: vec![step("greeting", None)],
         };
         let metadata = TaskMetadata::parse(metadata.as_ref(), &workflow).unwrap();
         Templates::new().render(template, &metadata.variables)
     }
 
-    fn step(on_complete: Option<&str>) -> Step {
+    fn step(name: &str, on_complete: Option<&str>) -> Step {
         Step {
-            name: "greeting".to_owned(),
+            name: name.to_owned(),
             prompt: "Hi".to_owned(),
             model: Model::default(),
             effort: Effort::default(),
             on_complete: on_complete.map(str::to_owned),
+            dependencies: Vec::new(),
         }
+    }
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|&name| name.to_owned()).collect()
+    }
+
+    fn state(status: TaskStatus, target_step: &str, passed_steps: &[&str]) -> NextState {
+        NextState {
+            status,
+            target_step: target_step.to_owned(),
+            passed_steps: names(passed_steps),
+        }
+    }
+
+    fn success() -> Outcome {
+        Outcome::Exited(ExitStatus::Code(0))
     }
 
     fn failures() -> [Outcome; 4] {
@@ -415,34 +465,71 @@ mod tests {
     }
 
     #[test]
-    fn success_moves_task_to_on_complete_step() {
-        let outcome = Outcome::Exited(ExitStatus::Code(0));
+    fn dependency_success_passes_it_and_keeps_target_step() {
+        for on_complete in [Some("review"), None] {
+            let target = step("write_code", on_complete);
+
+            assert_eq!(
+                next_state(
+                    &names(&["create_worktree"]),
+                    &step("checkout_branch", None),
+                    &target,
+                    &success()
+                ),
+                state(
+                    TaskStatus::Active,
+                    "write_code",
+                    &["create_worktree", "checkout_branch"]
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn target_success_moves_task_to_on_complete_step() {
+        let target = step("greeting", Some("farewell"));
 
         assert_eq!(
-            next_state(&step(Some("farewell")), &outcome),
-            (TaskStatus::Active, "farewell".to_owned())
+            next_state(&names(&["prepare"]), &target, &target, &success()),
+            state(TaskStatus::Active, "farewell", &["prepare", "greeting"])
         );
     }
 
     #[test]
-    fn success_on_last_step_finishes_task() {
-        let outcome = Outcome::Exited(ExitStatus::Code(0));
+    fn target_success_on_last_step_finishes_task() {
+        let target = step("greeting", None);
 
         assert_eq!(
-            next_state(&step(None), &outcome),
-            (TaskStatus::Finished, "greeting".to_owned())
+            next_state(&[], &target, &target, &success()),
+            state(TaskStatus::Finished, "greeting", &["greeting"])
         );
     }
 
     #[test]
-    fn failure_keeps_step_and_drafts_task() {
+    fn success_does_not_pass_a_step_twice() {
+        let target = step("greeting", None);
+        let passed = names(&["greeting", "prepare"]);
+
+        assert_eq!(
+            next_state(&passed, &target, &target, &success()),
+            state(TaskStatus::Finished, "greeting", &["greeting", "prepare"])
+        );
+    }
+
+    #[test]
+    fn failure_drafts_task_keeping_target_and_passed_steps() {
+        let passed = names(&["create_worktree"]);
         for on_complete in [Some("farewell"), None] {
-            for outcome in failures() {
-                assert_eq!(
-                    next_state(&step(on_complete), &outcome),
-                    (TaskStatus::Draft, "greeting".to_owned()),
-                    "{outcome}"
-                );
+            let target = step("greeting", on_complete);
+            for running in [step("prepare", None), target.clone()] {
+                for outcome in failures() {
+                    assert_eq!(
+                        next_state(&passed, &running, &target, &outcome),
+                        state(TaskStatus::Draft, "greeting", &["create_worktree"]),
+                        "{} {outcome}",
+                        running.name
+                    );
+                }
             }
         }
     }

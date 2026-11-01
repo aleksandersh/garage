@@ -29,12 +29,16 @@ This project is a very small task-tracker based on the SQLite database.
 The program periodically (every 10 seconds) reads active tasks (status `Active`) from the storage
 and executes them.
 
-- It runs one task at a time: the oldest active task whose step names a step of the workflow. Active
-  tasks with an empty or unknown step are skipped.
+- It runs one task at a time: the oldest active task whose target step names a step of the
+  workflow. Active tasks with an empty or unknown target step are skipped.
+- It runs the first dependency of the target step that the task hasn't passed yet, or the target
+  step itself when every dependency is passed (see Target step and dependencies).
 - It renders the step prompt with the task metadata and runs it in the project directory (or the
   server's working directory) with the step's model and effort, unless the task overrides them.
-- On success the task moves to the step's `on_complete` step, or becomes `FINISHED` on the last
-  step. On failure it becomes `DRAFT` on the same step.
+- On success the step is added to the task's passed steps. A passed dependency keeps the task
+  `ACTIVE` on the same target step. A passed target step moves the task to the target step's
+  `on_complete` step, or makes it `FINISHED` on the last step. On failure it becomes `DRAFT` on the
+  same target step and keeps its passed steps.
 - After a run it looks for the next task right away. It waits `interval` only when there is
   nothing to run.
 - SIGINT or SIGTERM stop the server. A running Claude gets the same signal and the server waits for
@@ -47,6 +51,19 @@ and executes them.
   terminal is switched to non-canonical mode without echo and restored on exit.
 
 Binary: `aps`
+
+##### Target step and dependencies
+
+- The task's `target_step` is the step the task has to reach. Its `passed_steps` lists the steps
+  the task has completed, in completion order. New tasks start with empty passed steps.
+- The dependencies of the target step are walked depth first in their declared order: the
+  dependencies of a dependency come before it. A step reachable by several paths is listed once.
+  E.g. `write_code` with dependencies `["write_prd", "setup_environment"]`, where `write_prd` has
+  dependencies `["create_worktree", "checkout_branch"]`, runs `create_worktree`,
+  `checkout_branch`, `write_prd`, `setup_environment` and then `write_code`.
+- Dependencies in `passed_steps` are skipped. The target step always runs once its dependencies
+  are passed, even if it's in `passed_steps` already.
+- A step is added to `passed_steps` only once.
 
 ##### Task overrides
 
@@ -102,6 +119,8 @@ Step properties:
 - `model` (opt, default `claude-opus-4-6`)
 - `effort` (opt, default `xhigh`)
 - `on_complete` (opt)
+- `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
+  Every name must be a step of the workflow.
 
 ##### Template for prompts
 
@@ -138,17 +157,18 @@ Output of all the commands should be always in JSON format.
 - `autopilot-storage tasks get --project_id ? --id ?`
     - `project_id` - (opt) filter tasks by project_id
     - `id` - (opt) get a single task by its ID
-- `autopilot-storage tasks add --project_id ? --name ? --step ? --metadata {}`
+- `autopilot-storage tasks add --project_id ? --name ? --target_step ? --metadata {}`
     - `project_id` - (required) id of the project
     - `name` - (opt) name of the task
-    - `step` - (opt) current step of the task
+    - `target_step` - (opt) target step of the task
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `metadata` - (opt) task metadata
-- `autopilot-storage tasks update --id ? --project_id ? --name ? --step ? --metadata {}`
+- `autopilot-storage tasks update --id ? --project_id ? --name ? --target_step ? --passed_steps [] --metadata {}`
     - `id` - (required) update task by its ID
     - `project_id` - (opt) update task project if present
     - `name` - (opt) update task name if present
-    - `step` - (opt) update task step if present
+    - `target_step` - (opt) update task target step if present
+    - `passed_steps` - (opt) replace task passed steps with a JSON array of step names if present
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `metadata` - (opt) update task metadata if present
 - `autopilot-storage tasks add-property --id ? --key ? ?` - updates task metadata
@@ -168,7 +188,8 @@ Output of all the commands should be always in JSON format.
     - project_id: bigint-integer, references projects.id
     - name: text
     - status: text
-    - step: text
+    - target_step: text
+    - passed_steps: jsonb
     - metadata: jsonb
     - created_at: datetime-integer
     - updated_at: datetime-integer
