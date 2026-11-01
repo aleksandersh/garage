@@ -4,7 +4,8 @@ use std::pin::pin;
 use std::process::ExitCode;
 
 use anyhow::Context;
-use autopilot_executor::{Effort, Executor, ExitStatus, Output, Request};
+use autopilot_common::{Effort, Model};
+use autopilot_executor::{Executor, ExitStatus, Output, Request};
 use clap::Parser;
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser};
 use tokio::signal::unix::{SignalKind, signal};
@@ -17,8 +18,8 @@ use tokio::signal::unix::{SignalKind, signal};
 struct Cli {
     #[arg(long, value_parser = NonEmptyStringValueParser::new(), help = "Prompt to run")]
     prompt: String,
-    #[arg(long, default_value = Request::DEFAULT_MODEL, help = "Model to run the prompt with")]
-    model: String,
+    #[arg(long, value_parser = model_parser(), default_value_t, help = "Model to run the prompt with")]
+    model: Model,
     #[arg(long, value_parser = effort_parser(), default_value_t, help = "Effort level for the run")]
     effort: Effort,
     #[arg(
@@ -37,6 +38,10 @@ impl From<Cli> for Request {
             dir: cli.dir,
         }
     }
+}
+
+fn model_parser() -> impl TypedValueParser<Value = Model> {
+    PossibleValuesParser::new(Model::ALL.map(Model::as_str)).try_map(|model| model.parse::<Model>())
 }
 
 fn effort_parser() -> impl TypedValueParser<Value = Effort> {

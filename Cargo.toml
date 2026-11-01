@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["autopilot-common", "autopilot-executor", "autopilot-storage", "autopilot-storage-cli"]
+members = [
+    "autopilot-common",
+    "autopilot-executor",
+    "autopilot-storage",
+    "autopilot-storage-cli",
+    "autopilot-workflow",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,13 +16,16 @@ edition = "2024"
 autopilot-common = { path = "autopilot-common" }
 autopilot-executor = { path = "autopilot-executor" }
 autopilot-storage = { path = "autopilot-storage" }
+autopilot-workflow = { path = "autopilot-workflow" }
 anyhow = "1.0"
 chrono = { version = "0.4.45", default-features = false, features = ["now"] }
 clap = { version = "4.6", features = ["derive"] }
 libc = "0.2"
+minijinja = "3.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "sqlite-bundled", "derive"] }
 tempfile = "3.27"
 thiserror = "2.0"
 tokio = { version = "1.54", features = ["macros", "rt"] }
+toml = { version = "1.1", default-features = false, features = ["std", "parse", "serde"] }

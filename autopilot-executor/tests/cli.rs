@@ -9,6 +9,8 @@ use support::{
 use tempfile::TempDir;
 
 const MIB: usize = 1 << 20;
+const KNOWN_MODELS: &str =
+    "claude-opus-4-6, claude-fable-5-1, claude-opus-5-5, claude-sonnet-5-5, claude-haiku-5-5";
 const WAIT_FOR_SIGNAL: &str = r#"printf partial; touch "$dir/ready"; exec sleep 30"#;
 
 #[test]
@@ -34,11 +36,25 @@ fn passes_default_model_and_effort() {
 fn passes_given_model_and_effort() {
     let stub = Stub::new("");
 
-    succeeds(&stub.run(&["--prompt", "hi", "--model", "sonnet", "--effort", "low"]));
+    succeeds(&stub.run(&[
+        "--prompt",
+        "hi",
+        "--model",
+        "claude-sonnet-5-5",
+        "--effort",
+        "low",
+    ]));
 
     assert_eq!(
         stub.args(),
-        ["-p", "hi", "--model", "sonnet", "--effort", "low"]
+        [
+            "-p",
+            "hi",
+            "--model",
+            "claude-sonnet-5-5",
+            "--effort",
+            "low"
+        ]
     );
 }
 
@@ -47,8 +63,15 @@ fn accepts_flags_with_equals_sign() {
     let separate = Stub::new("");
     let joined = Stub::new("");
 
-    succeeds(&separate.run(&["--prompt", "hi", "--model", "sonnet", "--effort", "max"]));
-    succeeds(&joined.run(&["--prompt=hi", "--model=sonnet", "--effort=max"]));
+    succeeds(&separate.run(&[
+        "--prompt",
+        "hi",
+        "--model",
+        "claude-haiku-5-5",
+        "--effort",
+        "max",
+    ]));
+    succeeds(&joined.run(&["--prompt=hi", "--model=claude-haiku-5-5", "--effort=max"]));
 
     assert_eq!(separate.args(), joined.args());
 }
@@ -85,7 +108,7 @@ fn passes_prompt_starting_with_dash_as_text() {
 
 #[test]
 fn usage_errors_do_not_start_claude() {
-    let cases: [(&[&str], &str); 6] = [
+    let cases: [(&[&str], &str); 9] = [
         (&[], "--prompt"),
         (&["--prompt", ""], "--prompt"),
         (&["--prompt", "hi", "--dir", ""], "--dir"),
@@ -94,6 +117,9 @@ fn usage_errors_do_not_start_claude() {
             "low, medium, high, xhigh, max",
         ),
         (&["--prompt", "hi", "--effort", "HIGH"], "--effort"),
+        (&["--prompt", "hi", "--model", "gpt-4"], KNOWN_MODELS),
+        (&["--prompt", "hi", "--model", "opus"], "--model"),
+        (&["--prompt", "hi", "--model", "CLAUDE-OPUS-4-6"], "--model"),
         (&["--prompt", "hi", "--unknown"], "--unknown"),
     ];
 
@@ -120,7 +146,7 @@ fn prints_usage() {
         "--model",
         "--effort",
         "--dir",
-        "claude-opus-4-6",
+        KNOWN_MODELS,
         "xhigh",
     ] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");

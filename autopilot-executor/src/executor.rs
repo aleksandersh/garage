@@ -1,91 +1,42 @@
 use std::ffi::OsString;
-use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
-use std::str::FromStr;
 
+use autopilot_common::{Effort, Model};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const PROGRAM: &str = "claude";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Effort {
-    Low,
-    Medium,
-    High,
-    #[default]
-    Xhigh,
-    Max,
-}
-
-impl Effort {
-    pub const ALL: [Effort; 5] = [
-        Effort::Low,
-        Effort::Medium,
-        Effort::High,
-        Effort::Xhigh,
-        Effort::Max,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High => "high",
-            Effort::Xhigh => "xhigh",
-            Effort::Max => "max",
-        }
-    }
-}
-
-impl fmt::Display for Effort {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl FromStr for Effort {
-    type Err = ParseEffortError;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Effort::ALL
-            .into_iter()
-            .find(|effort| effort.as_str() == s)
-            .ok_or_else(|| ParseEffortError(s.to_owned()))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid effort '{0}': expected one of low, medium, high, xhigh, max")]
-pub struct ParseEffortError(pub String);
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Request {
     pub prompt: String,
-    pub model: String,
+    pub model: Model,
     pub effort: Effort,
     pub dir: Option<PathBuf>,
 }
 
 impl Request {
-    pub const DEFAULT_MODEL: &str = "claude-opus-4-6";
-
     pub fn new(prompt: impl Into<String>) -> Self {
         Request {
             prompt: prompt.into(),
-            model: Self::DEFAULT_MODEL.to_owned(),
+            model: Model::default(),
             effort: Effort::default(),
             dir: None,
         }
     }
 
     fn claude_args(&self) -> Vec<&str> {
-        let options = ["--model", &self.model, "--effort", self.effort.as_str()];
+        let options = [
+            "--model",
+            self.model.as_str(),
+            "--effort",
+            self.effort.as_str(),
+        ];
         let mut args = vec!["-p"];
         if self.prompt.starts_with('-') {
             args.extend(options);
@@ -332,29 +283,9 @@ mod tests {
     }
 
     #[test]
-    fn effort_round_trips_through_strings() {
-        for effort in Effort::ALL {
-            assert_eq!(effort.as_str().parse::<Effort>(), Ok(effort));
-            assert_eq!(effort.to_string(), effort.as_str());
-        }
-    }
-
-    #[test]
-    fn unknown_effort_lists_allowed_values() {
-        let err = "extreme".parse::<Effort>().unwrap_err();
-        assert_eq!(err, ParseEffortError("extreme".to_owned()));
-        assert!(err.to_string().contains("low, medium, high, xhigh, max"));
-    }
-
-    #[test]
-    fn effort_parsing_is_case_sensitive() {
-        assert!("HIGH".parse::<Effort>().is_err());
-    }
-
-    #[test]
     fn new_request_uses_defaults() {
         let request = Request::new("hi");
-        assert_eq!(request.model, "claude-opus-4-6");
+        assert_eq!(request.model, Model::ClaudeOpus4_6);
         assert_eq!(request.effort, Effort::Xhigh);
         assert_eq!(request.dir, None);
     }
@@ -416,7 +347,7 @@ mod tests {
         let defaults = stub.run(Request::new("hi")).await.unwrap();
         let explicit = stub
             .run(Request {
-                model: "sonnet".to_owned(),
+                model: Model::ClaudeSonnet5_5,
                 effort: Effort::Low,
                 ..Request::new("hi")
             })
@@ -427,7 +358,10 @@ mod tests {
             defaults.stdout,
             b"-p\nhi\n--model\nclaude-opus-4-6\n--effort\nxhigh\n"
         );
-        assert_eq!(explicit.stdout, b"-p\nhi\n--model\nsonnet\n--effort\nlow\n");
+        assert_eq!(
+            explicit.stdout,
+            b"-p\nhi\n--model\nclaude-sonnet-5-5\n--effort\nlow\n"
+        );
     }
 
     #[tokio::test]

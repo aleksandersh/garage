@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+autopilot-common.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 libc.workspace = true

@@ -1,6 +1,5 @@
 mod executor;
 
 pub use executor::{
-    CancelHandle, CancelSignal, Effort, Executor, ExecutorError, ExitStatus, Output,
-    ParseEffortError, Request,
+    CancelHandle, CancelSignal, Executor, ExecutorError, ExitStatus, Output, Request,
 };
