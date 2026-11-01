@@ -6,7 +6,7 @@ use autopilot_common::{
 };
 use chrono::{DateTime, Utc};
 use sqlx::error::ErrorKind;
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions};
 
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS projects (
@@ -20,7 +20,7 @@ const SCHEMA: [&str; 3] = [
         project_id INTEGER NOT NULL REFERENCES projects(id),
         name TEXT,
         status TEXT NOT NULL,
-        stage TEXT,
+        step TEXT,
         metadata JSONB,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
@@ -34,6 +34,12 @@ const ADDED_COLUMNS: [(&str, &str, &str); 1] = [(
     "ALTER TABLE projects ADD COLUMN directory TEXT",
 )];
 
+const RENAMED_COLUMNS: [(&str, &str, &str); 1] = [(
+    "tasks",
+    "stage",
+    "ALTER TABLE tasks RENAME COLUMN stage TO step",
+)];
+
 macro_rules! project_columns {
     () => {
         "id, name, directory, created_at"
@@ -42,7 +48,7 @@ macro_rules! project_columns {
 
 macro_rules! task_columns {
     () => {
-        "id, project_id, name, status, stage, json(metadata) AS metadata, created_at, updated_at"
+        "id, project_id, name, status, step, json(metadata) AS metadata, created_at, updated_at"
     };
 }
 
@@ -100,15 +106,13 @@ impl Storage {
             sqlx::query(statement).execute(&mut *tx).await?;
         }
         for (table, column, add_column) in ADDED_COLUMNS {
-            let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
-            )
-            .bind(table)
-            .bind(column)
-            .fetch_one(&mut *tx)
-            .await?;
-            if !exists {
+            if !column_exists(&mut tx, table, column).await? {
                 sqlx::query(add_column).execute(&mut *tx).await?;
+            }
+        }
+        for (table, old_column, rename_column) in RENAMED_COLUMNS {
+            if column_exists(&mut tx, table, old_column).await? {
+                sqlx::query(rename_column).execute(&mut *tx).await?;
             }
         }
         tx.commit().await
@@ -151,7 +155,7 @@ impl Storage {
     pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
         let now = now();
         let row: TaskRow = sqlx::query_as(concat!(
-            "INSERT INTO tasks (project_id, name, status, stage, metadata, created_at, updated_at)
+            "INSERT INTO tasks (project_id, name, status, step, metadata, created_at, updated_at)
              VALUES (?, ?, ?, ?, jsonb(?), ?, ?)
              RETURNING ",
             task_columns!()
@@ -159,7 +163,7 @@ impl Storage {
         .bind(task.project_id)
         .bind(task.name)
         .bind(task.status.unwrap_or_default().as_str())
-        .bind(task.stage)
+        .bind(task.step)
         .bind(task.metadata.map(|metadata| metadata.to_string()))
         .bind(now)
         .bind(now)
@@ -205,7 +209,7 @@ impl Storage {
             "UPDATE tasks SET
                 project_id = COALESCE(?1, project_id),
                 name = COALESCE(?2, name),
-                stage = COALESCE(?3, stage),
+                step = COALESCE(?3, step),
                 status = COALESCE(?4, status),
                 metadata = COALESCE(jsonb(?5), metadata),
                 updated_at = ?6
@@ -215,7 +219,7 @@ impl Storage {
         ))
         .bind(project_id)
         .bind(update.name)
-        .bind(update.stage)
+        .bind(update.step)
         .bind(update.status.map(TaskStatus::as_str))
         .bind(update.metadata.map(|metadata| metadata.to_string()))
         .bind(now())
@@ -229,6 +233,18 @@ impl Storage {
 
         row.ok_or(StorageError::TaskNotFound(id))?.try_into()
     }
+}
+
+async fn column_exists(
+    connection: &mut SqliteConnection,
+    table: &str,
+    column: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)")
+        .bind(table)
+        .bind(column)
+        .fetch_one(connection)
+        .await
 }
 
 fn project_error(err: sqlx::Error, project_id: i64) -> StorageError {
@@ -277,7 +293,7 @@ struct TaskRow {
     project_id: i64,
     name: Option<String>,
     status: String,
-    stage: Option<String>,
+    step: Option<String>,
     metadata: Option<String>,
     created_at: i64,
     updated_at: i64,
@@ -292,7 +308,7 @@ impl TryFrom<TaskRow> for Task {
             project_id: row.project_id,
             name: row.name,
             status: row.status.parse()?,
-            stage: row.stage,
+            step: row.step,
             metadata: row
                 .metadata
                 .as_deref()

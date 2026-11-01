@@ -13,7 +13,7 @@ const TASK_KEYS: [&str; 8] = [
     "project_id",
     "name",
     "status",
-    "stage",
+    "step",
     "metadata",
     "created_at",
     "updated_at",
@@ -114,7 +114,7 @@ fn one_task(metadata: &str) -> (Db, Value) {
         "1",
         "--name",
         "A",
-        "--stage",
+        "--step",
         "s1",
         "--metadata",
         metadata,
@@ -139,7 +139,7 @@ fn example_user_flow() {
         "1",
         "--name",
         "Code review",
-        "--stage",
+        "--step",
         "git_code_review",
         "--metadata",
         r#"{"git_branch": "feature-1"}"#,
@@ -151,7 +151,7 @@ fn example_user_flow() {
             "project_id": 1,
             "name": "Code review",
             "status": "DRAFT",
-            "stage": "git_code_review",
+            "step": "git_code_review",
             "metadata": {"git_branch": "feature-1"},
         })
     );
@@ -164,7 +164,7 @@ fn example_user_flow() {
             "project_id": 1,
             "name": "Code review",
             "status": "ACTIVE",
-            "stage": "git_code_review",
+            "step": "git_code_review",
             "metadata": {"git_branch": "feature-1"},
         })
     );
@@ -338,7 +338,7 @@ fn add_task_with_defaults() {
             "project_id": 1,
             "name": null,
             "status": "DRAFT",
-            "stage": null,
+            "step": null,
             "metadata": null,
         })
     );
@@ -465,9 +465,9 @@ fn metadata_round_trips_as_json_value() {
 fn update_changes_only_given_fields() {
     let (db, before) = one_task(r#"{"a": 1}"#);
 
-    let updated = db.ok(&["tasks", "update", "--id", "1", "--stage", "s2"]);
+    let updated = db.ok(&["tasks", "update", "--id", "1", "--step", "s2"]);
 
-    assert_eq!(updated["stage"], "s2");
+    assert_eq!(updated["step"], "s2");
     assert_eq!(updated["name"], "A");
     assert_eq!(updated["project_id"], before["project_id"]);
     assert_eq!(updated["status"], before["status"]);
@@ -521,7 +521,7 @@ fn update_with_only_id_changes_nothing() {
 fn update_without_id_is_usage_error() {
     let (db, before) = one_task("{}");
 
-    let stderr = db.fails(2, &["tasks", "update", "--stage", "s2"]);
+    let stderr = db.fails(2, &["tasks", "update", "--step", "s2"]);
 
     assert!(stderr.contains("--id"), "{stderr}");
     assert_eq!(db.task(1), before);
@@ -531,7 +531,7 @@ fn update_without_id_is_usage_error() {
 fn update_missing_task_fails() {
     let (db, _) = one_task("{}");
 
-    let stderr = db.fails(1, &["tasks", "update", "--id", "42", "--stage", "s2"]);
+    let stderr = db.fails(1, &["tasks", "update", "--id", "42", "--step", "s2"]);
 
     assert!(stderr.contains("error: task 42 not found"), "{stderr}");
 }
@@ -549,7 +549,7 @@ fn update_to_missing_project_fails_and_keeps_task() {
             "1",
             "--project_id",
             "999",
-            "--stage",
+            "--step",
             "s2",
         ],
     );

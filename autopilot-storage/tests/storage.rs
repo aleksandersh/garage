@@ -155,6 +155,64 @@ async fn connect_adds_directory_to_old_projects_table() {
 }
 
 #[tokio::test]
+async fn connect_renames_stage_to_step_in_old_tasks_table() {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("old.db").display()),
+        ..StorageConfig::default()
+    };
+    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+        .await
+        .unwrap();
+    for statement in [
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            directory TEXT,
+            created_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            name TEXT,
+            status TEXT NOT NULL,
+            stage TEXT,
+            metadata JSONB,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        "INSERT INTO projects (name, created_at) VALUES ('Old', 1700000000)",
+        "INSERT INTO tasks (project_id, name, status, stage, created_at, updated_at)
+         VALUES (1, 'Old task', 'ACTIVE', 'review', 1700000000, 1700000000)",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let storage = Storage::connect(&config).await.unwrap();
+    storage.close().await;
+    let storage = Storage::connect(&config).await.unwrap();
+
+    assert_eq!(task(&storage, 1).await.step.as_deref(), Some("review"));
+    let created = storage
+        .create_task(NewTask {
+            step: Some("plan".to_owned()),
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+    let updated = storage
+        .update_task(TaskUpdate {
+            step: Some("implement".to_owned()),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated.step.as_deref(), Some("implement"));
+    assert_eq!(task(&storage, created.id).await, updated);
+}
+
+#[tokio::test]
 async fn create_project_with_name() {
     let f = fixture().await;
     let project = f.storage.create_project(named("Alpha")).await.unwrap();
@@ -276,7 +334,7 @@ async fn create_task_with_defaults() {
     assert_eq!(created.project_id, 1);
     assert_eq!(created.status, TaskStatus::Draft);
     assert_eq!(created.name, None);
-    assert_eq!(created.stage, None);
+    assert_eq!(created.step, None);
     assert_eq!(created.metadata, None);
     assert_eq!(created.created_at, created.updated_at);
     assert_recent(created.created_at);
@@ -296,7 +354,7 @@ async fn create_task_with_all_fields() {
         .create_task(NewTask {
             project_id: 1,
             name: Some("Write docs".to_owned()),
-            stage: Some("review".to_owned()),
+            step: Some("review".to_owned()),
             status: Some(TaskStatus::Active),
             metadata: Some(json!({"k": 1})),
         })
@@ -307,7 +365,7 @@ async fn create_task_with_all_fields() {
     assert_eq!(stored, created);
     assert_eq!(stored.name.as_deref(), Some("Write docs"));
     assert_eq!(stored.status, TaskStatus::Active);
-    assert_eq!(stored.stage.as_deref(), Some("review"));
+    assert_eq!(stored.step.as_deref(), Some("review"));
     assert_eq!(stored.metadata, Some(json!({"k": 1})));
 }
 
@@ -430,7 +488,7 @@ async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
         .storage
         .create_task(NewTask {
             name: Some("A".to_owned()),
-            stage: Some("s1".to_owned()),
+            step: Some("s1".to_owned()),
             metadata,
             ..new_task(1)
         })
@@ -446,13 +504,13 @@ async fn update_changes_only_provided_fields() {
     let updated = f
         .storage
         .update_task(TaskUpdate {
-            stage: Some("s2".to_owned()),
+            step: Some("s2".to_owned()),
             ..update(1)
         })
         .await
         .unwrap();
 
-    assert_eq!(updated.stage.as_deref(), Some("s2"));
+    assert_eq!(updated.step.as_deref(), Some("s2"));
     assert_eq!(updated.name.as_deref(), Some("A"));
     assert_eq!(updated.project_id, before.project_id);
     assert_eq!(updated.status, before.status);
@@ -529,7 +587,7 @@ async fn update_missing_task_fails_with_not_found() {
     for request in [
         update(42),
         TaskUpdate {
-            stage: Some("s2".to_owned()),
+            step: Some("s2".to_owned()),
             ..update(42)
         },
     ] {
@@ -547,7 +605,7 @@ async fn update_to_missing_project_fails_and_keeps_task() {
         .storage
         .update_task(TaskUpdate {
             project_id: Some(999),
-            stage: Some("s2".to_owned()),
+            step: Some("s2".to_owned()),
             ..update(1)
         })
         .await

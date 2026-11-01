@@ -65,8 +65,8 @@ pub struct AddTaskArgs {
     pub project_id: i64,
     #[arg(long, help = "Name of the task")]
     pub name: Option<String>,
-    #[arg(long, help = "Current stage of the task")]
-    pub stage: Option<String>,
+    #[arg(long, help = "Current step of the task")]
+    pub step: Option<String>,
     #[arg(long, value_parser = status_parser(), default_value_t, help = "Current status of the task")]
     pub status: TaskStatus,
     #[arg(long, value_parser = Value::from_str, help = "Task metadata as JSON")]
@@ -81,8 +81,8 @@ pub struct UpdateTaskArgs {
     pub project_id: Option<i64>,
     #[arg(long, help = "New name of the task")]
     pub name: Option<String>,
-    #[arg(long, help = "New stage of the task")]
-    pub stage: Option<String>,
+    #[arg(long, help = "New step of the task")]
+    pub step: Option<String>,
     #[arg(long, value_parser = status_parser(), help = "New status of the task")]
     pub status: Option<TaskStatus>,
     #[arg(long, value_parser = Value::from_str, help = "New task metadata as JSON, replaces the old one")]
@@ -118,7 +118,7 @@ impl From<AddTaskArgs> for NewTask {
         NewTask {
             project_id: args.project_id,
             name: args.name,
-            stage: args.stage,
+            step: args.step,
             status: Some(args.status),
             metadata: args.metadata,
         }
@@ -131,7 +131,7 @@ impl From<UpdateTaskArgs> for TaskUpdate {
             id: args.id,
             project_id: args.project_id,
             name: args.name,
-            stage: args.stage,
+            step: args.step,
             status: args.status,
             metadata: args.metadata,
         }

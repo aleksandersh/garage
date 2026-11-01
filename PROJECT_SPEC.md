@@ -33,10 +33,14 @@ Binary: `aps`
 
 ##### CLI
 
-- `aps --interval ? --db_url ? db_max_connections ?`
+- `aps --interval ? --workflow ?`
     - `interval` - (opt default `10`) interval of polling tasks in seconds
-    - `db_url` - (opt default `sqlite://autopilot.db`) sqlite db url
-    - `db_max_connections` - (opt default `5`) max connections for reading sqlite db
+    - `workflow` - (opt default `autopilot_workflow.toml`)
+
+##### Environment variables
+
+- `AUTOPILOT_DB_URL` - sqlite db url.
+- `AUTOPILOT_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
 
 #### Autopilot executor
 
@@ -96,17 +100,17 @@ Output of all the commands should be always in JSON format.
 - `autopilot-storage tasks get --project_id ? --id ?`
     - `project_id` - (opt) filter tasks by project_id
     - `id` - (opt) get a single task by its ID
-- `autopilot-storage tasks add --project_id ? --name ? --stage ? --metadata {}`
+- `autopilot-storage tasks add --project_id ? --name ? --step ? --metadata {}`
     - `project_id` - (required) id of the project
     - `name` - (opt) name of the task
-    - `stage` - (opt) current stage of the task
+    - `step` - (opt) current step of the task
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `metadata` - (opt) task metadata
-- `autopilot-storage tasks update --id ? --project_id ? --name ? --stage ? --metadata {}`
+- `autopilot-storage tasks update --id ? --project_id ? --name ? --step ? --metadata {}`
     - `id` - (required) update task by its ID
     - `project_id` - (opt) update task project if present
     - `name` - (opt) update task name if present
-    - `stage` - (opt) update task stage if present
+    - `step` - (opt) update task step if present
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `metadata` - (opt) update task metadata if present
 
@@ -127,7 +131,7 @@ Output of all the commands should be always in JSON format.
     - created_at: datetime-integer
     - updated_at: datetime-integer
 
-##### Environment variables for storage-cli
+##### Environment variables
 
 - `AUTOPILOT_DB_URL` - sqlite db url.
 - `AUTOPILOT_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.

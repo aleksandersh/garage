@@ -29,7 +29,7 @@ pub struct TaskJson<'a> {
     project_id: i64,
     name: Option<&'a str>,
     status: &'static str,
-    stage: Option<&'a str>,
+    step: Option<&'a str>,
     metadata: Option<&'a Value>,
     created_at: i64,
     updated_at: i64,
@@ -42,7 +42,7 @@ impl<'a> From<&'a Task> for TaskJson<'a> {
             project_id: task.project_id,
             name: task.name.as_deref(),
             status: task.status.as_str(),
-            stage: task.stage.as_deref(),
+            step: task.step.as_deref(),
             metadata: task.metadata.as_ref(),
             created_at: task.created_at.timestamp(),
             updated_at: task.updated_at.timestamp(),
@@ -102,7 +102,7 @@ mod tests {
             project_id: 2,
             name: Some("Code review".to_owned()),
             status: TaskStatus::Active,
-            stage: None,
+            step: None,
             metadata: Some(json!({"git_branch": "feature-1"})),
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             updated_at: DateTime::from_timestamp(1_700_000_060, 0).unwrap(),
@@ -111,7 +111,7 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&TaskJson::from(&task)).unwrap(),
             concat!(
-                r#"{"id":3,"project_id":2,"name":"Code review","status":"ACTIVE","stage":null,"#,
+                r#"{"id":3,"project_id":2,"name":"Code review","status":"ACTIVE","step":null,"#,
                 r#""metadata":{"git_branch":"feature-1"},"created_at":1700000000,"updated_at":1700000060}"#
             )
         );
@@ -124,7 +124,7 @@ mod tests {
             project_id: 1,
             name: None,
             status: TaskStatus::Draft,
-            stage: None,
+            step: None,
             metadata: None,
             created_at: DateTime::from_timestamp(0, 0).unwrap(),
             updated_at: DateTime::from_timestamp(0, 0).unwrap(),
@@ -132,7 +132,7 @@ mod tests {
 
         assert_eq!(
             serde_json::to_string(&TaskJson::from(&task)).unwrap(),
-            r#"{"id":1,"project_id":1,"name":null,"status":"DRAFT","stage":null,"metadata":null,"created_at":0,"updated_at":0}"#
+            r#"{"id":1,"project_id":1,"name":null,"status":"DRAFT","step":null,"metadata":null,"created_at":0,"updated_at":0}"#
         );
     }
 }

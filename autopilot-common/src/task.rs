@@ -58,7 +58,7 @@ pub struct Task {
     pub project_id: i64,
     pub name: Option<String>,
     pub status: TaskStatus,
-    pub stage: Option<String>,
+    pub step: Option<String>,
     pub metadata: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -68,7 +68,7 @@ pub struct Task {
 pub struct NewTask {
     pub project_id: i64,
     pub name: Option<String>,
-    pub stage: Option<String>,
+    pub step: Option<String>,
     pub status: Option<TaskStatus>,
     pub metadata: Option<Value>,
 }
@@ -78,7 +78,7 @@ pub struct TaskUpdate {
     pub id: i64,
     pub project_id: Option<i64>,
     pub name: Option<String>,
-    pub stage: Option<String>,
+    pub step: Option<String>,
     pub status: Option<TaskStatus>,
     pub metadata: Option<Value>,
 }
@@ -87,7 +87,7 @@ impl TaskUpdate {
     pub fn is_empty(&self) -> bool {
         self.project_id.is_none()
             && self.name.is_none()
-            && self.stage.is_none()
+            && self.step.is_none()
             && self.status.is_none()
             && self.metadata.is_none()
     }
@@ -140,7 +140,7 @@ mod tests {
         assert!(update.is_empty());
         assert!(
             !TaskUpdate {
-                stage: Some("s2".to_owned()),
+                step: Some("s2".to_owned()),
                 ..update
             }
             .is_empty()
