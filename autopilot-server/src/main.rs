@@ -1,4 +1,5 @@
 mod keyboard;
+mod metadata;
 mod server;
 
 use std::path::PathBuf;

@@ -251,6 +251,143 @@ async fn passes_model_and_effort_of_step() {
 }
 
 #[tokio::test]
+async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
+    let f = Fixture::new("").await;
+    let task = f
+        .task(
+            Some("greeting"),
+            Some(json!({"user_name": "Alex", "model": "claude-fable-5-1", "effort": "medium"})),
+        )
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            format!(
+                "-p {GREETING} --model claude-fable-5-1 --effort medium --permission-mode auto"
+            ),
+            format!(
+                "-p {FAREWELL} --model claude-fable-5-1 --effort medium --permission-mode auto"
+            ),
+        ]
+    );
+    assert_eq!(finished.metadata, task.metadata);
+}
+
+#[tokio::test]
+async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
+    let f = Fixture::new("").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\nmodel = \"claude-opus-4-6\"\n",
+        "effort = \"xhigh\"\non_complete = \"code\"\n\n",
+        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\nmodel = \"claude-opus-5-5\"\n",
+        "effort = \"high\"\n",
+    ));
+    let step_only = f
+        .task(Some("prd"), Some(json!({"prd": {"effort": "low"}})))
+        .await;
+    let both = f
+        .task(
+            Some("prd"),
+            Some(json!({"model": "claude-sonnet-5-5", "prd": {"model": "claude-fable-5-1"}})),
+        )
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(step_only.id, TaskStatus::Finished, "code").await;
+    f.wait_for(both.id, TaskStatus::Finished, "code").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            "-p Write PRD --model claude-opus-4-6 --effort low --permission-mode auto",
+            "-p Write code --model claude-opus-5-5 --effort high --permission-mode auto",
+            "-p Write PRD --model claude-fable-5-1 --effort xhigh --permission-mode auto",
+            "-p Write code --model claude-sonnet-5-5 --effort high --permission-mode auto",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn invalid_override_drafts_task_without_starting_claude() {
+    let f = Fixture::new("").await;
+    let cases = [
+        (
+            "greeting",
+            json!({"user_name": "Alex", "model": "gpt-4"}),
+            "invalid override 'model': invalid model 'gpt-4': expected one of claude-opus-4-6, ",
+        ),
+        (
+            "farewell",
+            json!({"farewell": {"effort": "extreme"}}),
+            "invalid override 'farewell.effort': invalid effort 'extreme': expected one of low, ",
+        ),
+        (
+            "greeting",
+            json!({"user_name": "Alex", "farewell": {"model": 5}}),
+            "invalid override 'farewell.model': invalid model '5': ",
+        ),
+    ];
+    let mut tasks = Vec::new();
+    for (step, metadata, _) in &cases {
+        tasks.push(f.task(Some(step), Some(metadata.clone())).await);
+    }
+    let aps = f.spawn(&INTERVAL);
+
+    for (task, (step, _, _)) in tasks.iter().zip(&cases) {
+        let drafted = f.wait_for(task.id, TaskStatus::Draft, step).await;
+        assert_eq!(drafted.metadata, task.metadata);
+    }
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(!f.started());
+    for (task, (_, _, reason)) in tasks.iter().zip(&cases) {
+        let reason = format!("task {}: {reason}", task.id);
+        assert!(stderr.contains(&reason), "{stderr}");
+    }
+}
+
+#[tokio::test]
+async fn override_keys_are_not_template_variables() {
+    let f = Fixture::new("").await;
+    f.workflow(
+        &[
+            step("hello", "Hello {{ name }}", None),
+            step("echo", "{{ model }}", None),
+        ]
+        .concat(),
+    );
+    let echo = f
+        .task(Some("echo"), Some(json!({"model": "claude-fable-5-1"})))
+        .await;
+    let hello = f
+        .task(
+            Some("hello"),
+            Some(json!({"model": "claude-fable-5-1", "name": "Alice"})),
+        )
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(echo.id, TaskStatus::Draft, "echo").await;
+    f.wait_for(hello.id, TaskStatus::Finished, "hello").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains(&format!("task {}: failed to render prompt: ", echo.id)),
+        "{stderr}"
+    );
+    assert_eq!(
+        f.runs(),
+        ["-p Hello Alice --model claude-fable-5-1 --effort xhigh --permission-mode auto"]
+    );
+}
+
+#[tokio::test]
 async fn runs_in_server_directory_when_project_has_no_directory() {
     let f = Fixture::new("").await;
     let project_id = f.add_project(None).await;

@@ -18,6 +18,7 @@ clap.workspace = true
 libc.workspace = true
 minijinja = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
+thiserror.workspace = true
 tokio = { workspace = true, features = ["signal", "sync", "time"] }
 
 [dev-dependencies]

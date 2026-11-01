@@ -32,7 +32,7 @@ and executes them.
 - It runs one task at a time: the oldest active task whose step names a step of the workflow. Active
   tasks with an empty or unknown step are skipped.
 - It renders the step prompt with the task metadata and runs it in the project directory (or the
-  server's working directory) with the step's model and effort.
+  server's working directory) with the step's model and effort, unless the task overrides them.
 - On success the task moves to the step's `on_complete` step, or becomes `FINISHED` on the last
   step. On failure it becomes `DRAFT` on the same step.
 - After a run it looks for the next task right away. It waits `interval` only when there is
@@ -47,6 +47,17 @@ and executes them.
   terminal is switched to non-canonical mode without echo and restored on exit.
 
 Binary: `aps`
+
+##### Task overrides
+
+The task metadata can override the model and effort of the workflow steps:
+
+- `model` and `effort` top-level keys apply to every step of the task.
+- `model` and `effort` keys of the object under a step name apply only to that step, e.g.
+  `{"prd": {"model": "claude-fable-5-1"}}`. The step name matches exactly.
+- A step override takes priority over a task override, which takes priority over the workflow step.
+- Every override in the metadata must be a known model or effort string, also overrides of other
+  steps. Otherwise the task becomes `DRAFT` on the same step without running Claude.
 
 ##### CLI
 
@@ -100,6 +111,8 @@ The server renders the prompt of the task's current step before running it:
 
 - Each top-level key of the task metadata is a template variable with its JSON value. Nested values
   are reachable with template syntax, e.g. `{{ git.branch }}`.
+- Task overrides are not template variables: neither the top-level `model` and `effort` keys nor
+  the `model` and `effort` keys of the object under a step name.
 - Metadata that is missing, `null` or not a JSON object gives the template no variables.
 - Rendering is strict: a variable or attribute the metadata doesn't have fails the render, and the
   task becomes `DRAFT` on the same step without running Claude.

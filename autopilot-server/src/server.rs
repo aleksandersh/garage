@@ -10,11 +10,12 @@ use autopilot_executor::{CancelSignal, Executor, ExitStatus, Output, Request};
 use autopilot_storage::{Storage, StorageError};
 use autopilot_workflow::{Step, Workflow};
 use minijinja::value::Serde;
-use minijinja::{Environment, UndefinedBehavior, context};
-use serde_json::Value;
+use minijinja::{Environment, UndefinedBehavior};
+use serde_json::{Map, Value};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 
 use crate::keyboard::Keyboard;
+use crate::metadata::TaskMetadata;
 
 pub struct Server {
     workflow: Workflow,
@@ -103,24 +104,31 @@ impl Server {
     async fn run_job(&self, job: Job<'_>, signals: &mut Signals, keyboard: &mut Keyboard) -> bool {
         let Job { task, step, dir } = job;
         eprintln!("task {}: running step '{}'", task.id, step.name);
-        let (outcome, stopping) = match self.templates.render(&step.prompt, task.metadata.as_ref())
-        {
-            Ok(prompt) => {
-                let request = Request {
-                    prompt,
-                    model: step.model,
-                    effort: step.effort,
-                    dir,
-                };
-                execute(request, signals, keyboard).await
-            }
-            Err(err) => {
-                let err = anyhow::Error::new(err).context("failed to render prompt");
-                (Outcome::Failed(err), false)
-            }
+        let (outcome, stopping) = match self.request(step, task.metadata.as_ref(), dir) {
+            Ok(request) => execute(request, signals, keyboard).await,
+            Err(err) => (Outcome::Failed(err), false),
         };
         self.update(&task, step, &outcome).await;
         stopping
+    }
+
+    fn request(
+        &self,
+        step: &Step,
+        metadata: Option<&Value>,
+        dir: Option<PathBuf>,
+    ) -> anyhow::Result<Request> {
+        let metadata = TaskMetadata::parse(metadata, &self.workflow)?;
+        let prompt = self
+            .templates
+            .render(&step.prompt, &metadata.variables)
+            .context("failed to render prompt")?;
+        Ok(Request {
+            prompt,
+            model: metadata.model(step),
+            effort: metadata.effort(step),
+            dir,
+        })
     }
 
     async fn update(&self, task: &Task, step: &Step, outcome: &Outcome) {
@@ -200,12 +208,12 @@ impl Templates {
         Templates(environment)
     }
 
-    fn render(&self, template: &str, metadata: Option<&Value>) -> Result<String, minijinja::Error> {
-        let variables = match metadata {
-            Some(Value::Object(variables)) => minijinja::Value::from(Serde(variables)),
-            _ => context! {},
-        };
-        self.0.render_str(template, variables)
+    fn render(
+        &self,
+        template: &str,
+        variables: &Map<String, Value>,
+    ) -> Result<String, minijinja::Error> {
+        self.0.render_str(template, Serde(variables))
     }
 }
 
@@ -269,7 +277,11 @@ mod tests {
     use super::*;
 
     fn render(template: &str, metadata: Option<Value>) -> Result<String, minijinja::Error> {
-        Templates::new().render(template, metadata.as_ref())
+        let workflow = Workflow {
+            steps: vec![step(None)],
+        };
+        let metadata = TaskMetadata::parse(metadata.as_ref(), &workflow).unwrap();
+        Templates::new().render(template, &metadata.variables)
     }
 
     fn step(on_complete: Option<&str>) -> Step {
@@ -366,6 +378,39 @@ mod tests {
                 "{metadata:?}"
             );
             assert_eq!(render("OK, bye!", metadata).unwrap(), "OK, bye!");
+        }
+    }
+
+    #[test]
+    fn override_keys_are_not_template_variables() {
+        let metadata = json!({
+            "model": "claude-fable-5-1",
+            "effort": "low",
+            "name": "Alice",
+            "greeting": {"model": "claude-haiku-5-5", "effort": "max", "tone": "warm"},
+        });
+
+        assert_eq!(
+            render("Hello {{ name }}", Some(metadata.clone())).unwrap(),
+            "Hello Alice"
+        );
+        assert_eq!(
+            render("{{ greeting.tone }}", Some(metadata.clone())).unwrap(),
+            "warm"
+        );
+        for template in [
+            "{{ model }}",
+            "{{ effort }}",
+            "{{ greeting.model }}",
+            "{{ greeting.effort }}",
+        ] {
+            let err = render(template, Some(metadata.clone())).unwrap_err();
+
+            assert_eq!(
+                err.kind(),
+                minijinja::ErrorKind::UndefinedError,
+                "{template}"
+            );
         }
     }
 

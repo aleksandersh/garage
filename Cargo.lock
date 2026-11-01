@@ -115,6 +115,7 @@ dependencies = [
  "minijinja",
  "serde_json",
  "tempfile",
+ "thiserror",
  "tokio",
 ]
 
