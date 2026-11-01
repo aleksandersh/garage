@@ -6,7 +6,7 @@ use serde_json::Value;
 const DB_VARS: [&str; 2] = ["AUTOPILOT_DB_URL", "AUTOPILOT_DB_MAX_CONNECTIONS"];
 
 pub fn run(dir: &Path, vars: &[(&str, &str)], args: &[&str]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_aps"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_autopilot-storage"));
     command.current_dir(dir).args(args);
     for var in DB_VARS {
         command.env_remove(var);

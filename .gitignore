@@ -1,2 +1,6 @@
 /target
 *.db
+/.claude
+/.idea
+/proposals
+/prd

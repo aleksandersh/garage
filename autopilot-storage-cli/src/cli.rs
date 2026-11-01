@@ -6,7 +6,10 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::Value;
 
 #[derive(Debug, Parser)]
-#[command(name = "aps", about = "A small task tracker backed by SQLite")]
+#[command(
+    name = "autopilot-storage",
+    about = "A small task tracker backed by SQLite"
+)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Command,

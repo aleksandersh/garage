@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["autopilot-cli", "autopilot-common", "autopilot-executor", "autopilot-storage"]
+members = ["autopilot-common", "autopilot-executor", "autopilot-storage", "autopilot-storage-cli"]
 
 [workspace.package]
 version = "0.1.0"

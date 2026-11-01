@@ -1,11 +1,12 @@
 [package]
-name = "autopilot-cli"
+name = "autopilot-storage-cli"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "aps"
+name = "autopilot-storage"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 autopilot-common.workspace = true

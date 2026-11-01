@@ -131,7 +131,10 @@ fn missing_command_prints_usage_without_touching_database() {
         let output = run(dir.path(), &[], command);
 
         let stderr = fails(&output, 2);
-        assert!(stderr.contains("Usage: aps"), "{command:?}: {stderr}");
+        assert!(
+            stderr.contains("Usage: autopilot-storage"),
+            "{command:?}: {stderr}"
+        );
     }
     assert!(!dir.path().join("autopilot.db").exists());
 }
