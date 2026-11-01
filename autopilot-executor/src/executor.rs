@@ -5,7 +5,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 
-use autopilot_common::{Effort, Model};
+use autopilot_common::{Effort, Model, WorktreeName};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
@@ -19,6 +19,7 @@ pub struct Request {
     pub model: Model,
     pub effort: Effort,
     pub dir: Option<PathBuf>,
+    pub worktree: Option<WorktreeName>,
 }
 
 impl Request {
@@ -28,11 +29,12 @@ impl Request {
             model: Model::default(),
             effort: Effort::default(),
             dir: None,
+            worktree: None,
         }
     }
 
     fn claude_args(&self) -> Vec<&str> {
-        let options = [
+        let mut options = vec![
             "--model",
             self.model.as_str(),
             "--effort",
@@ -40,6 +42,9 @@ impl Request {
             "--permission-mode",
             PERMISSION_MODE,
         ];
+        if let Some(worktree) = &self.worktree {
+            options.extend(["-w", worktree.as_str()]);
+        }
         let mut args = vec!["-p"];
         if self.prompt.starts_with('-') {
             args.extend(options);
@@ -291,6 +296,7 @@ mod tests {
         assert_eq!(request.model, Model::ClaudeOpus4_6);
         assert_eq!(request.effort, Effort::Xhigh);
         assert_eq!(request.dir, None);
+        assert_eq!(request.worktree, None);
     }
 
     #[tokio::test]
@@ -376,6 +382,27 @@ mod tests {
         assert_eq!(
             output.stdout,
             b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n--\n--help\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn passes_worktree_to_claude_before_prompt_separator() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+        let worktree = |prompt| Request {
+            worktree: Some("feat-x".parse().unwrap()),
+            ..Request::new(prompt)
+        };
+
+        let plain = stub.run(worktree("hi")).await.unwrap();
+        let dashed = stub.run(worktree("--help")).await.unwrap();
+
+        assert_eq!(
+            plain.stdout,
+            b"-p\nhi\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n"
+        );
+        assert_eq!(
+            dashed.stdout,
+            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n--\n--help\n"
         );
     }
 

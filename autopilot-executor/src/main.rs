@@ -4,7 +4,7 @@ use std::pin::pin;
 use std::process::ExitCode;
 
 use anyhow::Context;
-use autopilot_common::{Effort, Model};
+use autopilot_common::{Effort, Model, WorktreeName};
 use autopilot_executor::{Executor, ExitStatus, Output, Request};
 use clap::Parser;
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser};
@@ -27,6 +27,8 @@ struct Cli {
         help = "Directory to run claude in, defaults to the current directory"
     )]
     dir: Option<PathBuf>,
+    #[arg(long, help = "Git worktree for claude to create and work in")]
+    worktree: Option<WorktreeName>,
 }
 
 impl From<Cli> for Request {
@@ -36,6 +38,7 @@ impl From<Cli> for Request {
             model: cli.model,
             effort: cli.effort,
             dir: cli.dir,
+            worktree: cli.worktree,
         }
     }
 }

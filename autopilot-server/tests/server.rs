@@ -434,6 +434,78 @@ async fn override_keys_are_not_template_variables() {
 }
 
 #[tokio::test]
+async fn passes_git_worktree_to_every_step_in_project_directory() {
+    let f = Fixture::new("").await;
+    let worktree = f
+        .task(
+            Some("greeting"),
+            Some(json!({"user_name": "Alex", "git_worktree": "feat-x"})),
+        )
+        .await;
+    let null = f
+        .task(Some("farewell"), Some(json!({"git_worktree": null})))
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    let finished = f
+        .wait_for(worktree.id, TaskStatus::Finished, "farewell")
+        .await;
+    f.wait_for(null.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            format!(
+                "-p {GREETING} --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x"
+            ),
+            format!(
+                "-p {FAREWELL} --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x"
+            ),
+            format!("-p {FAREWELL} --model claude-opus-4-6 --effort xhigh --permission-mode auto"),
+        ]
+    );
+    assert_eq!(f.cwds(), [f.work_dir(), f.work_dir(), f.work_dir()]);
+    assert_eq!(finished.metadata, worktree.metadata);
+}
+
+#[tokio::test]
+async fn invalid_git_worktree_drafts_task_without_starting_claude() {
+    let f = Fixture::new("").await;
+    let cases = [
+        (json!(""), "invalid worktree name '': must not be empty"),
+        (
+            json!("-x"),
+            "invalid worktree name '-x': must not start with '-'",
+        ),
+        (
+            json!("../escape"),
+            "invalid worktree name '../escape': must not contain '.' or '..' segments",
+        ),
+        (json!(42), "expected a string, got 42"),
+    ];
+    let mut tasks = Vec::new();
+    for (worktree, _) in &cases {
+        let metadata = json!({"user_name": "Alex", "git_worktree": worktree});
+        tasks.push(f.task(Some("greeting"), Some(metadata)).await);
+    }
+    let aps = f.spawn(&INTERVAL);
+
+    for task in &tasks {
+        let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
+        assert_eq!(drafted.metadata, task.metadata);
+        assert!(drafted.passed_steps.is_empty());
+    }
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(!f.started());
+    for (task, (_, problem)) in tasks.iter().zip(&cases) {
+        let reason = format!("task {}: invalid 'git_worktree': {problem}", task.id);
+        assert!(stderr.contains(&reason), "{stderr}");
+    }
+}
+
+#[tokio::test]
 async fn runs_dependencies_in_order_before_target_step() {
     let f = Fixture::new("").await;
     f.workflow(PIPELINE);

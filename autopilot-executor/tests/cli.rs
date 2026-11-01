@@ -113,11 +113,61 @@ fn passes_prompt_starting_with_dash_as_text() {
 }
 
 #[test]
+fn passes_worktree_and_runs_in_callers_directory() {
+    let stub = Stub::new(r#"pwd -P > "$dir/cwd""#);
+    let work = TempDir::new().unwrap();
+
+    let output = stub
+        .command()
+        .args(["--worktree", "feat-x", "--prompt", "hi"])
+        .current_dir(work.path())
+        .output()
+        .unwrap();
+
+    succeeds(&output);
+    assert_eq!(
+        stub.args(),
+        [
+            "-p",
+            "hi",
+            "--model",
+            "claude-opus-4-6",
+            "--effort",
+            "xhigh",
+            "--permission-mode",
+            "auto",
+            "-w",
+            "feat-x"
+        ]
+    );
+    assert_eq!(
+        stub.read("cwd").trim_end(),
+        work.path().canonicalize().unwrap().to_str().unwrap()
+    );
+}
+
+#[test]
 fn usage_errors_do_not_start_claude() {
-    let cases: [(&[&str], &str); 9] = [
+    let cases: [(&[&str], &str); 13] = [
         (&[], "--prompt"),
         (&["--prompt", ""], "--prompt"),
         (&["--prompt", "hi", "--dir", ""], "--dir"),
+        (
+            &["--prompt", "hi", "--worktree", ""],
+            "invalid worktree name '': must not be empty",
+        ),
+        (
+            &["--prompt", "hi", "--worktree=-x"],
+            "invalid worktree name '-x': must not start with '-'",
+        ),
+        (
+            &["--prompt", "hi", "--worktree", "a/../b"],
+            "invalid worktree name 'a/../b': must not contain '.' or '..' segments",
+        ),
+        (
+            &["--prompt", "hi", "--worktree", "feat x"],
+            "contain only letters, digits, dots, underscores and dashes",
+        ),
         (
             &["--prompt", "hi", "--effort", "extreme"],
             "low, medium, high, xhigh, max",
@@ -152,6 +202,7 @@ fn prints_usage() {
         "--model",
         "--effort",
         "--dir",
+        "--worktree",
         KNOWN_MODELS,
         "xhigh",
     ] {

@@ -76,6 +76,26 @@ The task metadata can override the model and effort of the workflow steps:
 - Every override in the metadata must be a known model or effort string, also overrides of other
   steps. Otherwise the task becomes `DRAFT` on the same step without running Claude.
 
+##### Git worktree
+
+The `git_worktree` top-level key of the task metadata names a git worktree for Claude to create and
+work in:
+
+- A valid worktree name runs Claude with `-w <git_worktree>` for every step of the task. Claude
+  still starts in the project directory (or the server's working directory).
+- An absent or `null` key runs Claude without `-w`.
+- Any other value (a string that isn't a valid worktree name, a number, an object, ...) makes the
+  task `DRAFT` on the same target step without running Claude.
+
+A valid worktree name follows the rules of Claude Code and of git branch names (Claude names the
+branch `worktree-<name>`):
+
+- It is a string of 1 to 64 characters that doesn't start with `-`.
+- It consists of `/`-separated segments. Each segment is non-empty and contains only letters,
+  digits, dots, underscores and dashes.
+- No segment is `.`, `..` or `.git` (case-insensitive, trailing dots ignored).
+- It doesn't contain `..` and doesn't end with `.` or `.lock`.
+
 ##### CLI
 
 - `aps --interval ? --workflow ?`
@@ -96,10 +116,12 @@ default mode Claude is denied tools like file writes.
 Binary: `autopilot-executor`\
 Library: `autopilot-executor`
 
-- `autopilot-executor --dir ? --model ? --effort ? --prompt ?`
+- `autopilot-executor --dir ? --model ? --effort ? --worktree ? --prompt ?`
     - `dir` - (opt, default current directory)
     - `model` - (opt, default `claude-opus-4-6`)
     - `effort` - (opt, default `xhigh`)
+    - `worktree` - (opt) git worktree for Claude to create and work in, passed to Claude as `-w`.
+      Must be a valid worktree name (see Git worktree).
     - `prompt` - (required) prompt to execute
 
 #### Autopilot workflow
@@ -132,6 +154,7 @@ The server renders the prompt of the task's current step before running it:
   are reachable with template syntax, e.g. `{{ git.branch }}`.
 - Task overrides are not template variables: neither the top-level `model` and `effort` keys nor
   the `model` and `effort` keys of the object under a step name.
+- `git_worktree` stays a template variable, e.g. `{{ git_worktree }}`.
 - Metadata that is missing, `null` or not a JSON object gives the template no variables.
 - Rendering is strict: a variable or attribute the metadata doesn't have fails the render, and the
   task becomes `DRAFT` on the same step without running Claude.

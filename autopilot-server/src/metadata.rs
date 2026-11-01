@@ -1,16 +1,20 @@
 use std::collections::HashMap;
 use std::str::FromStr;
 
-use autopilot_common::{Effort, Model, ParseEffortError, ParseModelError};
+use autopilot_common::{
+    Effort, Model, ParseEffortError, ParseModelError, ParseWorktreeNameError, WorktreeName,
+};
 use autopilot_workflow::{Step, Workflow};
 use serde_json::{Map, Value};
 
 const MODEL: &str = "model";
 const EFFORT: &str = "effort";
+const GIT_WORKTREE: &str = "git_worktree";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskMetadata {
     pub variables: Map<String, Value>,
+    pub worktree: Option<WorktreeName>,
     task: Overrides,
     steps: HashMap<String, Overrides>,
 }
@@ -22,7 +26,7 @@ struct Overrides {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum OverrideError {
+pub enum MetadataError {
     #[error("invalid override '{key}': {error}")]
     Model { key: String, error: ParseModelError },
     #[error("invalid override '{key}': {error}")]
@@ -30,10 +34,14 @@ pub enum OverrideError {
         key: String,
         error: ParseEffortError,
     },
+    #[error("invalid 'git_worktree': expected a string, got {0}")]
+    WorktreeNotString(String),
+    #[error("invalid 'git_worktree': {0}")]
+    Worktree(ParseWorktreeNameError),
 }
 
 impl TaskMetadata {
-    pub fn parse(metadata: Option<&Value>, workflow: &Workflow) -> Result<Self, OverrideError> {
+    pub fn parse(metadata: Option<&Value>, workflow: &Workflow) -> Result<Self, MetadataError> {
         let Some(Value::Object(properties)) = metadata else {
             return Ok(TaskMetadata::default());
         };
@@ -46,8 +54,10 @@ impl TaskMetadata {
                 steps.insert(step.name.clone(), overrides);
             }
         }
+        let worktree = read_worktree(&variables)?;
         Ok(TaskMetadata {
             variables,
+            worktree,
             task,
             steps,
         })
@@ -73,12 +83,12 @@ impl TaskMetadata {
 }
 
 impl Overrides {
-    fn take(properties: &mut Map<String, Value>, prefix: &str) -> Result<Self, OverrideError> {
+    fn take(properties: &mut Map<String, Value>, prefix: &str) -> Result<Self, MetadataError> {
         let model = properties
             .remove(MODEL)
             .map(|value| parse(value, ParseModelError))
             .transpose()
-            .map_err(|error| OverrideError::Model {
+            .map_err(|error| MetadataError::Model {
                 key: format!("{prefix}{MODEL}"),
                 error,
             })?;
@@ -86,7 +96,7 @@ impl Overrides {
             .remove(EFFORT)
             .map(|value| parse(value, ParseEffortError))
             .transpose()
-            .map_err(|error| OverrideError::Effort {
+            .map_err(|error| MetadataError::Effort {
                 key: format!("{prefix}{EFFORT}"),
                 error,
             })?;
@@ -101,8 +111,17 @@ fn parse<T: FromStr>(value: Value, invalid: fn(String) -> T::Err) -> Result<T, T
     }
 }
 
+fn read_worktree(variables: &Map<String, Value>) -> Result<Option<WorktreeName>, MetadataError> {
+    match variables.get(GIT_WORKTREE) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => name.parse().map(Some).map_err(MetadataError::Worktree),
+        Some(other) => Err(MetadataError::WorktreeNotString(other.to_string())),
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use autopilot_common::WorktreeNameRule;
     use serde_json::json;
 
     use super::*;
@@ -139,7 +158,7 @@ mod tests {
             .collect()
     }
 
-    fn error(metadata: Value) -> OverrideError {
+    fn error(metadata: Value) -> MetadataError {
         TaskMetadata::parse(Some(&metadata), &workflow()).unwrap_err()
     }
 
@@ -281,14 +300,14 @@ mod tests {
     fn invalid_task_wide_overrides_fail() {
         assert_eq!(
             error(json!({"model": "gpt-4"})),
-            OverrideError::Model {
+            MetadataError::Model {
                 key: "model".to_owned(),
                 error: ParseModelError("gpt-4".to_owned()),
             }
         );
         assert_eq!(
             error(json!({"effort": "extreme"})),
-            OverrideError::Effort {
+            MetadataError::Effort {
                 key: "effort".to_owned(),
                 error: ParseEffortError("extreme".to_owned()),
             }
@@ -299,14 +318,14 @@ mod tests {
     fn invalid_step_overrides_fail_for_every_step() {
         assert_eq!(
             error(json!({"code": {"model": "CLAUDE-OPUS-4-6"}})),
-            OverrideError::Model {
+            MetadataError::Model {
                 key: "code.model".to_owned(),
                 error: ParseModelError("CLAUDE-OPUS-4-6".to_owned()),
             }
         );
         assert_eq!(
             error(json!({"prd": {"effort": "HIGH"}})),
-            OverrideError::Effort {
+            MetadataError::Effort {
                 key: "prd.effort".to_owned(),
                 error: ParseEffortError("HIGH".to_owned()),
             }
@@ -319,7 +338,7 @@ mod tests {
 
         assert_eq!(
             err,
-            OverrideError::Model {
+            MetadataError::Model {
                 key: "model".to_owned(),
                 error: ParseModelError("gpt-4".to_owned()),
             }
@@ -341,13 +360,13 @@ mod tests {
             let err = error(metadata);
 
             assert!(
-                matches!(&err, OverrideError::Model { error, .. } if error.0 == shown),
+                matches!(&err, MetadataError::Model { error, .. } if error.0 == shown),
                 "{err:?}"
             );
         }
         assert!(matches!(
             error(json!({"effort": {"prd": "low"}})),
-            OverrideError::Effort { error, .. } if error.0 == "{\"prd\":\"low\"}"
+            MetadataError::Effort { error, .. } if error.0 == "{\"prd\":\"low\"}"
         ));
     }
 
@@ -356,6 +375,71 @@ mod tests {
         assert_eq!(
             error(json!({"prd": {"effort": "extreme"}})).to_string(),
             "invalid override 'prd.effort': invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+        );
+    }
+
+    #[test]
+    fn git_worktree_is_read_and_stays_a_variable() {
+        let metadata = parsed(json!({"git_worktree": "feat-x", "branch": "main"}));
+
+        assert_eq!(metadata.worktree, Some("feat-x".parse().unwrap()));
+        assert_eq!(
+            metadata.variables,
+            variables(json!({"git_worktree": "feat-x", "branch": "main"}))
+        );
+    }
+
+    #[test]
+    fn absent_or_null_git_worktree_gives_no_worktree() {
+        for metadata in [json!({"name": "fix bug"}), json!({"git_worktree": null})] {
+            assert_eq!(parsed(metadata.clone()).worktree, None, "{metadata}");
+        }
+    }
+
+    #[test]
+    fn non_string_git_worktree_fails_with_its_json() {
+        let cases = [
+            (json!(42), "42"),
+            (json!({"name": "feat-x"}), "{\"name\":\"feat-x\"}"),
+            (json!(["feat-x"]), "[\"feat-x\"]"),
+            (json!(true), "true"),
+        ];
+
+        for (worktree, shown) in cases {
+            assert_eq!(
+                error(json!({ "git_worktree": worktree })),
+                MetadataError::WorktreeNotString(shown.to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_git_worktree_name_fails_naming_the_broken_rule() {
+        for (name, rule) in [
+            ("", WorktreeNameRule::NonEmpty),
+            ("-x", WorktreeNameRule::NoLeadingDash),
+            ("../escape", WorktreeNameRule::NoDotSegments),
+            ("feat x", WorktreeNameRule::SegmentCharacters),
+        ] {
+            assert_eq!(
+                error(json!({ "git_worktree": name })),
+                MetadataError::Worktree(ParseWorktreeNameError {
+                    name: name.to_owned(),
+                    rule,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn worktree_errors_name_the_key_and_the_problem() {
+        assert_eq!(
+            error(json!({"git_worktree": 42})).to_string(),
+            "invalid 'git_worktree': expected a string, got 42"
+        );
+        assert_eq!(
+            error(json!({"git_worktree": "-x"})).to_string(),
+            "invalid 'git_worktree': invalid worktree name '-x': must not start with '-'"
         );
     }
 }

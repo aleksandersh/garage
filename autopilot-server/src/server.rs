@@ -137,6 +137,7 @@ impl Server {
             model: metadata.model(step),
             effort: metadata.effort(step),
             dir,
+            worktree: metadata.worktree,
         })
     }
 
@@ -462,6 +463,16 @@ mod tests {
                 "{template}"
             );
         }
+    }
+
+    #[test]
+    fn git_worktree_is_a_template_variable() {
+        let rendered = render(
+            "{{ git_worktree }} {{ branch }}",
+            Some(json!({"git_worktree": "feat-x", "branch": "main"})),
+        );
+
+        assert_eq!(rendered.unwrap(), "feat-x main");
     }
 
     #[test]
