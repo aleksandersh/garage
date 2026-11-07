@@ -1602,3 +1602,169 @@ async fn unnamed_task_shows_only_id_in_log_lines() {
         "unnamed task should not have a name in log lines: {stderr}"
     );
 }
+
+#[tokio::test]
+async fn sigusr1_reloads_workflow_and_wakes_idle_server() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&["--interval", "60"]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    f.workflow(&step("custom", "Custom prompt", None));
+    let task = f.task(Some("custom"), None).await;
+    let reloaded = Instant::now();
+    aps.signal(libc::SIGUSR1);
+    f.wait_for(task.id, TaskStatus::Finished, "custom").await;
+
+    assert!(reloaded.elapsed() < Duration::from_secs(5));
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("workflow 'autopilot_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(f.prompts(), [FAREWELL, "Custom prompt"]);
+}
+
+#[tokio::test]
+async fn sigusr1_during_running_step_reloads_without_interrupting() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.workflow(
+        &[
+            step("greeting", "{{ user_name }}", Some("farewell")),
+            step("farewell", "Reloaded!", None),
+        ]
+        .concat(),
+    );
+    aps.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(is_running(f.stub_pid()));
+
+    f.write("bin/release", "");
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("workflow 'autopilot_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(f.prompts()[0], GREETING);
+    assert_eq!(f.prompts()[1], "Reloaded!");
+}
+
+#[tokio::test]
+async fn sigusr1_with_missing_file_keeps_current_workflow() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&["--interval", "60"]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    fs::remove_file(f.path("autopilot_workflow.toml")).unwrap();
+    aps.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    f.workflow(EXAMPLE);
+    let task = f.task(Some("farewell"), None).await;
+    aps.signal(libc::SIGUSR1);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(stderr.contains("cannot read workflow file"), "{stderr}");
+    assert!(
+        stderr.contains("workflow 'autopilot_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(f.prompts(), [FAREWELL, FAREWELL]);
+}
+
+#[tokio::test]
+async fn sigusr1_with_invalid_content_keeps_current_workflow() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&["--interval", "60"]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    f.workflow(&[step("a", "Hi", Some("b")), step("b", "Bye", Some("a"))].concat());
+    aps.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    f.workflow(EXAMPLE);
+    let task = f.task(Some("farewell"), None).await;
+    aps.signal(libc::SIGUSR1);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("on_complete links form a cycle"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("workflow 'autopilot_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(f.prompts(), [FAREWELL, FAREWELL]);
+}
+
+#[tokio::test]
+async fn r_key_reloads_workflow() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&["--interval", "60"]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    f.workflow(&step("custom", "Custom prompt", None));
+    let task = f.task(Some("custom"), None).await;
+    aps.type_keys(b"r");
+    f.wait_for(task.id, TaskStatus::Finished, "custom").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("workflow 'autopilot_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(f.prompts(), [FAREWELL, "Custom prompt"]);
+}
+
+#[tokio::test]
+async fn alt_r_does_not_trigger_reload() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let mut aps = f.spawn(&INTERVAL);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    aps.type_keys(b"\x1br");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(aps.is_running());
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        !stderr.contains("workflow 'autopilot_workflow.toml' loaded"),
+        "Alt+r should not trigger reload: {stderr}"
+    );
+}
+
+#[tokio::test]
+async fn failed_reload_while_idle_does_not_wake_server() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&["--interval", "60"]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    let task = f.task(Some("farewell"), None).await;
+    fs::remove_file(f.path("autopilot_workflow.toml")).unwrap();
+    aps.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+
+    assert_eq!(f.get(task.id).await.status, TaskStatus::Active);
+    assert_eq!(f.prompts().len(), 1);
+    aps.stop().await;
+}

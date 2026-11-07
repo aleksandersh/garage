@@ -7,12 +7,23 @@ use rustix::termios::{self, Termios};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const ESC: u8 = 0x1b;
+const R: u8 = b'r';
 const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(1500);
 const ESC_SETTLE: Duration = Duration::from_millis(50);
 const HINT: &str = "Press Esc twice to exit";
 
+pub enum KeyEvent {
+    Exit,
+    Reload,
+}
+
+enum KeyPress {
+    Esc(Instant),
+    Reload,
+}
+
 pub struct Keyboard {
-    presses: UnboundedReceiver<Instant>,
+    presses: UnboundedReceiver<KeyPress>,
     double_press: DoublePress,
     _terminal: Option<TerminalMode>,
 }
@@ -29,7 +40,7 @@ impl Keyboard {
         if terminal.is_some() || !is_terminal {
             thread::Builder::new()
                 .name("keyboard".to_owned())
-                .spawn(move || read_presses(sender))?;
+                .spawn(move || read_keys(sender))?;
         }
         Ok(Keyboard {
             presses,
@@ -38,19 +49,24 @@ impl Keyboard {
         })
     }
 
-    pub async fn exit_request(&mut self) {
-        while let Some(pressed) = self.presses.recv().await {
-            if self.double_press.press(pressed) {
-                return;
+    pub async fn next_event(&mut self) -> KeyEvent {
+        while let Some(press) = self.presses.recv().await {
+            match press {
+                KeyPress::Esc(at) => {
+                    if self.double_press.press(at) {
+                        return KeyEvent::Exit;
+                    }
+                    eprintln!("{HINT}");
+                }
+                KeyPress::Reload => return KeyEvent::Reload,
             }
-            eprintln!("{HINT}");
         }
-        future::pending::<()>().await;
+        future::pending::<KeyEvent>().await
     }
 }
 
 #[allow(clippy::needless_pass_by_value)]
-fn read_presses(sender: UnboundedSender<Instant>) {
+fn read_keys(sender: UnboundedSender<KeyPress>) {
     let mut stdin = io::stdin().lock();
     let mut buffer = [0; 64];
     let mut trailing_esc = false;
@@ -62,25 +78,35 @@ fn read_presses(sender: UnboundedSender<Instant>) {
             Err(_) => return,
         };
         let chunk = &buffer[..read];
-        let mut count = esc_presses(chunk);
+        let mut esc_count = esc_presses(chunk);
+        let mut r_count = r_presses(chunk);
         if trailing_esc {
             trailing_esc = false;
-            if chunk.first().is_some_and(|&b| b != ESC) {
-                count = count.saturating_sub(1);
+            let first = chunk.first().copied();
+            if first.is_some_and(|b| b != ESC) {
+                esc_count = esc_count.saturating_sub(1);
+            }
+            if first == Some(R) {
+                r_count = r_count.saturating_sub(1);
             }
         }
-        if chunk.last() == Some(&ESC) && count > 0 {
-            count -= 1;
+        if chunk.last() == Some(&ESC) && esc_count > 0 {
+            esc_count -= 1;
             trailing_esc = true;
             let sender = sender.clone();
             thread::spawn(move || {
                 thread::sleep(ESC_SETTLE);
-                let _ = sender.send(Instant::now());
+                let _ = sender.send(KeyPress::Esc(Instant::now()));
             });
         }
         let pressed = Instant::now();
-        for _ in 0..count {
-            if sender.send(pressed).is_err() {
+        for _ in 0..esc_count {
+            if sender.send(KeyPress::Esc(pressed)).is_err() {
+                return;
+            }
+        }
+        for _ in 0..r_count {
+            if sender.send(KeyPress::Reload).is_err() {
                 return;
             }
         }
@@ -94,6 +120,14 @@ fn esc_presses(bytes: &[u8]) -> usize {
         .filter(|&(index, &byte)| {
             byte == ESC && bytes.get(index + 1).is_none_or(|&next| next == ESC)
         })
+        .count()
+}
+
+fn r_presses(bytes: &[u8]) -> usize {
+    bytes
+        .iter()
+        .enumerate()
+        .filter(|&(index, &byte)| byte == R && (index == 0 || bytes[index - 1] != ESC))
         .count()
 }
 
@@ -175,6 +209,24 @@ mod tests {
 
         for (bytes, expected) in cases {
             assert_eq!(esc_presses(bytes), expected, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn counts_standalone_r_bytes_as_presses() {
+        let cases: [(&[u8], usize); 8] = [
+            (b"r", 1),
+            (b"rr", 2),
+            (b"\x1br", 0),
+            (b"ar", 1),
+            (b"r\x1br", 1),
+            (b"\x1brr", 1),
+            (b"", 0),
+            (b"abc\n", 0),
+        ];
+
+        for (bytes, expected) in cases {
+            assert_eq!(r_presses(bytes), expected, "{bytes:?}");
         }
     }
 

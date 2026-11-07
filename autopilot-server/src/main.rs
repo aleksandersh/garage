@@ -69,7 +69,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let workflow = Workflow::load(&cli.workflow)?;
     let config = StorageConfig::from_env()?;
     let storage = Storage::connect(&config).await?;
-    let server = Arc::new(Server::new(workflow, storage));
+    let server = Arc::new(Server::new(workflow, cli.workflow, storage));
     let pool = Pool::new(cli.concurrency, Duration::from_secs(cli.interval));
     let result = match StopRequests::listen() {
         Ok(stop_requests) => {

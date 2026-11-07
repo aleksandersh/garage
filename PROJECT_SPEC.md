@@ -44,6 +44,15 @@ The program polls the storage for active tasks and runs them concurrently, oldes
 - SIGINT or SIGTERM stop all running Claude processes. The tasks stay `ACTIVE`.
 - Pressing `Esc` twice starts no new steps and stops the server after all running steps finish and
   their results are saved.
+- `SIGUSR1` or pressing `r` reloads the workflow file specified by `--workflow`. The file is read
+  and validated immediately, even while a step is running. On success the in-memory workflow is
+  replaced and the server logs `workflow '<path>' loaded`. On failure the errors are logged and the
+  current workflow is kept. A running step finishes with the workflow it started with; the new
+  workflow applies only to subsequent task picks. When the server is idle, a successful reload makes
+  it check for tasks right away instead of waiting the remaining poll interval; a failed reload does
+  not. `SIGHUP` is not used because closing the terminal sends it to both the server and the running
+  Claude. The `r` key follows the same detection as `Esc`: a standalone byte is a press, but the
+  same byte inside an escape sequence (e.g. `Alt+r`) is not.
 
 Binary: `aps`
 

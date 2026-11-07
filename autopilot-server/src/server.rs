@@ -3,6 +3,7 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
+use std::sync;
 use std::time::Duration;
 
 use anyhow::Context;
@@ -32,7 +33,8 @@ fn task_label(id: i64, name: Option<&str>) -> String {
 }
 
 pub struct Server {
-    workflow: Workflow,
+    workflow: sync::Mutex<Workflow>,
+    workflow_path: PathBuf,
     storage: Storage,
     templates: Templates,
     output: Mutex<()>,
@@ -43,6 +45,7 @@ pub struct Job {
     step: StepSpec,
     target: StepSpec,
     dir: Option<PathBuf>,
+    workflow: Workflow,
 }
 
 struct StepSpec {
@@ -66,9 +69,10 @@ impl StepSpec {
 }
 
 impl Server {
-    pub fn new(workflow: Workflow, storage: Storage) -> Self {
+    pub fn new(workflow: Workflow, workflow_path: PathBuf, storage: Storage) -> Self {
         Server {
-            workflow,
+            workflow: sync::Mutex::new(workflow),
+            workflow_path,
             storage,
             templates: Templates::new(),
             output: Mutex::new(()),
@@ -80,6 +84,7 @@ impl Server {
     }
 
     async fn find_jobs(&self, running: &HashSet<i64>, limit: usize) -> anyhow::Result<Vec<Job>> {
+        let workflow = self.workflow.lock().unwrap().clone();
         let active = TaskFilter {
             status: Some(TaskStatus::Active),
             ..TaskFilter::default()
@@ -89,7 +94,7 @@ impl Server {
             .into_iter()
             .filter(|task| !running.contains(&task.id))
             .filter_map(|task| {
-                let target = self.workflow.step(task.target_step.as_deref()?)?;
+                let target = workflow.step(task.target_step.as_deref()?)?;
                 Some((task, target))
             })
             .take(limit)
@@ -112,8 +117,7 @@ impl Server {
                     .ok_or(StorageError::ProjectNotFound(task.project_id))?
                     .as_deref()
                     .map(PathBuf::from);
-                let step = self
-                    .workflow
+                let step = workflow
                     .dependencies(target)
                     .into_iter()
                     .find(|dependency| {
@@ -128,6 +132,7 @@ impl Server {
                     step: StepSpec::from_step(step),
                     target: StepSpec::from_step(target),
                     dir,
+                    workflow: workflow.clone(),
                 })
             })
             .collect()
@@ -138,8 +143,9 @@ impl Server {
         task: &Task,
         step: &StepSpec,
         dir: Option<PathBuf>,
+        workflow: &Workflow,
     ) -> anyhow::Result<Request> {
-        let metadata = TaskMetadata::parse(task.metadata.as_ref(), &self.workflow)?;
+        let metadata = TaskMetadata::parse(task.metadata.as_ref(), workflow)?;
         let prompt = self
             .templates
             .render(&step.prompt, task, &metadata.variables)
@@ -307,10 +313,11 @@ impl Worker for Server {
             step,
             target,
             dir,
+            workflow,
         } = job;
         let label = task_label(task.id, task.name.as_deref());
         info!("{label}: running step '{}'", step.name);
-        let outcome = match self.request(&task, &step, dir) {
+        let outcome = match self.request(&task, &step, dir, &workflow) {
             Ok(request) => self.execute(&label, request, shutdown).await,
             Err(err) => Outcome::Failed(err),
         };
@@ -319,6 +326,20 @@ impl Worker for Server {
 
     async fn job_crashed(&self, id: i64) {
         self.draft_crashed(id).await;
+    }
+
+    fn reload(&self) -> bool {
+        match Workflow::load(&self.workflow_path) {
+            Ok(new) => {
+                *self.workflow.lock().unwrap() = new;
+                info!("workflow '{}' loaded", self.workflow_path.display());
+                true
+            }
+            Err(err) => {
+                error!("{}", format_error(&err));
+                false
+            }
+        }
     }
 }
 

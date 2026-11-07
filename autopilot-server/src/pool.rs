@@ -26,10 +26,20 @@ pub trait Worker: Send + Sync + 'static {
     fn run_job(&self, job: Self::Job, shutdown: Shutdown) -> impl Future<Output = ()> + Send;
 
     fn job_crashed(&self, id: Self::Id) -> impl Future<Output = ()> + Send;
+
+    fn reload(&self) -> bool {
+        false
+    }
 }
 
-pub trait StopSource {
-    fn recv(&mut self) -> impl Future<Output = Stop>;
+pub trait EventSource {
+    fn recv(&mut self) -> impl Future<Output = Event>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Event {
+    Stop(Stop),
+    Reload,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,7 +62,7 @@ impl Pool {
         }
     }
 
-    pub async fn run<W: Worker>(self, worker: Arc<W>, mut stop_requests: impl StopSource) {
+    pub async fn run<W: Worker>(self, worker: Arc<W>, mut events: impl EventSource) {
         let (state, _) = watch::channel(State::Running);
         let mut jobs = RunningJobs::new(Arc::clone(&worker));
 
@@ -60,22 +70,40 @@ impl Pool {
             while jobs.len() >= self.concurrency.get() {
                 tokio::select! {
                     biased;
-                    stop = stop_requests.recv() => break 'dispatch stop,
+                    event = events.recv() => match event {
+                        Event::Stop(stop) => break 'dispatch stop,
+                        Event::Reload => { worker.reload(); }
+                    },
                     () = jobs.join_next() => {}
                 }
             }
             let free = self.concurrency.get() - jobs.len();
-            let next = tokio::select! {
-                biased;
-                stop = stop_requests.recv() => break stop,
-                next = worker.next_jobs(jobs.ids(), free) => next,
-            };
-            if next.is_empty() {
+            let next = loop {
                 tokio::select! {
                     biased;
-                    stop = stop_requests.recv() => break stop,
-                    () = jobs.join_next() => {}
-                    () = tokio::time::sleep(self.interval) => {}
+                    event = events.recv() => match event {
+                        Event::Stop(stop) => break 'dispatch stop,
+                        Event::Reload => { worker.reload(); }
+                    },
+                    next = worker.next_jobs(jobs.ids(), free) => break next,
+                }
+            };
+            if next.is_empty() {
+                let deadline = tokio::time::Instant::now() + self.interval;
+                loop {
+                    tokio::select! {
+                        biased;
+                        event = events.recv() => match event {
+                            Event::Stop(stop) => break 'dispatch stop,
+                            Event::Reload => {
+                                if worker.reload() {
+                                    break;
+                                }
+                            }
+                        },
+                        () = jobs.join_next() => break,
+                        () = tokio::time::sleep_until(deadline) => break,
+                    }
                 }
             }
             for job in next.into_iter().take(free) {
@@ -106,11 +134,12 @@ impl Pool {
         while !jobs.is_empty() {
             tokio::select! {
                 biased;
-                stop = stop_requests.recv() => {
-                    if let Stop::Cancel(signal) = stop {
+                event = events.recv() => match event {
+                    Event::Stop(Stop::Cancel(signal)) => {
                         state.send_replace(State::Cancelled(signal));
                     }
-                }
+                    Event::Stop(Stop::Graceful) | Event::Reload => {}
+                },
                 () = jobs.join_next() => {}
             }
         }
@@ -220,22 +249,24 @@ mod tests {
     const LONG: Duration = Duration::from_secs(60);
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Event {
+    enum Action {
         Started(u32),
         Finished(u32),
         Cancelled(u32, CancelSignal),
         Crashed(u32),
+        Reloaded,
     }
 
     struct FakeWorker {
-        active: Mutex<Vec<u32>>,
+        active: Arc<Mutex<Vec<u32>>>,
         released: watch::Receiver<HashSet<u32>>,
-        events: UnboundedSender<Event>,
+        actions: UnboundedSender<Action>,
+        reload_result: bool,
     }
 
     impl FakeWorker {
-        fn send(&self, event: Event) {
-            self.events.send(event).unwrap();
+        fn send(&self, action: Action) {
+            self.actions.send(action).unwrap();
         }
     }
 
@@ -265,7 +296,7 @@ mod tests {
         }
 
         async fn run_job(&self, job: u32, mut shutdown: Shutdown) {
-            self.send(Event::Started(job));
+            self.send(Action::Started(job));
             assert_ne!(job, CRASHING, "job crashed");
             let mut released = self.released.clone();
             loop {
@@ -274,11 +305,11 @@ mod tests {
                         let _ = released.wait_for(|ids| ids.contains(&job)).await;
                     } => {
                         self.active.lock().unwrap().retain(|&id| id != job);
-                        self.send(Event::Finished(job));
+                        self.send(Action::Finished(job));
                         return;
                     }
                     signal = shutdown.cancelled() => {
-                        self.send(Event::Cancelled(job, signal));
+                        self.send(Action::Cancelled(job, signal));
                         if signal == CancelSignal::Terminate {
                             return;
                         }
@@ -288,38 +319,44 @@ mod tests {
         }
 
         async fn job_crashed(&self, id: u32) {
-            self.send(Event::Crashed(id));
+            self.send(Action::Crashed(id));
+        }
+
+        fn reload(&self) -> bool {
+            self.send(Action::Reloaded);
+            self.reload_result
         }
     }
 
-    struct Stops(UnboundedReceiver<Stop>);
+    struct Events(UnboundedReceiver<Event>);
 
-    impl StopSource for Stops {
-        async fn recv(&mut self) -> Stop {
+    impl EventSource for Events {
+        async fn recv(&mut self) -> Event {
             match self.0.recv().await {
-                Some(stop) => stop,
+                Some(event) => event,
                 None => future::pending().await,
             }
         }
     }
 
     struct Harness {
-        events: UnboundedReceiver<Event>,
+        actions: UnboundedReceiver<Action>,
         released: watch::Sender<HashSet<u32>>,
-        stops: UnboundedSender<Stop>,
+        events: UnboundedSender<Event>,
+        active: Arc<Mutex<Vec<u32>>>,
     }
 
     impl Harness {
-        async fn next_event(&mut self) -> Event {
-            tokio::time::timeout(LONG, self.events.recv())
+        async fn next_action(&mut self) -> Action {
+            tokio::time::timeout(LONG, self.actions.recv())
                 .await
-                .expect("no event")
+                .expect("no action")
                 .unwrap()
         }
 
         async fn assert_quiet(&mut self) {
             tokio::time::sleep(LONG).await;
-            assert_eq!(self.events.try_recv().ok(), None);
+            assert_eq!(self.actions.try_recv().ok(), None);
         }
 
         fn release(&self, id: u32) {
@@ -328,60 +365,72 @@ mod tests {
             });
         }
 
+        fn add_task(&self, id: u32) {
+            self.active.lock().unwrap().push(id);
+        }
+
         fn stop(&self, stop: Stop) {
-            self.stops.send(stop).unwrap();
+            self.events.send(Event::Stop(stop)).unwrap();
+        }
+
+        fn reload(&self) {
+            self.events.send(Event::Reload).unwrap();
         }
     }
 
     async fn run_pool(
         concurrency: usize,
         active: &[u32],
+        reload_result: bool,
         script: impl AsyncFnOnce(&mut Harness),
-    ) -> Vec<Event> {
-        let (events_sender, events) = mpsc::unbounded_channel();
+    ) -> Vec<Action> {
+        let (actions_sender, actions) = mpsc::unbounded_channel();
         let (released, released_receiver) = watch::channel(HashSet::new());
-        let (stops, stops_receiver) = mpsc::unbounded_channel();
+        let (events_sender, events_receiver) = mpsc::unbounded_channel();
+        let active = Arc::new(Mutex::new(active.to_vec()));
         let worker = Arc::new(FakeWorker {
-            active: Mutex::new(active.to_vec()),
+            active: Arc::clone(&active),
             released: released_receiver,
-            events: events_sender,
+            actions: actions_sender,
+            reload_result,
         });
         let pool = Pool::new(
             NonZeroUsize::new(concurrency).unwrap(),
             Duration::from_secs(1),
         );
         let mut harness = Harness {
-            events,
+            actions,
             released,
-            stops,
+            events: events_sender,
+            active,
         };
 
         tokio::join!(
-            pool.run(worker, Stops(stops_receiver)),
+            pool.run(worker, Events(events_receiver)),
             script(&mut harness)
         );
 
         let mut rest = Vec::new();
-        while let Ok(event) = harness.events.try_recv() {
-            rest.push(event);
+        while let Ok(action) = harness.actions.try_recv() {
+            rest.push(action);
         }
         rest
     }
 
     #[tokio::test(start_paused = true)]
     async fn runs_up_to_concurrency_jobs_at_once() {
-        let rest = run_pool(2, &[1, 2, 3], async |h| {
-            assert_eq!(h.next_event().await, Event::Started(1));
-            assert_eq!(h.next_event().await, Event::Started(2));
+        let rest = run_pool(2, &[1, 2, 3], false, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(1));
+            assert_eq!(h.next_action().await, Action::Started(2));
             h.assert_quiet().await;
 
             h.release(1);
-            assert_eq!(h.next_event().await, Event::Finished(1));
-            assert_eq!(h.next_event().await, Event::Started(3));
+            assert_eq!(h.next_action().await, Action::Finished(1));
+            assert_eq!(h.next_action().await, Action::Started(3));
             h.release(2);
-            assert_eq!(h.next_event().await, Event::Finished(2));
+            assert_eq!(h.next_action().await, Action::Finished(2));
             h.release(3);
-            assert_eq!(h.next_event().await, Event::Finished(3));
+            assert_eq!(h.next_action().await, Action::Finished(3));
             h.stop(Stop::Graceful);
         })
         .await;
@@ -391,11 +440,11 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn does_not_start_a_running_job_again() {
-        let rest = run_pool(3, &[1], async |h| {
-            assert_eq!(h.next_event().await, Event::Started(1));
+        let rest = run_pool(3, &[1], false, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(1));
             h.assert_quiet().await;
             h.release(1);
-            assert_eq!(h.next_event().await, Event::Finished(1));
+            assert_eq!(h.next_action().await, Action::Finished(1));
             h.stop(Stop::Graceful);
         })
         .await;
@@ -405,55 +454,102 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn graceful_stop_lets_running_jobs_finish_and_starts_no_new_ones() {
-        let rest = run_pool(1, &[1, 2], async |h| {
-            assert_eq!(h.next_event().await, Event::Started(1));
+        let rest = run_pool(1, &[1, 2], false, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(1));
             h.stop(Stop::Graceful);
             h.assert_quiet().await;
             h.release(1);
         })
         .await;
 
-        assert_eq!(rest, [Event::Finished(1)]);
+        assert_eq!(rest, [Action::Finished(1)]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn cancel_signals_every_running_job() {
-        let rest = run_pool(2, &[1, 2, 3], async |h| {
-            assert_eq!(h.next_event().await, Event::Started(1));
-            assert_eq!(h.next_event().await, Event::Started(2));
+        let rest = run_pool(2, &[1, 2, 3], false, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(1));
+            assert_eq!(h.next_action().await, Action::Started(2));
             h.stop(Stop::Cancel(CancelSignal::Terminate));
         })
         .await;
 
         assert_eq!(rest.len(), 2, "{rest:?}");
-        assert!(rest.contains(&Event::Cancelled(1, CancelSignal::Terminate)));
-        assert!(rest.contains(&Event::Cancelled(2, CancelSignal::Terminate)));
+        assert!(rest.contains(&Action::Cancelled(1, CancelSignal::Terminate)));
+        assert!(rest.contains(&Action::Cancelled(2, CancelSignal::Terminate)));
     }
 
     #[tokio::test(start_paused = true)]
     async fn signals_after_stop_reach_running_jobs() {
-        let rest = run_pool(1, &[1], async |h| {
-            assert_eq!(h.next_event().await, Event::Started(1));
+        let rest = run_pool(1, &[1], false, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(1));
             h.stop(Stop::Graceful);
             h.assert_quiet().await;
             h.stop(Stop::Cancel(CancelSignal::Interrupt));
             assert_eq!(
-                h.next_event().await,
-                Event::Cancelled(1, CancelSignal::Interrupt)
+                h.next_action().await,
+                Action::Cancelled(1, CancelSignal::Interrupt)
             );
             h.stop(Stop::Cancel(CancelSignal::Terminate));
         })
         .await;
 
-        assert_eq!(rest, [Event::Cancelled(1, CancelSignal::Terminate)]);
+        assert_eq!(rest, [Action::Cancelled(1, CancelSignal::Terminate)]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn crashed_job_is_reported_once_and_not_run_again() {
-        let rest = run_pool(2, &[CRASHING], async |h| {
-            assert_eq!(h.next_event().await, Event::Started(CRASHING));
-            assert_eq!(h.next_event().await, Event::Crashed(CRASHING));
+        let rest = run_pool(2, &[CRASHING], false, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(CRASHING));
+            assert_eq!(h.next_action().await, Action::Crashed(CRASHING));
             h.assert_quiet().await;
+            h.stop(Stop::Graceful);
+        })
+        .await;
+
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successful_reload_while_idle_wakes_pool() {
+        let rest = run_pool(2, &[], true, async |h| {
+            h.assert_quiet().await;
+            h.add_task(1);
+            h.reload();
+            assert_eq!(h.next_action().await, Action::Reloaded);
+            assert_eq!(h.next_action().await, Action::Started(1));
+            h.release(1);
+            assert_eq!(h.next_action().await, Action::Finished(1));
+            h.stop(Stop::Graceful);
+        })
+        .await;
+
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_reload_while_idle_keeps_waiting() {
+        let rest = run_pool(2, &[], false, async |h| {
+            h.assert_quiet().await;
+            h.add_task(1);
+            h.reload();
+            assert_eq!(h.next_action().await, Action::Reloaded);
+            h.stop(Stop::Graceful);
+        })
+        .await;
+
+        assert!(rest.is_empty(), "{rest:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reload_while_running_does_not_interrupt() {
+        let rest = run_pool(1, &[1], true, async |h| {
+            assert_eq!(h.next_action().await, Action::Started(1));
+            h.reload();
+            assert_eq!(h.next_action().await, Action::Reloaded);
+            h.assert_quiet().await;
+            h.release(1);
+            assert_eq!(h.next_action().await, Action::Finished(1));
             h.stop(Stop::Graceful);
         })
         .await;
