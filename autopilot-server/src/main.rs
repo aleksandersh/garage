@@ -1,9 +1,13 @@
 mod keyboard;
 mod metadata;
+mod pool;
 mod server;
+mod stop;
 
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use autopilot_common::StorageConfig;
@@ -11,7 +15,9 @@ use autopilot_storage::Storage;
 use autopilot_workflow::Workflow;
 use clap::{Parser, value_parser};
 
+use crate::pool::Pool;
 use crate::server::Server;
+use crate::stop::StopRequests;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -32,6 +38,12 @@ struct Cli {
         help = "Path to the workflow TOML file"
     )]
     workflow: PathBuf,
+    #[arg(
+        long,
+        default_value = "5",
+        help = "Maximum number of tasks to run simultaneously"
+    )]
+    concurrency: NonZeroUsize,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -57,6 +69,15 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let workflow = Workflow::load(&cli.workflow)?;
     let config = StorageConfig::from_env()?;
     let storage = Storage::connect(&config).await?;
-    let server = Server::new(workflow, storage, Duration::from_secs(cli.interval));
-    server.run().await
+    let server = Arc::new(Server::new(workflow, storage));
+    let pool = Pool::new(cli.concurrency, Duration::from_secs(cli.interval));
+    let result = match StopRequests::listen() {
+        Ok(stop_requests) => {
+            pool.run(Arc::clone(&server), stop_requests).await;
+            Ok(())
+        }
+        Err(err) => Err(err),
+    };
+    server.close().await;
+    result
 }

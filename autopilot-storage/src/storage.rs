@@ -176,7 +176,7 @@ impl Storage {
         tx.commit().await
     }
 
-    pub async fn close(self) {
+    pub async fn close(&self) {
         self.pool.close().await;
     }
 

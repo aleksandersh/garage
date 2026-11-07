@@ -27,8 +27,11 @@ This project is a very small task-tracker based on the SQLite database.
 
 #### Autopilot server
 
-The program polls the storage for active tasks and runs them one at a time, oldest first.
+The program polls the storage for active tasks and runs them concurrently, oldest first.
 
+- Up to `--concurrency` tasks run simultaneously, each in its own Claude process. The single
+  polling loop dispatches tasks and waits for a free slot when all slots are taken. A task that is
+  already running is skipped.
 - For a task it runs the next step towards the task's target step (see Target step and
   dependencies). The step prompt is rendered with the task metadata and executed by Claude in the
   project directory.
@@ -36,8 +39,11 @@ The program polls the storage for active tasks and runs them one at a time, olde
   moves to its `on_complete` step, or becomes `FINISHED` if there is none. On failure the task
   becomes `DRAFT`.
 - If the task was changed while its step was running, the result is discarded.
-- SIGINT or SIGTERM stop the server together with the running Claude. The task stays `ACTIVE`.
-- Pressing `Esc` twice stops the server after the running step finishes.
+- If running a step crashes, the task becomes `DRAFT` and is not run again until the server
+  restarts.
+- SIGINT or SIGTERM stop all running Claude processes. The tasks stay `ACTIVE`.
+- Pressing `Esc` twice starts no new steps and stops the server after all running steps finish and
+  their results are saved.
 
 Binary: `aps`
 
@@ -67,9 +73,10 @@ work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT`.
 
 ##### CLI
 
-- `aps --interval ? --workflow ?`
+- `aps --interval ? --workflow ? --concurrency ?`
     - `interval` - (opt default `10`) interval of polling tasks in seconds
     - `workflow` - (opt default `autopilot_workflow.toml`)
+    - `concurrency` - (opt default `5`) maximum number of tasks to run simultaneously
 
 ##### Environment variables
 

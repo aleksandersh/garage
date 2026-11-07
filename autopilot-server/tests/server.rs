@@ -17,7 +17,7 @@ const WAIT_FOR_RELEASE: &str =
 const GREETING: &str = "My name is Alex. What is yours?";
 const FAREWELL: &str = "OK, bye!";
 const HINT: &str = "Press Esc twice to exit";
-const WAITING: &str = "Waiting for the active task completion and exit";
+const WAITING: &str = "Waiting for the running tasks to finish and exit";
 const PIPELINE: &str = r#"[[steps]]
 name = "create_worktree"
 prompt = "create git worktree {{ feature_name }}"
@@ -86,6 +86,8 @@ async fn prints_usage() {
         "[default: 10]",
         "--workflow",
         "[default: autopilot_workflow.toml]",
+        "--concurrency",
+        "[default: 5]",
     ] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");
     }
@@ -95,7 +97,7 @@ async fn prints_usage() {
 async fn usage_errors_exit_with_2_without_running_tasks() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let cases: [(&[&str], &str); 7] = [
+    let cases: [(&[&str], &str); 9] = [
         (&["--interval", "0"], "--interval"),
         (&["--interval=0"], "--interval"),
         (&["--interval", "-5"], "-5"),
@@ -103,6 +105,8 @@ async fn usage_errors_exit_with_2_without_running_tasks() {
         (&["--interval", "1.5"], "--interval"),
         (&["--interval"], "--interval"),
         (&["--unknown"], "--unknown"),
+        (&["--concurrency", "0"], "--concurrency"),
+        (&["--concurrency=0"], "--concurrency"),
     ];
 
     for (args, expected) in cases {
@@ -334,7 +338,7 @@ async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
             Some(json!({"model": "claude-sonnet-5-5", "prd": {"model": "claude-fable-5-1"}})),
         )
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
 
     f.wait_for(step_only.id, TaskStatus::Finished, "code").await;
     f.wait_for(both.id, TaskStatus::Finished, "code").await;
@@ -442,7 +446,7 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
     let null = f
         .task(Some("farewell"), Some(json!({"git_worktree": null})))
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
 
     let finished = f
         .wait_for(worktree.id, TaskStatus::Finished, "farewell")
@@ -642,7 +646,7 @@ async fn skips_dependencies_already_passed() {
             .unwrap();
         tasks.push(task);
     }
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
 
     for (task, (_, expected)) in tasks.iter().zip(cases) {
         let finished = f
@@ -768,7 +772,7 @@ async fn runs_oldest_task_through_its_workflow_first() {
     let two = f
         .task(Some("greeting"), Some(json!({"user_name": "two"})))
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
 
     f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
     f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
@@ -868,7 +872,7 @@ async fn picks_up_newly_activated_task_within_interval() {
 }
 
 #[tokio::test]
-async fn runs_one_claude_at_a_time() {
+async fn runs_one_claude_at_a_time_with_concurrency_one() {
     let f = Fixture::new(concat!(
         r#"mkdir "$dir/lock" || touch "$dir/overlap"; "#,
         r#"sleep 0.2; rmdir "$dir/lock""#
@@ -876,7 +880,7 @@ async fn runs_one_claude_at_a_time() {
     .await;
     let one = f.task(Some("greeting"), alex()).await;
     let two = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
 
     f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
     f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
@@ -1027,7 +1031,7 @@ async fn prints_claude_output_between_progress_lines() {
     assert_eq!(stdout(&output), "out\n");
     assert_eq!(
         stderr(&output),
-        "task 1: running step 'farewell'\nerr\ntask 1: success, now FINISHED on target step 'farewell'\n"
+        "task 1: running step 'farewell'\ntask 1: claude output\nerr\ntask 1: success, now FINISHED on target step 'farewell'\n"
     );
 }
 
@@ -1053,7 +1057,7 @@ async fn interrupt_stops_running_claude_and_keeps_task_active() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.signal(libc::SIGINT);
@@ -1082,7 +1086,7 @@ async fn claude_handling_termination_keeps_task_active() {
         .await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.signal(libc::SIGTERM);
@@ -1145,11 +1149,11 @@ async fn double_esc_exits_at_once_when_idle() {
 }
 
 #[tokio::test]
-async fn double_esc_waits_for_running_task_then_exits() {
+async fn double_esc_saves_result_of_running_step_then_exits() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.type_keys(ESC);
@@ -1168,18 +1172,47 @@ async fn double_esc_waits_for_running_task_then_exits() {
     assert!(stderr.contains(HINT), "{stderr}");
     assert!(stderr.contains(WAITING), "{stderr}");
     assert!(
-        stderr.contains("task 1: interrupted, now ACTIVE on target step 'greeting'"),
+        stderr.contains("task 1: success, now ACTIVE on target step 'farewell'"),
         "{stderr}"
     );
-    let kept = f.get(running.id).await;
+    let saved = f.get(running.id).await;
     assert_eq!(
-        (kept.status, kept.target_step.as_deref()),
-        (TaskStatus::Active, Some("greeting"))
+        (saved.status, saved.target_step.as_deref()),
+        (TaskStatus::Active, Some("farewell"))
     );
-    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
+    assert_eq!(saved.passed_steps, ["greeting"]);
     assert_eq!(f.get(next.id).await, next);
     assert_eq!(f.prompts(), [GREETING]);
     assert!(!is_running(f.stub_pid()));
+}
+
+#[tokio::test]
+async fn double_esc_saves_failure_of_running_step_then_exits() {
+    let f = Fixture::new(
+        r#"touch "$dir/ready"; while [ ! -e "$dir/release" ]; do sleep 0.05; done; exit 3"#,
+    )
+    .await;
+    let running = f.task(Some("greeting"), alex()).await;
+    let mut aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    aps.type_keys(ESC);
+    aps.type_keys(ESC);
+    f.write("bin/release", "");
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: exit code 3, now DRAFT on target step 'greeting'"),
+        "{stderr}"
+    );
+    let saved = f.get(running.id).await;
+    assert_eq!(
+        (saved.status, saved.target_step.as_deref()),
+        (TaskStatus::Draft, Some("greeting"))
+    );
+    assert!(saved.passed_steps.is_empty(), "{:?}", saved.passed_steps);
 }
 
 #[tokio::test]
@@ -1315,4 +1348,173 @@ async fn large_prompt_is_passed_via_stdin() {
         "prompt length {} is too small",
         prompts[0].len()
     );
+}
+
+#[tokio::test]
+async fn runs_tasks_concurrently() {
+    let f = Fixture::new(
+        r#"touch "$dir/started_${prompt}"; while [ ! -e "$dir/release" ]; do sleep 0.05; done"#,
+    )
+    .await;
+    f.workflow(&step("run", "{{ name }}", None));
+    let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
+    let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
+    let c = f.task(Some("run"), Some(json!({"name": "c"}))).await;
+    let aps = f.spawn(&INTERVAL);
+
+    wait_until(|| f.stub_has("started_a") && f.stub_has("started_b") && f.stub_has("started_c"))
+        .await;
+    f.write("bin/release", "");
+
+    f.wait_for(a.id, TaskStatus::Finished, "run").await;
+    f.wait_for(b.id, TaskStatus::Finished, "run").await;
+    f.wait_for(c.id, TaskStatus::Finished, "run").await;
+    aps.stop().await;
+}
+
+#[tokio::test]
+async fn concurrency_limits_parallel_tasks() {
+    let f = Fixture::new(concat!(
+        r#"if mkdir "$dir/slot_1" 2>/dev/null; then slot=slot_1; "#,
+        r#"elif mkdir "$dir/slot_2" 2>/dev/null; then slot=slot_2; "#,
+        r#"else touch "$dir/overflow"; exit 0; fi; "#,
+        r#"touch "$dir/started_${prompt}"; sleep 0.3; rmdir "$dir/$slot""#
+    ))
+    .await;
+    f.workflow(&step("run", "{{ name }}", None));
+    let tasks = [
+        f.task(Some("run"), Some(json!({"name": "a"}))).await,
+        f.task(Some("run"), Some(json!({"name": "b"}))).await,
+        f.task(Some("run"), Some(json!({"name": "c"}))).await,
+        f.task(Some("run"), Some(json!({"name": "d"}))).await,
+    ];
+    let aps = f.spawn(&["--interval", "1", "--concurrency", "2"]);
+
+    for task in &tasks {
+        f.wait_for(task.id, TaskStatus::Finished, "run").await;
+    }
+    aps.stop().await;
+
+    assert!(!f.stub_has("overflow"), "more than 2 tasks ran at once");
+    for name in ["a", "b", "c", "d"] {
+        assert!(f.stub_has(&format!("started_{name}")), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn does_not_run_same_task_twice_concurrently() {
+    let f = Fixture::new(
+        r#"printf '%s\n' "$prompt" >> "$dir/dispatch_log"; while [ ! -e "$dir/release" ]; do sleep 0.05; done"#,
+    )
+    .await;
+    f.workflow(&step("run", "{{ name }}", None));
+    let task = f.task(Some("run"), Some(json!({"name": "solo"}))).await;
+    let aps = f.spawn(&["--interval", "1"]);
+
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    f.write("bin/release", "");
+    f.wait_for(task.id, TaskStatus::Finished, "run").await;
+    aps.stop().await;
+
+    let log = fs::read_to_string(f.path("bin/dispatch_log")).unwrap();
+    assert_eq!(
+        log.lines().filter(|line| *line == "solo").count(),
+        1,
+        "task was dispatched more than once: {log}"
+    );
+}
+
+#[tokio::test]
+async fn signal_stops_all_concurrent_tasks() {
+    let f = Fixture::new(r#"touch "$dir/started_${prompt}"; exec sleep 30"#).await;
+    f.workflow(&step("run", "{{ name }}", None));
+    let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
+    let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
+    let aps = f.spawn(&INTERVAL);
+
+    wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
+    aps.signal(libc::SIGINT);
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let a = f.get(a.id).await;
+    let b = f.get(b.id).await;
+    assert_eq!(a.status, TaskStatus::Active);
+    assert_eq!(b.status, TaskStatus::Active);
+    assert!(a.passed_steps.is_empty(), "{:?}", a.passed_steps);
+    assert!(b.passed_steps.is_empty(), "{:?}", b.passed_steps);
+}
+
+#[tokio::test]
+async fn double_esc_saves_results_of_all_concurrent_tasks() {
+    let f = Fixture::new(
+        r#"touch "$dir/started_${prompt}"; while [ ! -e "$dir/release" ]; do sleep 0.05; done"#,
+    )
+    .await;
+    f.workflow(&step("run", "{{ name }}", None));
+    let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
+    let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
+    let mut aps = f.spawn(&INTERVAL);
+
+    wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
+    aps.type_keys(ESC);
+    aps.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(aps.is_running());
+
+    f.write("bin/release", "");
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains(WAITING), "{stderr}");
+    let a = f.get(a.id).await;
+    let b = f.get(b.id).await;
+    assert_eq!(a.status, TaskStatus::Finished);
+    assert_eq!(b.status, TaskStatus::Finished);
+    assert_eq!(a.passed_steps, ["run"]);
+    assert_eq!(b.passed_steps, ["run"]);
+}
+
+#[tokio::test]
+async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
+    let f = Fixture::new(
+        r#"touch "$dir/started_${prompt}"; while [ ! -e "$dir/release_${prompt}" ]; do sleep 0.05; done"#,
+    )
+    .await;
+    f.workflow(&step("run", "{{ name }}", None));
+    let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
+    let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
+    let queued = f.task(Some("run"), Some(json!({"name": "c"}))).await;
+    let mut aps = f.spawn(&["--interval", "1", "--concurrency", "2"]);
+    wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
+
+    aps.type_keys(ESC);
+    aps.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    f.write("bin/release_a", "");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    assert!(aps.is_running());
+    assert!(!f.stub_has("started_c"), "queued task started after Esc");
+    f.write("bin/release_b", "");
+    let output = aps.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains(WAITING), "{stderr}");
+    assert!(
+        stderr.contains(&format!("task {}: success, now FINISHED", a.id)),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("task {}: success, now FINISHED", b.id)),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("task {}: running", queued.id)),
+        "{stderr}"
+    );
+    assert!(!f.stub_has("started_c"));
+    assert_eq!(f.get(queued.id).await, queued);
 }

@@ -1,22 +1,24 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::io::{self, Write};
+use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::Context;
 use autopilot_common::{ProjectFilter, Task, TaskFilter, TaskStatus, TaskUpdate, format_error};
-use autopilot_executor::{CancelSignal, Executor, ExitStatus, Output, Request};
+use autopilot_executor::{Executor, ExitStatus, Output, Request};
 use autopilot_storage::{Storage, StorageError};
 use autopilot_workflow::Workflow;
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value};
-use tokio::signal::unix::{self, Signal, SignalKind};
+use tokio::io::AsyncWriteExt;
+use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::keyboard::Keyboard;
 use crate::metadata::TaskMetadata;
+use crate::pool::{Shutdown, Worker};
 
 const TASK_ID: &str = "autopilot_task_id";
 const PROJECT_ID: &str = "autopilot_project_id";
@@ -25,169 +27,175 @@ const MAX_RETRIES: u32 = 5;
 pub struct Server {
     workflow: Workflow,
     storage: Storage,
-    interval: Duration,
     templates: Templates,
+    output: Mutex<()>,
 }
 
-struct Job<'a> {
+pub struct Job {
     task: Task,
-    step: StepRef<'a>,
-    target: StepRef<'a>,
+    step: StepSpec,
+    target: StepSpec,
     dir: Option<PathBuf>,
 }
 
-struct StepRef<'a> {
-    name: &'a str,
-    prompt: &'a str,
+struct StepSpec {
+    name: String,
+    prompt: String,
     model: autopilot_common::Model,
     effort: autopilot_common::Effort,
-    on_complete: Option<&'a str>,
+    on_complete: Option<String>,
 }
 
-impl<'a> StepRef<'a> {
-    fn from_step(step: &'a autopilot_workflow::Step) -> Self {
-        StepRef {
-            name: step.name(),
-            prompt: step.prompt(),
+impl StepSpec {
+    fn from_step(step: &autopilot_workflow::Step) -> Self {
+        StepSpec {
+            name: step.name().to_owned(),
+            prompt: step.prompt().to_owned(),
             model: step.model(),
             effort: step.effort(),
-            on_complete: step.on_complete(),
+            on_complete: step.on_complete().map(str::to_owned),
         }
     }
-}
-
-enum AfterJob {
-    Continue,
-    Stop,
 }
 
 impl Server {
-    pub fn new(workflow: Workflow, storage: Storage, interval: Duration) -> Self {
+    pub fn new(workflow: Workflow, storage: Storage) -> Self {
         Server {
             workflow,
             storage,
-            interval,
             templates: Templates::new(),
+            output: Mutex::new(()),
         }
     }
 
-    pub async fn run(self) -> anyhow::Result<()> {
-        let mut signals = Signals::new().context("failed to listen for signals")?;
-        let mut keyboard = Keyboard::listen().context("failed to listen for keys")?;
-        loop {
-            let next = tokio::select! {
-                biased;
-                _ = signals.recv() => break,
-                () = keyboard.exit_request() => break,
-                next = self.next_job() => next,
-            };
-            match next {
-                Ok(Some(job)) => {
-                    if let AfterJob::Stop = self.run_job(job, &mut signals, &mut keyboard).await {
-                        break;
-                    }
-                    continue;
-                }
-                Ok(None) => {}
-                Err(err) => error!("failed to read tasks: {}", format_error(err.as_ref())),
-            }
-            tokio::select! {
-                _ = signals.recv() => break,
-                () = keyboard.exit_request() => break,
-                () = tokio::time::sleep(self.interval) => {}
-            }
-        }
+    pub async fn close(&self) {
         self.storage.close().await;
-        Ok(())
     }
 
-    async fn next_job(&self) -> anyhow::Result<Option<Job<'_>>> {
+    async fn find_jobs(&self, running: &HashSet<i64>, limit: usize) -> anyhow::Result<Vec<Job>> {
         let active = TaskFilter {
             status: Some(TaskStatus::Active),
             ..TaskFilter::default()
         };
         let tasks = self.storage.get_tasks(active).await?;
-        let Some((task, target)) = tasks.into_iter().find_map(|task| {
-            let target = self.workflow.step(task.target_step.as_deref()?)?;
-            Some((task, target))
-        }) else {
-            return Ok(None);
-        };
-        let project = self
-            .storage
-            .get_projects(ProjectFilter {
-                id: Some(task.project_id),
-            })
-            .await?
-            .pop()
-            .ok_or(StorageError::ProjectNotFound(task.project_id))?;
-        let step = self
-            .workflow
-            .dependencies(target)
+        let candidates: Vec<_> = tasks
             .into_iter()
-            .find(|dependency| !task.passed_steps.contains(&dependency.name().to_owned()))
-            .unwrap_or(target);
-        Ok(Some(Job {
-            task,
-            step: StepRef::from_step(step),
-            target: StepRef::from_step(target),
-            dir: project.directory.map(PathBuf::from),
-        }))
-    }
-
-    async fn run_job(
-        &self,
-        job: Job<'_>,
-        signals: &mut Signals,
-        keyboard: &mut Keyboard,
-    ) -> AfterJob {
-        let Job {
-            task,
-            step,
-            target,
-            dir,
-        } = job;
-        info!("task {}: running step '{}'", task.id, step.name);
-        let (outcome, stopping) = match self.request(&task, &step, dir) {
-            Ok(request) => execute(request, signals, keyboard).await,
-            Err(err) => (Outcome::Failed(err), false),
-        };
-        self.save_with_retry(&task, &step, &target, &outcome).await;
-        if stopping {
-            AfterJob::Stop
-        } else {
-            AfterJob::Continue
+            .filter(|task| !running.contains(&task.id))
+            .filter_map(|task| {
+                let target = self.workflow.step(task.target_step.as_deref()?)?;
+                Some((task, target))
+            })
+            .take(limit)
+            .collect();
+        if candidates.is_empty() {
+            return Ok(Vec::new());
         }
+        let directories: HashMap<i64, Option<String>> = self
+            .storage
+            .get_projects(ProjectFilter::default())
+            .await?
+            .into_iter()
+            .map(|project| (project.id, project.directory))
+            .collect();
+        candidates
+            .into_iter()
+            .map(|(task, target)| {
+                let dir = directories
+                    .get(&task.project_id)
+                    .ok_or(StorageError::ProjectNotFound(task.project_id))?
+                    .as_deref()
+                    .map(PathBuf::from);
+                let step = self
+                    .workflow
+                    .dependencies(target)
+                    .into_iter()
+                    .find(|dependency| {
+                        !task
+                            .passed_steps
+                            .iter()
+                            .any(|passed| passed == dependency.name())
+                    })
+                    .unwrap_or(target);
+                Ok(Job {
+                    task,
+                    step: StepSpec::from_step(step),
+                    target: StepSpec::from_step(target),
+                    dir,
+                })
+            })
+            .collect()
     }
 
     fn request(
         &self,
         task: &Task,
-        step: &StepRef<'_>,
+        step: &StepSpec,
         dir: Option<PathBuf>,
     ) -> anyhow::Result<Request> {
         let metadata = TaskMetadata::parse(task.metadata.as_ref(), &self.workflow)?;
         let prompt = self
             .templates
-            .render(step.prompt, task, &metadata.variables)
+            .render(&step.prompt, task, &metadata.variables)
             .context("failed to render prompt")?;
         Ok(Request {
             prompt,
-            model: metadata.model_for(step.name, step.model),
-            effort: metadata.effort_for(step.name, step.effort),
+            model: metadata.model_for(&step.name, step.model),
+            effort: metadata.effort_for(&step.name, step.effort),
             dir,
             worktree: metadata.worktree,
         })
     }
 
+    async fn execute(&self, task_id: i64, request: Request, mut shutdown: Shutdown) -> Outcome {
+        let executor = Executor::new(request);
+        let cancel = executor.cancel_handle();
+        let mut execution = pin!(executor.run());
+        let result = loop {
+            tokio::select! {
+                biased;
+                result = &mut execution => break result,
+                signal = shutdown.cancelled() => {
+                    cancel.send(signal);
+                }
+            }
+        };
+        match result {
+            Ok(output) => {
+                if let Err(err) = self.print_output(task_id, &output).await {
+                    error!("task {task_id}: failed to print claude output: {err}");
+                }
+                if shutdown.is_cancelled() {
+                    Outcome::Interrupted
+                } else {
+                    Outcome::Exited(output.status)
+                }
+            }
+            Err(err) => Outcome::Failed(err.into()),
+        }
+    }
+
+    async fn print_output(&self, task_id: i64, output: &Output) -> io::Result<()> {
+        if output.stdout.is_empty() && output.stderr.is_empty() {
+            return Ok(());
+        }
+        let _printing = self.output.lock().await;
+        info!("task {task_id}: claude output");
+        let mut stdout = tokio::io::stdout();
+        stdout.write_all(&output.stdout).await?;
+        stdout.flush().await?;
+        let mut stderr = tokio::io::stderr();
+        stderr.write_all(&output.stderr).await?;
+        stderr.flush().await
+    }
+
     async fn save_with_retry(
         &self,
         task: &Task,
-        step: &StepRef<'_>,
-        target: &StepRef<'_>,
+        step: &StepSpec,
+        target: &StepSpec,
         outcome: &Outcome,
     ) {
-        let next = next_state(&task.passed_steps, step.name, target, outcome);
+        let next = next_state(&task.passed_steps, &step.name, target, outcome);
         let update = TaskUpdate {
             id: task.id,
             status: Some(next.status),
@@ -237,54 +245,69 @@ impl Server {
             }
         }
     }
+
+    async fn draft_crashed(&self, id: i64) {
+        match self.draft_if_active(id).await {
+            Ok(Some(saved)) => info!(
+                "task {id}: crashed, now {} on target step '{}'",
+                saved.status,
+                saved.target_step.as_deref().unwrap_or_default()
+            ),
+            Ok(None) => warn!("task {id}: crashed, task changed during the run, leaving it as is"),
+            Err(err) => error!(
+                "task {id}: crashed, failed to update the task: {}",
+                format_error(&err)
+            ),
+        }
+    }
+
+    async fn draft_if_active(&self, id: i64) -> Result<Option<Task>, StorageError> {
+        let task = self.storage.get_task(id).await?;
+        if task.status != TaskStatus::Active {
+            return Ok(None);
+        }
+        let update = TaskUpdate {
+            id,
+            status: Some(TaskStatus::Draft),
+            ..TaskUpdate::default()
+        };
+        self.storage.transition_task(&task, update).await
+    }
 }
 
-async fn execute(
-    request: Request,
-    signals: &mut Signals,
-    keyboard: &mut Keyboard,
-) -> (Outcome, bool) {
-    let executor = Executor::new(request);
-    let cancel = executor.cancel_handle();
-    let mut execution = pin!(executor.run());
-    let mut stopping = false;
-    let result = loop {
-        tokio::select! {
-            biased;
-            result = &mut execution => break result,
-            signal = signals.recv() => {
-                stopping = true;
-                cancel.send(signal);
-            }
-            () = keyboard.exit_request(), if !stopping => {
-                info!("Waiting for the active task completion and exit");
-                stopping = true;
-            }
-        }
-    };
-    let outcome = match result {
-        Ok(output) => {
-            if let Err(err) = print_output(&output) {
-                error!("failed to print claude output: {err}");
-            }
-            if stopping {
-                Outcome::Interrupted
-            } else {
-                Outcome::Exited(output.status)
-            }
-        }
-        Err(err) => Outcome::Failed(err.into()),
-    };
-    (outcome, stopping)
-}
+impl Worker for Server {
+    type Id = i64;
+    type Job = Job;
 
-fn print_output(output: &Output) -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&output.stdout)?;
-    stdout.flush()?;
-    let mut stderr = io::stderr().lock();
-    stderr.write_all(&output.stderr)?;
-    stderr.flush()
+    fn job_id(job: &Job) -> i64 {
+        job.task.id
+    }
+
+    async fn next_jobs(&self, running: &HashSet<i64>, limit: usize) -> Vec<Job> {
+        self.find_jobs(running, limit).await.unwrap_or_else(|err| {
+            error!("failed to read tasks: {}", format_error(err.as_ref()));
+            Vec::new()
+        })
+    }
+
+    async fn run_job(&self, job: Job, shutdown: Shutdown) {
+        let Job {
+            task,
+            step,
+            target,
+            dir,
+        } = job;
+        info!("task {}: running step '{}'", task.id, step.name);
+        let outcome = match self.request(&task, &step, dir) {
+            Ok(request) => self.execute(task.id, request, shutdown).await,
+            Err(err) => Outcome::Failed(err),
+        };
+        self.save_with_retry(&task, &step, &target, &outcome).await;
+    }
+
+    async fn job_crashed(&self, id: i64) {
+        self.draft_crashed(id).await;
+    }
 }
 
 struct Templates(Environment<'static>);
@@ -306,27 +329,6 @@ impl Templates {
         variables.insert(TASK_ID.to_owned(), Value::from(task.id));
         variables.insert(PROJECT_ID.to_owned(), Value::from(task.project_id));
         self.0.render_str(template, Serde(variables))
-    }
-}
-
-struct Signals {
-    interrupts: Signal,
-    terminations: Signal,
-}
-
-impl Signals {
-    fn new() -> io::Result<Self> {
-        Ok(Signals {
-            interrupts: unix::signal(SignalKind::interrupt())?,
-            terminations: unix::signal(SignalKind::terminate())?,
-        })
-    }
-
-    async fn recv(&mut self) -> CancelSignal {
-        tokio::select! {
-            Some(()) = self.interrupts.recv() => CancelSignal::Interrupt,
-            Some(()) = self.terminations.recv() => CancelSignal::Terminate,
-        }
     }
 }
 
@@ -366,31 +368,31 @@ struct NextState {
 fn next_state(
     passed_steps: &[String],
     step_name: &str,
-    target: &StepRef<'_>,
+    target: &StepSpec,
     outcome: &Outcome,
 ) -> NextState {
     let mut passed_steps = passed_steps.to_vec();
     if matches!(outcome, Outcome::Interrupted) {
         return NextState {
             status: TaskStatus::Active,
-            target_step: target.name.to_owned(),
+            target_step: target.name.clone(),
             passed_steps,
         };
     }
     if !outcome.succeeded() {
         return NextState {
             status: TaskStatus::Draft,
-            target_step: target.name.to_owned(),
+            target_step: target.name.clone(),
             passed_steps,
         };
     }
     if !passed_steps.iter().any(|s| s == step_name) {
         passed_steps.push(step_name.to_owned());
     }
-    let (status, target_step) = match target.on_complete {
-        _ if step_name != target.name => (TaskStatus::Active, target.name.to_owned()),
-        Some(next) => (TaskStatus::Active, next.to_owned()),
-        None => (TaskStatus::Finished, target.name.to_owned()),
+    let (status, target_step) = match &target.on_complete {
+        _ if step_name != target.name => (TaskStatus::Active, target.name.clone()),
+        Some(next) => (TaskStatus::Active, next.clone()),
+        None => (TaskStatus::Finished, target.name.clone()),
     };
     NextState {
         status,
@@ -425,13 +427,13 @@ mod tests {
         Templates::new().render(template, &task, &metadata.variables)
     }
 
-    fn step_ref<'a>(name: &'a str, on_complete: Option<&'a str>) -> StepRef<'a> {
-        StepRef {
-            name,
-            prompt: "Hi",
+    fn step_ref(name: &str, on_complete: Option<&str>) -> StepSpec {
+        StepSpec {
+            name: name.to_owned(),
+            prompt: "Hi".to_owned(),
             model: Model::default(),
             effort: Effort::default(),
-            on_complete,
+            on_complete: on_complete.map(str::to_owned),
         }
     }
 
@@ -644,7 +646,7 @@ mod tests {
         let target = step_ref("greeting", Some("farewell"));
 
         assert_eq!(
-            next_state(&names(&["prepare"]), target.name, &target, &success()),
+            next_state(&names(&["prepare"]), &target.name, &target, &success()),
             state(TaskStatus::Active, "farewell", &["prepare", "greeting"])
         );
     }
@@ -654,7 +656,7 @@ mod tests {
         let target = step_ref("greeting", None);
 
         assert_eq!(
-            next_state(&[], target.name, &target, &success()),
+            next_state(&[], &target.name, &target, &success()),
             state(TaskStatus::Finished, "greeting", &["greeting"])
         );
     }
@@ -665,7 +667,7 @@ mod tests {
         let passed = names(&["greeting", "prepare"]);
 
         assert_eq!(
-            next_state(&passed, target.name, &target, &success()),
+            next_state(&passed, &target.name, &target, &success()),
             state(TaskStatus::Finished, "greeting", &["greeting", "prepare"])
         );
     }
@@ -675,7 +677,7 @@ mod tests {
         let passed = names(&["create_worktree"]);
         for on_complete in [Some("farewell"), None] {
             let target = step_ref("greeting", on_complete);
-            for running in ["prepare", target.name] {
+            for running in ["prepare", &target.name] {
                 for outcome in failures() {
                     assert_eq!(
                         next_state(&passed, running, &target, &outcome),
@@ -692,7 +694,7 @@ mod tests {
         let passed = names(&["create_worktree"]);
         let target = step_ref("greeting", Some("farewell"));
 
-        for running in ["prepare", target.name] {
+        for running in ["prepare", &target.name] {
             assert_eq!(
                 next_state(&passed, running, &target, &Outcome::Interrupted),
                 state(TaskStatus::Active, "greeting", &["create_worktree"]),
