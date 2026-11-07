@@ -38,7 +38,6 @@ The program polls the storage for active tasks and runs them concurrently, oldes
 - On success the step is added to the task's passed steps. When the target step passes, the task
   moves to its `on_complete` step, or becomes `FINISHED` if there is none. On failure the task
   becomes `DRAFT`.
-- If the task was changed while its step was running, the result is discarded.
 - If running a step crashes, the task becomes `DRAFT` and is not run again until the server
   restarts.
 - SIGINT or SIGTERM stop all running Claude processes. The tasks stay `ACTIVE`.

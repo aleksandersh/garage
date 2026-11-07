@@ -209,17 +209,46 @@ impl Server {
         outcome: &Outcome,
     ) {
         let label = task_label(task.id, task.name.as_deref());
-        let next = next_state(&task.passed_steps, &step.name, target, outcome);
-        let update = TaskUpdate {
-            id: task.id,
-            status: Some(next.status),
-            target_step: Some(next.target_step.clone()),
-            passed_steps: Some(next.passed_steps.clone()),
-            ..TaskUpdate::default()
-        };
         let mut delay = Duration::from_millis(100);
         for attempt in 0..=MAX_RETRIES {
-            match self.storage.transition_task(task, update.clone()).await {
+            let current = match self.storage.get_task(task.id).await {
+                Ok(current) => current,
+                Err(err) => {
+                    if attempt < MAX_RETRIES {
+                        warn!(
+                            "{label}: {outcome}, failed to read task (attempt {}/{}): {}",
+                            attempt + 1,
+                            MAX_RETRIES,
+                            format_error(&err)
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                        continue;
+                    }
+                    error!(
+                        "{label}: {outcome}, failed to read the task after {} attempts: {}",
+                        MAX_RETRIES + 1,
+                        format_error(&err)
+                    );
+                    return;
+                }
+            };
+            if current.status != TaskStatus::Active {
+                info!(
+                    "{label}: {outcome}, task status changed to {} during the run",
+                    current.status
+                );
+                return;
+            }
+            let next = next_state(&current.passed_steps, &step.name, target, outcome);
+            let update = TaskUpdate {
+                id: task.id,
+                status: Some(next.status),
+                target_step: Some(next.target_step.clone()),
+                passed_steps: Some(next.passed_steps.clone()),
+                ..TaskUpdate::default()
+            };
+            match self.storage.transition_task(&current, update).await {
                 Ok(Some(saved)) => {
                     info!(
                         "{label}: {outcome}, now {} on target step '{}'",

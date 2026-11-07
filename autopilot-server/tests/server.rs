@@ -1305,7 +1305,70 @@ async fn cancelled_task_during_run_is_not_overwritten() {
         cancelled.passed_steps
     );
     let stderr = stderr(&output);
-    assert!(stderr.contains("task changed during the run"), "{stderr}");
+    assert!(
+        stderr.contains("task status changed to CANCELLED during the run"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn step_self_drafts_during_execution() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Draft),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.write("bin/release", "");
+
+    let output = aps.stop().await;
+
+    let drafted = f.get(task.id).await;
+    assert_eq!(drafted.status, TaskStatus::Draft);
+    assert!(
+        drafted.passed_steps.is_empty(),
+        "{:?}",
+        drafted.passed_steps
+    );
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task status changed to DRAFT during the run"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn step_updates_metadata_during_execution() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            metadata: Some(json!({"user_name": "Alex", "enriched": true})),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.write("bin/release", "");
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(
+        finished.metadata,
+        Some(json!({"user_name": "Alex", "enriched": true}))
+    );
+    assert_eq!(finished.passed_steps, ["greeting", "farewell"]);
 }
 
 #[tokio::test]
