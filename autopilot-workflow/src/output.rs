@@ -22,7 +22,6 @@ pub struct StepJson<'a> {
     prompt: &'a str,
     model: &'static str,
     effort: &'static str,
-    on_complete: Option<&'a str>,
     dependencies: &'a [String],
 }
 
@@ -33,7 +32,6 @@ impl<'a> From<&'a Step> for StepJson<'a> {
             prompt: step.prompt(),
             model: step.model().as_str(),
             effort: step.effort().as_str(),
-            on_complete: step.on_complete(),
             dependencies: step.dependencies(),
         }
     }
@@ -53,14 +51,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn step_keys_are_ordered_and_missing_on_complete_is_null() {
+    fn step_keys_are_ordered() {
         let source = r#"
 [[steps]]
 name = "greeting"
 prompt = "My name is {{ user_name }}. What is yours?"
 model = "claude-opus-4-6"
 effort = "xhigh"
-on_complete = "farewell"
 
 [[steps]]
 name = "farewell"
@@ -79,8 +76,8 @@ dependencies = ["greeting"]
             serde_json::to_string(&WorkflowJson::from(&workflow)).unwrap(),
             concat!(
                 r#"{"steps":[{"name":"greeting","prompt":"My name is {{ user_name }}. What is yours?","#,
-                r#""model":"claude-opus-4-6","effort":"xhigh","on_complete":"farewell","dependencies":[]},"#,
-                r#"{"name":"farewell","prompt":"OK, bye!","model":"claude-haiku-5-5","effort":"low","on_complete":null,"#,
+                r#""model":"claude-opus-4-6","effort":"xhigh","dependencies":[]},"#,
+                r#"{"name":"farewell","prompt":"OK, bye!","model":"claude-haiku-5-5","effort":"low","#,
                 r#""dependencies":["greeting"]}]}"#
             )
         );

@@ -18,7 +18,6 @@ name = "greeting"
 prompt = "My name is {{ user_name }}. What is yours?"
 model = "claude-opus-4-6"
 effort = "xhigh"
-on_complete = "farewell"
 
 [[steps]]
 name = "farewell"

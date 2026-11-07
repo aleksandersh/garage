@@ -53,7 +53,6 @@ struct StepSpec {
     prompt: String,
     model: autopilot_common::Model,
     effort: autopilot_common::Effort,
-    on_complete: Option<String>,
 }
 
 impl StepSpec {
@@ -63,7 +62,6 @@ impl StepSpec {
             prompt: step.prompt().to_owned(),
             model: step.model(),
             effort: step.effort(),
-            on_complete: step.on_complete().map(str::to_owned),
         }
     }
 }
@@ -451,14 +449,14 @@ fn next_state(
     if !passed_steps.iter().any(|s| s == step_name) {
         passed_steps.push(step_name.to_owned());
     }
-    let (status, target_step) = match &target.on_complete {
-        _ if step_name != target.name => (TaskStatus::Active, target.name.clone()),
-        Some(next) => (TaskStatus::Active, next.clone()),
-        None => (TaskStatus::Finished, target.name.clone()),
+    let status = if step_name == target.name {
+        TaskStatus::Finished
+    } else {
+        TaskStatus::Active
     };
     NextState {
         status,
-        target_step,
+        target_step: target.name.clone(),
         passed_steps,
     }
 }
@@ -489,13 +487,12 @@ mod tests {
         Templates::new().render(template, &task, &metadata.variables)
     }
 
-    fn step_ref(name: &str, on_complete: Option<&str>) -> StepSpec {
+    fn step_ref(name: &str) -> StepSpec {
         StepSpec {
             name: name.to_owned(),
             prompt: "Hi".to_owned(),
             model: Model::default(),
             effort: Effort::default(),
-            on_complete: on_complete.map(str::to_owned),
         }
     }
 
@@ -684,38 +681,26 @@ mod tests {
 
     #[test]
     fn dependency_success_passes_it_and_keeps_target_step() {
-        for on_complete in [Some("review"), None] {
-            let target = step_ref("write_code", on_complete);
-
-            assert_eq!(
-                next_state(
-                    &names(&["create_worktree"]),
-                    "checkout_branch",
-                    &target,
-                    &success()
-                ),
-                state(
-                    TaskStatus::Active,
-                    "write_code",
-                    &["create_worktree", "checkout_branch"]
-                )
-            );
-        }
-    }
-
-    #[test]
-    fn target_success_moves_task_to_on_complete_step() {
-        let target = step_ref("greeting", Some("farewell"));
+        let target = step_ref("write_code");
 
         assert_eq!(
-            next_state(&names(&["prepare"]), &target.name, &target, &success()),
-            state(TaskStatus::Active, "farewell", &["prepare", "greeting"])
+            next_state(
+                &names(&["create_worktree"]),
+                "checkout_branch",
+                &target,
+                &success()
+            ),
+            state(
+                TaskStatus::Active,
+                "write_code",
+                &["create_worktree", "checkout_branch"]
+            )
         );
     }
 
     #[test]
-    fn target_success_on_last_step_finishes_task() {
-        let target = step_ref("greeting", None);
+    fn target_success_finishes_task() {
+        let target = step_ref("greeting");
 
         assert_eq!(
             next_state(&[], &target.name, &target, &success()),
@@ -725,7 +710,7 @@ mod tests {
 
     #[test]
     fn success_does_not_pass_a_step_twice() {
-        let target = step_ref("greeting", None);
+        let target = step_ref("greeting");
         let passed = names(&["greeting", "prepare"]);
 
         assert_eq!(
@@ -737,16 +722,14 @@ mod tests {
     #[test]
     fn failure_drafts_task_keeping_target_and_passed_steps() {
         let passed = names(&["create_worktree"]);
-        for on_complete in [Some("farewell"), None] {
-            let target = step_ref("greeting", on_complete);
-            for running in ["prepare", &target.name] {
-                for outcome in failures() {
-                    assert_eq!(
-                        next_state(&passed, running, &target, &outcome),
-                        state(TaskStatus::Draft, "greeting", &["create_worktree"]),
-                        "{running} {outcome}"
-                    );
-                }
+        let target = step_ref("greeting");
+        for running in ["prepare", &target.name] {
+            for outcome in failures() {
+                assert_eq!(
+                    next_state(&passed, running, &target, &outcome),
+                    state(TaskStatus::Draft, "greeting", &["create_worktree"]),
+                    "{running} {outcome}"
+                );
             }
         }
     }
@@ -754,7 +737,7 @@ mod tests {
     #[test]
     fn interrupted_keeps_task_active_without_touching_passed_steps() {
         let passed = names(&["create_worktree"]);
-        let target = step_ref("greeting", Some("farewell"));
+        let target = step_ref("greeting");
 
         for running in ["prepare", &target.name] {
             assert_eq!(

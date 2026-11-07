@@ -6,8 +6,8 @@ use support::{EXAMPLE, Workspace, fails, succeeds};
 
 const EXAMPLE_JSON: &str = concat!(
     r#"{"steps":[{"name":"greeting","prompt":"My name is {{ user_name }}. What is yours?","#,
-    r#""model":"claude-opus-4-6","effort":"xhigh","on_complete":"farewell","dependencies":[]},"#,
-    r#"{"name":"farewell","prompt":"OK, bye!","model":"claude-opus-4-6","effort":"xhigh","on_complete":null,"#,
+    r#""model":"claude-opus-4-6","effort":"xhigh","dependencies":[]},"#,
+    r#"{"name":"farewell","prompt":"OK, bye!","model":"claude-opus-4-6","effort":"xhigh","#,
     r#""dependencies":[]}]}"#,
     "\n"
 );
@@ -54,23 +54,17 @@ prompt = "Hi again"
 name = "work"
 prompt = "Do it"
 effort = "extreme"
-
-[[steps]]
-name = "done"
-prompt = "Bye"
-on_complete = "missing"
 "#,
     );
 
     let stderr = fails(&workspace.run(&["--path", "broken.toml"]), 1);
 
     let lines: Vec<&str> = stderr.lines().collect();
-    assert_eq!(lines.len(), 4, "{stderr}");
+    assert_eq!(lines.len(), 3, "{stderr}");
     assert!(lines[0].starts_with("error:"), "{stderr}");
     assert!(lines[0].contains("broken.toml"), "{stderr}");
     assert!(lines[1].contains("duplicate name 'greeting'"), "{stderr}");
     assert!(lines[2].contains("invalid effort 'extreme'"), "{stderr}");
-    assert!(lines[3].contains("on_complete 'missing'"), "{stderr}");
 }
 
 #[test]
@@ -89,11 +83,11 @@ fn prints_dependencies_and_names_undefined_ones() {
     let stderr = fails(&workspace.run(&["--path", "undefined.toml"]), 1);
 
     assert!(
-        stdout.contains(r#""name":"prepare","prompt":"Prepare","model":"claude-opus-4-6","effort":"xhigh","on_complete":null,"dependencies":[]"#),
+        stdout.contains(r#""name":"prepare","prompt":"Prepare","model":"claude-opus-4-6","effort":"xhigh","dependencies":[]"#),
         "{stdout}"
     );
     assert!(
-        stdout.contains(r#""on_complete":null,"dependencies":["prepare"]}"#),
+        stdout.contains(r#""dependencies":["prepare"]}"#),
         "{stdout}"
     );
     assert_eq!(

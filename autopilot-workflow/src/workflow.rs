@@ -20,7 +20,6 @@ pub struct Step {
     prompt: String,
     model: Model,
     effort: Effort,
-    on_complete: Option<String>,
     dependencies: Vec<String>,
 }
 
@@ -39,10 +38,6 @@ impl Step {
 
     pub fn effort(&self) -> Effort {
         self.effort
-    }
-
-    pub fn on_complete(&self) -> Option<&str> {
-        self.on_complete.as_deref()
     }
 
     pub fn dependencies(&self) -> &[String] {
@@ -105,12 +100,8 @@ pub enum Violation {
         step: StepRef,
         error: ParseEffortError,
     },
-    #[error("{step}: on_complete '{target}' does not match any step name")]
-    UnknownOnComplete { step: StepRef, target: String },
     #[error("{step}: dependency '{dependency}' does not match any step name")]
     UnknownDependency { step: StepRef, dependency: String },
-    #[error("on_complete links form a cycle: {}", cycle_path(.0))]
-    Cycle(Vec<String>),
     #[error("dependencies form a cycle: {}", cycle_path(.0))]
     DependencyCycle(Vec<String>),
 }
@@ -129,7 +120,6 @@ struct StepEntry {
     prompt: String,
     model: Option<String>,
     effort: Option<String>,
-    on_complete: Option<String>,
     #[serde(default)]
     dependencies: Vec<String>,
 }
@@ -237,14 +227,6 @@ fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
             });
             Effort::default()
         });
-        if let Some(target) = &entry.on_complete
-            && !first_by_name.contains_key(target.as_str())
-        {
-            violations.push(Violation::UnknownOnComplete {
-                step: step.clone(),
-                target: target.clone(),
-            });
-        }
         for dependency in &entry.dependencies {
             if !first_by_name.contains_key(dependency.as_str()) {
                 violations.push(Violation::UnknownDependency {
@@ -258,15 +240,9 @@ fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
             prompt: entry.prompt.clone(),
             model,
             effort,
-            on_complete: entry.on_complete.clone(),
             dependencies: entry.dependencies.clone(),
         });
     }
-    violations.extend(
-        find_cycles(entries, &first_by_name)
-            .into_iter()
-            .map(Violation::Cycle),
-    );
     violations.extend(
         find_dependency_cycles(entries, &first_by_name)
             .into_iter()
@@ -287,42 +263,6 @@ fn first_index_by_name(entries: &[StepEntry]) -> HashMap<&str, usize> {
         }
     }
     first_by_name
-}
-
-fn find_cycles(entries: &[StepEntry], first_by_name: &HashMap<&str, usize>) -> Vec<Vec<String>> {
-    let next: Vec<Option<usize>> = entries
-        .iter()
-        .map(|entry| {
-            entry
-                .on_complete
-                .as_deref()
-                .and_then(|target| first_by_name.get(target).copied())
-        })
-        .collect();
-    let mut visited = vec![false; entries.len()];
-    let mut cycles = Vec::new();
-    for start in 0..entries.len() {
-        let mut path = Vec::new();
-        let mut current = Some(start);
-        while let Some(index) = current
-            && !visited[index]
-        {
-            visited[index] = true;
-            path.push(index);
-            current = next[index];
-        }
-        if let Some(index) = current
-            && let Some(cycle_start) = path.iter().position(|&step| step == index)
-        {
-            cycles.push(
-                path[cycle_start..]
-                    .iter()
-                    .map(|&step| entries[step].name.clone())
-                    .collect(),
-            );
-        }
-    }
-    cycles
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -433,15 +373,12 @@ mod tests {
 
     use super::*;
 
-    type Links<'a> = &'a [(&'a str, Option<&'a str>)];
-
     const EXAMPLE: &str = r#"
 [[steps]]
 name = "greeting"
 prompt = "My name is {{ user_name }}. What is yours?"
 model = "claude-opus-4-6"
 effort = "xhigh"
-on_complete = "farewell"
 
 [[steps]]
 name = "farewell"
@@ -497,18 +434,8 @@ dependencies = ["write_prd", "setup_environment"]
         }
     }
 
-    fn step(name: &str, prompt: &str, on_complete: Option<&str>) -> String {
-        let on_complete = on_complete
-            .map(|target| format!("on_complete = \"{target}\"\n"))
-            .unwrap_or_default();
-        format!("[[steps]]\nname = \"{name}\"\nprompt = \"{prompt}\"\n{on_complete}\n")
-    }
-
-    fn steps(links: Links) -> String {
-        links
-            .iter()
-            .map(|&(name, on_complete)| step(name, "Hi", on_complete))
-            .collect()
+    fn step(name: &str, prompt: &str) -> String {
+        format!("[[steps]]\nname = \"{name}\"\nprompt = \"{prompt}\"\n\n")
     }
 
     fn with_dependencies(name: &str, dependencies: &[&str]) -> String {
@@ -551,13 +478,11 @@ dependencies = ["write_prd", "setup_environment"]
         );
         assert_eq!(greeting.model(), Model::ClaudeOpus4_6);
         assert_eq!(greeting.effort(), Effort::Xhigh);
-        assert_eq!(greeting.on_complete(), Some("farewell"));
         assert_eq!(greeting.dependencies(), [] as [String; 0]);
 
         let farewell = &workflow.steps()[1];
         assert_eq!(farewell.name(), "farewell");
         assert_eq!(farewell.prompt(), "OK, bye!");
-        assert_eq!(farewell.on_complete(), None);
     }
 
     #[test]
@@ -710,39 +635,22 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     #[test]
-    fn accepts_valid_link_shapes() {
-        let cases: [Links; 3] = [
-            &[("a", Some("c")), ("b", Some("c")), ("c", None)],
-            &[("a", Some("b")), ("b", Some("c")), ("c", None)],
-            &[("a", None), ("unreachable", None)],
-        ];
-
-        for links in cases {
-            let workflow = parse(&steps(links));
-
-            let names: Vec<&str> = workflow.steps().iter().map(Step::name).collect();
-            let expected: Vec<&str> = links.iter().map(|&(name, _)| name).collect();
-            assert_eq!(names, expected);
-        }
-    }
-
-    #[test]
     fn does_not_render_templates() {
-        let workflow = parse(&step("a", "Hi {{ anything }}", None));
+        let workflow = parse(&step("a", "Hi {{ anything }}"));
 
         assert_eq!(workflow.steps()[0].prompt(), "Hi {{ anything }}");
     }
 
     #[test]
     fn step_names_are_case_sensitive() {
-        let workflow = parse(&steps(&[("Greeting", None), ("greeting", None)]));
+        let workflow = parse(&[step("Greeting", "Hi"), step("greeting", "Hi")].concat());
 
         assert_eq!(workflow.steps().len(), 2);
     }
 
     #[test]
     fn rejects_duplicate_names() {
-        let violations = violations(&steps(&[("greeting", None), ("greeting", None)]));
+        let violations = violations(&[step("greeting", "Hi"), step("greeting", "Hi")].concat());
 
         assert_eq!(
             violations,
@@ -760,7 +668,7 @@ dependencies = ["write_prd", "setup_environment"]
     #[test]
     fn rejects_blank_names() {
         for name in ["", "   "] {
-            let violations = violations(&step(name, "Hi", None));
+            let violations = violations(&step(name, "Hi"));
 
             assert_eq!(violations, [Violation::BlankName(at(1, name))]);
             assert!(violations[0].to_string().contains("name"), "{name:?}");
@@ -815,7 +723,7 @@ dependencies = ["write_prd", "setup_environment"]
     #[test]
     fn rejects_blank_prompts() {
         for prompt in ["", "  \\n\\t "] {
-            let violations = violations(&step("a", prompt, None));
+            let violations = violations(&step("a", prompt));
 
             assert_eq!(violations, [Violation::BlankPrompt(at(1, "a"))]);
             assert!(violations[0].to_string().contains("step #1 'a'"));
@@ -824,7 +732,7 @@ dependencies = ["write_prd", "setup_environment"]
 
     #[test]
     fn rejects_invalid_template_syntax() {
-        let violations = violations(&step("a", "Hello {{ user_name", None));
+        let violations = violations(&step("a", "Hello {{ user_name"));
 
         assert_eq!(violations.len(), 1);
         assert!(
@@ -839,22 +747,11 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     #[test]
-    fn rejects_unknown_on_complete() {
-        for target in ["missing", ""] {
-            let violations = violations(&step("a", "Hi", Some(target)));
+    fn rejects_on_complete_as_unknown_field() {
+        let message =
+            parse_error("[[steps]]\nname = \"a\"\nprompt = \"Hi\"\non_complete = \"b\"\n");
 
-            assert_eq!(
-                violations,
-                [Violation::UnknownOnComplete {
-                    step: at(1, "a"),
-                    target: target.to_owned(),
-                }]
-            );
-        }
-        assert_eq!(
-            violations(&step("a", "Hi", Some("missing")))[0].to_string(),
-            "step #1 'a': on_complete 'missing' does not match any step name"
-        );
+        assert!(message.contains("on_complete"), "{message}");
     }
 
     #[test]
@@ -891,39 +788,6 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     #[test]
-    fn rejects_cycles_in_link_order() {
-        let cases: [(Links, &[&str], &str); 3] = [
-            (&[("a", Some("a"))], &["a"], "'a' -> 'a'"),
-            (
-                &[("a", Some("b")), ("b", Some("a"))],
-                &["a", "b"],
-                "'a' -> 'b' -> 'a'",
-            ),
-            (
-                &[
-                    ("x", Some("b")),
-                    ("a", Some("b")),
-                    ("b", Some("c")),
-                    ("c", Some("b")),
-                ],
-                &["b", "c"],
-                "'b' -> 'c' -> 'b'",
-            ),
-        ];
-
-        for (links, cycle, path) in cases {
-            let violations = violations(&steps(links));
-
-            let expected = cycle.iter().map(|&name| name.to_owned()).collect();
-            assert_eq!(violations, [Violation::Cycle(expected)]);
-            assert_eq!(
-                violations[0].to_string(),
-                format!("on_complete links form a cycle: {path}")
-            );
-        }
-    }
-
-    #[test]
     fn rejects_workflows_without_steps() {
         for source in ["", "# nothing here\n", "steps = []\n"] {
             let violations = violations(source);
@@ -957,7 +821,7 @@ dependencies = ["write_prd", "setup_environment"]
             ),
             (
                 "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\non_complete = [\"b\"]\n",
-                "invalid type",
+                "on_complete",
             ),
             (
                 "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = \"a\"\n",
@@ -992,10 +856,9 @@ dependencies = ["write_prd", "setup_environment"]
     #[test]
     fn reports_all_violations_together() {
         let source = [
-            step("greeting", "Hi", None),
-            step("greeting", "Hi again", None),
+            step("greeting", "Hi"),
+            step("greeting", "Hi again"),
             "[[steps]]\nname = \"work\"\nprompt = \"Do it\"\neffort = \"extreme\"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
-            step("done", "Bye", Some("missing")),
         ]
         .concat();
 
@@ -1014,10 +877,6 @@ dependencies = ["write_prd", "setup_environment"]
                     step: at(3, "work"),
                     dependency: "nowhere".to_owned(),
                 },
-                Violation::UnknownOnComplete {
-                    step: at(4, "done"),
-                    target: "missing".to_owned(),
-                },
             ]
         );
     }
@@ -1026,14 +885,14 @@ dependencies = ["write_prd", "setup_environment"]
     fn invalid_error_lists_one_violation_per_line() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("bad.toml");
-        fs::write(&path, steps(&[("a", Some("a")), ("a", None)])).unwrap();
+        fs::write(&path, [step("a", "Hi"), step("a", "Hi")].concat()).unwrap();
 
         let message = Workflow::load(&path).unwrap_err().to_string();
 
         assert_eq!(
             message,
             format!(
-                "workflow file '{}' is invalid:\n  step #2 'a': duplicate name 'a', already used by step #1\n  on_complete links form a cycle: 'a' -> 'a'",
+                "workflow file '{}' is invalid:\n  step #2 'a': duplicate name 'a', already used by step #1",
                 path.display()
             )
         );

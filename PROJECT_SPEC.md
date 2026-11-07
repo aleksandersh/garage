@@ -36,8 +36,7 @@ The program polls the storage for active tasks and runs them concurrently, oldes
   dependencies). The step prompt is rendered with the task metadata and executed by Claude in the
   project directory.
 - On success the step is added to the task's passed steps. When the target step passes, the task
-  moves to its `on_complete` step, or becomes `FINISHED` if there is none. On failure the task
-  becomes `DRAFT`.
+  becomes `FINISHED`. On failure the task becomes `DRAFT`.
 - If running a step crashes, the task becomes `DRAFT` and is not run again until the server
   restarts.
 - SIGINT or SIGTERM stop all running Claude processes. The tasks stay `ACTIVE`.
@@ -121,7 +120,6 @@ Step properties:
 - `prompt` (required)
 - `model` (opt, default `claude-opus-4-6`)
 - `effort` (opt, default `xhigh`)
-- `on_complete` (opt)
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
 
 ##### Template for prompts
