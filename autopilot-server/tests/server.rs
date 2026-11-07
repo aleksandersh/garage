@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 use autopilot_common::{NewTask, StorageConfig, TaskStatus, TaskUpdate};
 use serde_json::{Value, json};
 use support::{
-    Aps, ESC, EXAMPLE, Fixture, fails, is_running, sqlite_url, stderr, stdout, wait_until,
+    Aps, ESC, EXAMPLE, Fixture, fails, is_running, sqlite_url, stderr, stdout, strip_ansi,
+    strip_timestamps, wait_until,
 };
 use tempfile::TempDir;
 
@@ -527,7 +528,7 @@ async fn runs_dependencies_in_order_before_target_step() {
         .wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
     assert_eq!(
         f.prompts(),
         [
@@ -544,19 +545,20 @@ async fn runs_dependencies_in_order_before_target_step() {
     assert!(runs[0].contains("--model claude-haiku-5-5"), "{runs:?}");
     assert!(runs[1].contains("--model claude-opus-4-6"), "{runs:?}");
     assert!(
-        stderr.starts_with(concat!(
+        stripped.starts_with(concat!(
+            "server started\n",
             "task 1: running step 'create_worktree'\n",
             "task 1: success, now ACTIVE on target step 'write_code'\n",
             "task 1: running step 'checkout_branch'\n",
         )),
-        "{stderr}"
+        "{stripped}"
     );
     assert!(
-        stderr.ends_with(concat!(
+        stripped.ends_with(concat!(
             "task 1: running step 'write_code'\n",
             "task 1: success, now FINISHED on target step 'write_code'\n",
         )),
-        "{stderr}"
+        "{stripped}"
     );
 }
 
@@ -584,13 +586,13 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
         .wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
     assert!(
-        stderr.contains(concat!(
+        stripped.contains(concat!(
             "task 1: running step 'checkout_branch'\n",
             "task 1: exit code 3, now DRAFT on target step 'write_code'\n",
         )),
-        "{stderr}"
+        "{stripped}"
     );
     assert_eq!(
         f.prompts(),
@@ -683,16 +685,16 @@ async fn target_success_moves_to_on_complete_skipping_passed_dependencies() {
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
     assert_eq!(f.prompts(), ["Prepare", "Code", "Review"]);
     assert_eq!(finished.passed_steps, ["prepare", "code", "review"]);
     assert!(
-        stderr.contains(concat!(
+        stripped.contains(concat!(
             "task 1: running step 'code'\n",
             "task 1: success, now ACTIVE on target step 'review'\n",
             "task 1: running step 'review'\n",
         )),
-        "{stderr}"
+        "{stripped}"
     );
 }
 
@@ -1030,8 +1032,8 @@ async fn prints_claude_output_between_progress_lines() {
     let output = aps.stop().await;
     assert_eq!(stdout(&output), "out\n");
     assert_eq!(
-        stderr(&output),
-        "task 1: running step 'farewell'\ntask 1: claude output\nerr\ntask 1: success, now FINISHED on target step 'farewell'\n"
+        strip_timestamps(&stderr(&output)),
+        "server started\ntask 1: running step 'farewell'\ntask 1: claude output\nerr\ntask 1: success, now FINISHED on target step 'farewell'\n"
     );
 }
 
@@ -1517,4 +1519,86 @@ async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
     );
     assert!(!f.stub_has("started_c"));
     assert_eq!(f.get(queued.id).await, queued);
+}
+
+#[tokio::test]
+async fn every_log_line_starts_with_a_timestamp() {
+    let f = Fixture::new("echo err >&2").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let plain = strip_ansi(&stderr(&aps.stop().await));
+    for line in plain.lines() {
+        let is_server_log =
+            line.contains("task ") || line.contains("server started") || line.contains("Waiting");
+        if is_server_log {
+            assert!(line.starts_with("20"), "log line missing timestamp: {line}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn emits_start_message_before_checking_tasks() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let start_pos = stripped.find("server started").expect("no start message");
+    let task_pos = stripped.find("task ").expect("no task message");
+    assert!(
+        start_pos < task_pos,
+        "start message not before tasks:\n{stripped}"
+    );
+}
+
+#[tokio::test]
+async fn named_task_includes_name_in_log_lines() {
+    let f = Fixture::new("").await;
+    let task = f
+        .add_task(NewTask {
+            project_id: f.project_id,
+            name: Some("deploy-api".to_owned()),
+            target_step: Some("farewell".to_owned()),
+            status: Some(TaskStatus::Active),
+            ..NewTask::default()
+        })
+        .await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    let label = format!("task {} 'deploy-api'", task.id);
+    assert!(
+        stderr.contains(&format!("{label}: running step 'farewell'")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!("{label}: success, now FINISHED")),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn unnamed_task_shows_only_id_in_log_lines() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains(&format!("task {}: running step 'farewell'", task.id)),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains(&format!("task {} '", task.id)),
+        "unnamed task should not have a name in log lines: {stderr}"
+    );
 }

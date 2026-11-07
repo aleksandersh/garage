@@ -14,6 +14,7 @@ use autopilot_common::StorageConfig;
 use autopilot_storage::Storage;
 use autopilot_workflow::Workflow;
 use clap::{Parser, value_parser};
+use tracing::info;
 
 use crate::pool::Pool;
 use crate::server::Server;
@@ -50,7 +51,6 @@ struct Cli {
 async fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .without_time()
         .with_target(false)
         .with_level(false)
         .init();
@@ -73,6 +73,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
     let pool = Pool::new(cli.concurrency, Duration::from_secs(cli.interval));
     let result = match StopRequests::listen() {
         Ok(stop_requests) => {
+            info!("server started");
             pool.run(Arc::clone(&server), stop_requests).await;
             Ok(())
         }

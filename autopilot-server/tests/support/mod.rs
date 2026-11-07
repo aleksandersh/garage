@@ -299,3 +299,37 @@ pub fn fails(output: &Output, code: i32) -> String {
     assert_ne!(stderr, "");
     stderr
 }
+
+pub fn strip_ansi(text: &str) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            for ch in chars.by_ref() {
+                if ch.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
+pub fn strip_timestamps(text: &str) -> String {
+    let plain = strip_ansi(text);
+    let mut result: String = plain
+        .lines()
+        .map(|line| {
+            line.find("Z ")
+                .filter(|_| line.starts_with("20"))
+                .map_or(line, |pos| &line[pos + 2..])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if plain.ends_with('\n') {
+        result.push('\n');
+    }
+    result
+}

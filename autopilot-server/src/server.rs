@@ -24,6 +24,13 @@ const TASK_ID: &str = "autopilot_task_id";
 const PROJECT_ID: &str = "autopilot_project_id";
 const MAX_RETRIES: u32 = 5;
 
+fn task_label(id: i64, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("task {id} '{name}'"),
+        None => format!("task {id}"),
+    }
+}
+
 pub struct Server {
     workflow: Workflow,
     storage: Storage,
@@ -146,7 +153,7 @@ impl Server {
         })
     }
 
-    async fn execute(&self, task_id: i64, request: Request, mut shutdown: Shutdown) -> Outcome {
+    async fn execute(&self, label: &str, request: Request, mut shutdown: Shutdown) -> Outcome {
         let executor = Executor::new(request);
         let cancel = executor.cancel_handle();
         let mut execution = pin!(executor.run());
@@ -161,8 +168,8 @@ impl Server {
         };
         match result {
             Ok(output) => {
-                if let Err(err) = self.print_output(task_id, &output).await {
-                    error!("task {task_id}: failed to print claude output: {err}");
+                if let Err(err) = self.print_output(label, &output).await {
+                    error!("{label}: failed to print claude output: {err}");
                 }
                 if shutdown.is_cancelled() {
                     Outcome::Interrupted
@@ -174,12 +181,12 @@ impl Server {
         }
     }
 
-    async fn print_output(&self, task_id: i64, output: &Output) -> io::Result<()> {
+    async fn print_output(&self, label: &str, output: &Output) -> io::Result<()> {
         if output.stdout.is_empty() && output.stderr.is_empty() {
             return Ok(());
         }
         let _printing = self.output.lock().await;
-        info!("task {task_id}: claude output");
+        info!("{label}: claude output");
         let mut stdout = tokio::io::stdout();
         stdout.write_all(&output.stdout).await?;
         stdout.flush().await?;
@@ -195,6 +202,7 @@ impl Server {
         target: &StepSpec,
         outcome: &Outcome,
     ) {
+        let label = task_label(task.id, task.name.as_deref());
         let next = next_state(&task.passed_steps, &step.name, target, outcome);
         let update = TaskUpdate {
             id: task.id,
@@ -208,25 +216,20 @@ impl Server {
             match self.storage.transition_task(task, update.clone()).await {
                 Ok(Some(saved)) => {
                     info!(
-                        "task {}: {outcome}, now {} on target step '{}'",
-                        saved.id,
+                        "{label}: {outcome}, now {} on target step '{}'",
                         saved.status,
                         saved.target_step.as_deref().unwrap_or_default()
                     );
                     return;
                 }
                 Ok(None) => {
-                    warn!(
-                        "task {}: {outcome}, task changed during the run, discarding result",
-                        task.id
-                    );
+                    warn!("{label}: {outcome}, task changed during the run, discarding result");
                     return;
                 }
                 Err(err) => {
                     if attempt < MAX_RETRIES {
                         warn!(
-                            "task {}: {outcome}, failed to save (attempt {}/{}): {}",
-                            task.id,
+                            "{label}: {outcome}, failed to save (attempt {}/{}): {}",
                             attempt + 1,
                             MAX_RETRIES,
                             format_error(&err)
@@ -235,8 +238,7 @@ impl Server {
                         delay = (delay * 2).min(Duration::from_secs(5));
                     } else {
                         error!(
-                            "task {}: {outcome}, failed to update the task after {} attempts: {}",
-                            task.id,
+                            "{label}: {outcome}, failed to update the task after {} attempts: {}",
                             MAX_RETRIES + 1,
                             format_error(&err)
                         );
@@ -247,31 +249,40 @@ impl Server {
     }
 
     async fn draft_crashed(&self, id: i64) {
-        match self.draft_if_active(id).await {
-            Ok(Some(saved)) => info!(
-                "task {id}: crashed, now {} on target step '{}'",
-                saved.status,
-                saved.target_step.as_deref().unwrap_or_default()
-            ),
-            Ok(None) => warn!("task {id}: crashed, task changed during the run, leaving it as is"),
-            Err(err) => error!(
-                "task {id}: crashed, failed to update the task: {}",
-                format_error(&err)
-            ),
-        }
-    }
-
-    async fn draft_if_active(&self, id: i64) -> Result<Option<Task>, StorageError> {
-        let task = self.storage.get_task(id).await?;
+        let task = match self.storage.get_task(id).await {
+            Ok(task) => task,
+            Err(err) => {
+                error!(
+                    "task {id}: crashed, failed to read the task: {}",
+                    format_error(&err)
+                );
+                return;
+            }
+        };
+        let label = task_label(id, task.name.as_deref());
         if task.status != TaskStatus::Active {
-            return Ok(None);
+            warn!("{label}: crashed, task changed during the run, leaving it as is");
+            return;
         }
         let update = TaskUpdate {
             id,
             status: Some(TaskStatus::Draft),
             ..TaskUpdate::default()
         };
-        self.storage.transition_task(&task, update).await
+        match self.storage.transition_task(&task, update).await {
+            Ok(Some(saved)) => info!(
+                "{label}: crashed, now {} on target step '{}'",
+                saved.status,
+                saved.target_step.as_deref().unwrap_or_default()
+            ),
+            Ok(None) => {
+                warn!("{label}: crashed, task changed during the run, leaving it as is");
+            }
+            Err(err) => error!(
+                "{label}: crashed, failed to update the task: {}",
+                format_error(&err)
+            ),
+        }
     }
 }
 
@@ -297,9 +308,10 @@ impl Worker for Server {
             target,
             dir,
         } = job;
-        info!("task {}: running step '{}'", task.id, step.name);
+        let label = task_label(task.id, task.name.as_deref());
+        info!("{label}: running step '{}'", step.name);
         let outcome = match self.request(&task, &step, dir) {
-            Ok(request) => self.execute(task.id, request, shutdown).await,
+            Ok(request) => self.execute(&label, request, shutdown).await,
             Err(err) => Outcome::Failed(err),
         };
         self.save_with_retry(&task, &step, &target, &outcome).await;
