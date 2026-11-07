@@ -1,13 +1,14 @@
 use std::future;
 use std::io::{self, IsTerminal, Read};
-use std::mem;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::termios::{self, Termios};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const ESC: u8 = 0x1b;
 const DOUBLE_PRESS_WINDOW: Duration = Duration::from_millis(1500);
+const ESC_SETTLE: Duration = Duration::from_millis(50);
 const HINT: &str = "Press Esc twice to exit";
 
 pub struct Keyboard {
@@ -44,13 +45,15 @@ impl Keyboard {
             }
             eprintln!("{HINT}");
         }
-        future::pending().await
+        future::pending::<()>().await;
     }
 }
 
+#[allow(clippy::needless_pass_by_value)]
 fn read_presses(sender: UnboundedSender<Instant>) {
     let mut stdin = io::stdin().lock();
     let mut buffer = [0; 64];
+    let mut trailing_esc = false;
     loop {
         let read = match stdin.read(&mut buffer) {
             Ok(0) => return,
@@ -58,8 +61,25 @@ fn read_presses(sender: UnboundedSender<Instant>) {
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(_) => return,
         };
+        let chunk = &buffer[..read];
+        let mut count = esc_presses(chunk);
+        if trailing_esc {
+            trailing_esc = false;
+            if chunk.first().is_some_and(|&b| b != ESC) {
+                count = count.saturating_sub(1);
+            }
+        }
+        if chunk.last() == Some(&ESC) && count > 0 {
+            count -= 1;
+            trailing_esc = true;
+            let sender = sender.clone();
+            thread::spawn(move || {
+                thread::sleep(ESC_SETTLE);
+                let _ = sender.send(Instant::now());
+            });
+        }
         let pressed = Instant::now();
-        for _ in 0..esc_presses(&buffer[..read]) {
+        for _ in 0..count {
             if sender.send(pressed).is_err() {
                 return;
             }
@@ -95,7 +115,7 @@ impl DoublePress {
 }
 
 struct TerminalMode {
-    original: libc::termios,
+    original: Termios,
 }
 
 impl TerminalMode {
@@ -103,17 +123,13 @@ impl TerminalMode {
         if !in_foreground() {
             return None;
         }
-        let mut original: libc::termios = unsafe { mem::zeroed() };
-        if unsafe { libc::tcgetattr(libc::STDIN_FILENO, &mut original) } != 0 {
-            return None;
-        }
-        let mut keys = original;
-        keys.c_lflag &= !(libc::ICANON | libc::ECHO);
-        keys.c_cc[libc::VMIN] = 1;
-        keys.c_cc[libc::VTIME] = 0;
-        if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &keys) } != 0 {
-            return None;
-        }
+        let stdin = rustix::stdio::stdin();
+        let original = termios::tcgetattr(stdin).ok()?;
+        let mut keys = original.clone();
+        keys.local_modes &= !(termios::LocalModes::ICANON | termios::LocalModes::ECHO);
+        keys.special_codes[termios::SpecialCodeIndex::VMIN] = 1;
+        keys.special_codes[termios::SpecialCodeIndex::VTIME] = 0;
+        termios::tcsetattr(stdin, termios::OptionalActions::Now, &keys).ok()?;
         Some(TerminalMode { original })
     }
 }
@@ -121,15 +137,22 @@ impl TerminalMode {
 impl Drop for TerminalMode {
     fn drop(&mut self) {
         if in_foreground() {
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.original);
-            }
+            let _ = termios::tcsetattr(
+                rustix::stdio::stdin(),
+                termios::OptionalActions::Now,
+                &self.original,
+            );
         }
     }
 }
 
 fn in_foreground() -> bool {
-    unsafe { libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp() }
+    let stdin = rustix::stdio::stdin();
+    let Ok(fg) = termios::tcgetpgrp(stdin) else {
+        return false;
+    };
+    let current = rustix::process::getpgrp();
+    fg == current
 }
 
 #[cfg(test)]

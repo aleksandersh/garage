@@ -34,9 +34,10 @@ impl StorageConfig {
             config.url = url;
         }
         if let Some(value) = read_var(Self::MAX_CONNECTIONS_VAR)? {
-            config.max_connections = value
+            let max_connections: NonZeroU32 = value
                 .parse()
                 .map_err(|source| StorageConfigError::InvalidMaxConnections { value, source })?;
+            config.max_connections = max_connections;
         }
         Ok(config)
     }

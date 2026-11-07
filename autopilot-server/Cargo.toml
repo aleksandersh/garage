@@ -8,6 +8,9 @@ name = "aps"
 path = "src/main.rs"
 doc = false
 
+[lints]
+workspace = true
+
 [dependencies]
 autopilot-common.workspace = true
 autopilot-executor.workspace = true
@@ -15,11 +18,15 @@ autopilot-storage.workspace = true
 autopilot-workflow.workspace = true
 anyhow.workspace = true
 clap.workspace = true
-libc.workspace = true
 minijinja = { workspace = true, features = ["serde"] }
+rustix.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
 
 [dev-dependencies]
+chrono.workspace = true
+libc.workspace = true
 tempfile.workspace = true

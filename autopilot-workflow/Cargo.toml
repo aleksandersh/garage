@@ -3,6 +3,9 @@ name = "autopilot-workflow"
 version.workspace = true
 edition.workspace = true
 
+[lints]
+workspace = true
+
 [dependencies]
 autopilot-common.workspace = true
 anyhow.workspace = true

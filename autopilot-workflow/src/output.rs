@@ -11,7 +11,7 @@ pub struct WorkflowJson<'a> {
 impl<'a> From<&'a Workflow> for WorkflowJson<'a> {
     fn from(workflow: &'a Workflow) -> Self {
         WorkflowJson {
-            steps: workflow.steps.iter().map(StepJson::from).collect(),
+            steps: workflow.steps().iter().map(StepJson::from).collect(),
         }
     }
 }
@@ -29,12 +29,12 @@ pub struct StepJson<'a> {
 impl<'a> From<&'a Step> for StepJson<'a> {
     fn from(step: &'a Step) -> Self {
         StepJson {
-            name: &step.name,
-            prompt: &step.prompt,
-            model: step.model.as_str(),
-            effort: step.effort.as_str(),
-            on_complete: step.on_complete.as_deref(),
-            dependencies: &step.dependencies,
+            name: step.name(),
+            prompt: step.prompt(),
+            model: step.model().as_str(),
+            effort: step.effort().as_str(),
+            on_complete: step.on_complete(),
+            dependencies: step.dependencies(),
         }
     }
 }
@@ -54,26 +54,26 @@ mod tests {
 
     #[test]
     fn step_keys_are_ordered_and_missing_on_complete_is_null() {
-        let workflow = Workflow {
-            steps: vec![
-                Step {
-                    name: "greeting".to_owned(),
-                    prompt: "My name is {{ user_name }}. What is yours?".to_owned(),
-                    model: Model::ClaudeOpus4_6,
-                    effort: Effort::Xhigh,
-                    on_complete: Some("farewell".to_owned()),
-                    dependencies: Vec::new(),
-                },
-                Step {
-                    name: "farewell".to_owned(),
-                    prompt: "OK, bye!".to_owned(),
-                    model: Model::ClaudeHaiku5_5,
-                    effort: Effort::Low,
-                    on_complete: None,
-                    dependencies: vec!["greeting".to_owned()],
-                },
-            ],
-        };
+        let source = r#"
+[[steps]]
+name = "greeting"
+prompt = "My name is {{ user_name }}. What is yours?"
+model = "claude-opus-4-6"
+effort = "xhigh"
+on_complete = "farewell"
+
+[[steps]]
+name = "farewell"
+prompt = "OK, bye!"
+model = "claude-haiku-5-5"
+effort = "low"
+dependencies = ["greeting"]
+"#;
+        let workflow = Workflow::from_toml_str(source).unwrap();
+
+        assert_eq!(workflow.steps()[0].model(), Model::ClaudeOpus4_6);
+        assert_eq!(workflow.steps()[1].model(), Model::ClaudeHaiku5_5);
+        assert_eq!(workflow.steps()[1].effort(), Effort::Low);
 
         assert_eq!(
             serde_json::to_string(&WorkflowJson::from(&workflow)).unwrap(),

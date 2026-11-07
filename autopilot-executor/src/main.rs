@@ -8,7 +8,7 @@ use autopilot_common::{Effort, Model, WorktreeName};
 use autopilot_executor::{Executor, ExitStatus, Output, Request};
 use clap::Parser;
 use clap::builder::{NonEmptyStringValueParser, PossibleValuesParser, TypedValueParser};
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::signal::unix::{self, SignalKind};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -55,7 +55,8 @@ fn effort_parser() -> impl TypedValueParser<Value = Effort> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
-    match run(cli.into()).await {
+    let request: Request = cli.into();
+    match run(request).await {
         Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
@@ -65,8 +66,8 @@ async fn main() -> ExitCode {
 }
 
 async fn run(request: Request) -> anyhow::Result<ExitCode> {
-    let mut interrupts = signal(SignalKind::interrupt())?;
-    let mut terminations = signal(SignalKind::terminate())?;
+    let mut interrupts = unix::signal(SignalKind::interrupt())?;
+    let mut terminations = unix::signal(SignalKind::terminate())?;
     let executor = Executor::new(request);
     let cancel = executor.cancel_handle();
     let mut execution = pin!(executor.run());
@@ -92,7 +93,8 @@ fn print_output(output: &Output) -> io::Result<()> {
 
 fn exit_code(status: ExitStatus) -> ExitCode {
     match status {
-        ExitStatus::Code(code) => ExitCode::from(code as u8),
-        ExitStatus::Signal(signal) => ExitCode::from((128 + signal) as u8),
+        ExitStatus::Code(code) => ExitCode::from(u8::try_from(code).unwrap_or(u8::MAX)),
+        ExitStatus::Signal(signal) => ExitCode::from(u8::try_from(128 + signal).unwrap_or(u8::MAX)),
+        ExitStatus::Unknown => ExitCode::FAILURE,
     }
 }

@@ -1,4 +1,5 @@
 use std::str::FromStr;
+use std::time::Duration;
 
 use autopilot_common::{
     NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig, Task,
@@ -7,7 +8,9 @@ use autopilot_common::{
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::error::ErrorKind;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
+};
 
 const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS projects (
@@ -30,30 +33,42 @@ const SCHEMA: [&str; 3] = [
     "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
 ];
 
-const ADDED_COLUMNS: [(&str, &str, &str); 2] = [
-    (
-        "projects",
-        "directory",
-        "ALTER TABLE projects ADD COLUMN directory TEXT",
-    ),
-    (
-        "tasks",
-        "passed_steps",
-        "ALTER TABLE tasks ADD COLUMN passed_steps JSONB",
-    ),
+struct AddedColumn {
+    table: &'static str,
+    column: &'static str,
+    statement: &'static str,
+}
+
+const ADDED_COLUMNS: [AddedColumn; 2] = [
+    AddedColumn {
+        table: "projects",
+        column: "directory",
+        statement: "ALTER TABLE projects ADD COLUMN directory TEXT",
+    },
+    AddedColumn {
+        table: "tasks",
+        column: "passed_steps",
+        statement: "ALTER TABLE tasks ADD COLUMN passed_steps JSONB",
+    },
 ];
 
-const RENAMED_COLUMNS: [(&str, &str, &str); 2] = [
-    (
-        "tasks",
-        "stage",
-        "ALTER TABLE tasks RENAME COLUMN stage TO step",
-    ),
-    (
-        "tasks",
-        "step",
-        "ALTER TABLE tasks RENAME COLUMN step TO target_step",
-    ),
+struct RenamedColumn {
+    table: &'static str,
+    old_column: &'static str,
+    statement: &'static str,
+}
+
+const RENAMED_COLUMNS: [RenamedColumn; 2] = [
+    RenamedColumn {
+        table: "tasks",
+        old_column: "stage",
+        statement: "ALTER TABLE tasks RENAME COLUMN stage TO step",
+    },
+    RenamedColumn {
+        table: "tasks",
+        old_column: "step",
+        statement: "ALTER TABLE tasks RENAME COLUMN step TO target_step",
+    },
 ];
 
 macro_rules! project_columns {
@@ -81,20 +96,29 @@ pub enum StorageError {
     TaskNotFound(i64),
     #[error("project {0} not found")]
     ProjectNotFound(i64),
-    #[error("stored task has an invalid status")]
-    InvalidStatus(#[from] ParseTaskStatusError),
+    #[error("stored task {id} has an invalid status")]
+    InvalidStatus {
+        id: i64,
+        #[source]
+        source: ParseTaskStatusError,
+    },
     #[error("metadata of task {0} is not a JSON object")]
     MetadataNotObject(i64),
     #[error("stored passed steps of task {0} are not a JSON array of strings")]
     InvalidPassedSteps(i64),
-    #[error("stored task metadata is not valid JSON")]
-    InvalidMetadata(#[from] serde_json::Error),
+    #[error("stored metadata of task {id} is not valid JSON")]
+    InvalidMetadata {
+        id: i64,
+        #[source]
+        source: serde_json::Error,
+    },
     #[error("stored timestamp {0} is out of range")]
     InvalidTimestamp(i64),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
 }
 
+#[derive(Debug)]
 pub struct Storage {
     pool: SqlitePool,
 }
@@ -109,7 +133,9 @@ impl Storage {
         let options = SqliteConnectOptions::from_str(&config.url)
             .map_err(open_error)?
             .create_if_missing(true)
-            .foreign_keys(true);
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .busy_timeout(Duration::from_secs(30));
         let pool = SqlitePoolOptions::new()
             .max_connections(config.max_connections.get())
             .connect_with(options)
@@ -123,19 +149,30 @@ impl Storage {
 
     async fn create_schema(&self) -> Result<(), sqlx::Error> {
         let mut tx = self.pool.begin().await?;
-        for statement in SCHEMA {
-            sqlx::query(statement).execute(&mut *tx).await?;
-        }
-        for (table, column, add_column) in ADDED_COLUMNS {
-            if !column_exists(&mut tx, table, column).await? {
-                sqlx::query(add_column).execute(&mut *tx).await?;
+
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&mut *tx)
+            .await?;
+
+        if version < 1 {
+            for statement in SCHEMA {
+                sqlx::query(statement).execute(&mut *tx).await?;
             }
-        }
-        for (table, old_column, rename_column) in RENAMED_COLUMNS {
-            if column_exists(&mut tx, table, old_column).await? {
-                sqlx::query(rename_column).execute(&mut *tx).await?;
+            for col in &ADDED_COLUMNS {
+                if !column_exists(&mut tx, col.table, col.column).await? {
+                    sqlx::query(col.statement).execute(&mut *tx).await?;
+                }
             }
+            for col in &RENAMED_COLUMNS {
+                if column_exists(&mut tx, col.table, col.old_column).await? {
+                    sqlx::query(col.statement).execute(&mut *tx).await?;
+                }
+            }
+            sqlx::query("PRAGMA user_version = 1")
+                .execute(&mut *tx)
+                .await?;
         }
+
         tx.commit().await
     }
 
@@ -171,6 +208,13 @@ impl Storage {
         .await?;
 
         rows.into_iter().map(Project::try_from).collect()
+    }
+
+    pub async fn get_project(&self, id: i64) -> Result<Project, StorageError> {
+        self.get_projects(ProjectFilter { id: Some(id) })
+            .await?
+            .pop()
+            .ok_or(StorageError::ProjectNotFound(id))
     }
 
     pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
@@ -213,10 +257,18 @@ impl Storage {
         .fetch_all(&self.pool)
         .await?;
 
-        rows.into_iter().map(Task::try_from).collect()
+        let mut tasks = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id = row.id;
+            match Task::try_from(row) {
+                Ok(task) => tasks.push(task),
+                Err(err) => tracing::warn!(task_id = id, "{err}"),
+            }
+        }
+        Ok(tasks)
     }
 
-    async fn get_task(&self, id: i64) -> Result<Task, StorageError> {
+    pub async fn get_task(&self, id: i64) -> Result<Task, StorageError> {
         let filter = TaskFilter {
             id: Some(id),
             ..TaskFilter::default()
@@ -269,6 +321,43 @@ impl Storage {
         row.ok_or(StorageError::TaskNotFound(id))?.try_into()
     }
 
+    pub async fn transition_task(
+        &self,
+        expected: &Task,
+        update: TaskUpdate,
+    ) -> Result<Option<Task>, StorageError> {
+        let id = expected.id;
+        let row: Option<TaskRow> = sqlx::query_as(concat!(
+            "UPDATE tasks SET
+                status = COALESCE(?1, status),
+                target_step = COALESCE(?2, target_step),
+                passed_steps = COALESCE(jsonb(?3), passed_steps),
+                updated_at = ?4
+             WHERE id = ?5
+               AND status = ?6
+               AND target_step IS ?7
+               AND json(passed_steps) = ?8
+             RETURNING ",
+            task_columns!()
+        ))
+        .bind(update.status.map(TaskStatus::as_str))
+        .bind(update.target_step)
+        .bind(
+            update
+                .passed_steps
+                .map(|passed_steps| Value::from(passed_steps).to_string()),
+        )
+        .bind(now())
+        .bind(id)
+        .bind(expected.status.as_str())
+        .bind(expected.target_step.as_deref())
+        .bind(Value::from(expected.passed_steps.clone()).to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.map(Task::try_from).transpose()
+    }
+
     pub async fn set_task_property(&self, property: TaskProperty) -> Result<Task, StorageError> {
         let id = property.task_id;
         let path = format!("$.{}", Value::String(property.key));
@@ -292,13 +381,19 @@ impl Storage {
         .fetch_optional(&self.pool)
         .await?;
 
-        match row {
-            Some(row) => row.try_into(),
-            None => {
-                self.get_task(id).await?;
-                Err(StorageError::MetadataNotObject(id))
-            }
+        if let Some(row) = row {
+            row.try_into()
+        } else {
+            self.get_task(id).await?;
+            Err(StorageError::MetadataNotObject(id))
         }
+    }
+
+    pub async fn schema_version(&self) -> Result<i64, StorageError> {
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(version)
     }
 }
 
@@ -331,6 +426,12 @@ fn now() -> i64 {
 
 fn timestamp(seconds: i64) -> Result<DateTime<Utc>, StorageError> {
     DateTime::from_timestamp(seconds, 0).ok_or(StorageError::InvalidTimestamp(seconds))
+}
+
+fn parse_passed_steps(raw: Option<&str>, task_id: i64) -> Result<Vec<String>, StorageError> {
+    raw.map(|s| serde_json::from_str(s).map_err(|_| StorageError::InvalidPassedSteps(task_id)))
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 #[derive(sqlx::FromRow)]
@@ -371,24 +472,27 @@ impl TryFrom<TaskRow> for Task {
     type Error = StorageError;
 
     fn try_from(row: TaskRow) -> Result<Self, Self::Error> {
+        let id = row.id;
+        let status: TaskStatus = row
+            .status
+            .parse()
+            .map_err(|source| StorageError::InvalidStatus { id, source })?;
+        let passed_steps = parse_passed_steps(row.passed_steps.as_deref(), id)?;
+        let metadata: Option<Value> = row
+            .metadata
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|source| StorageError::InvalidMetadata { id, source })?;
+
         Ok(Task {
-            id: row.id,
+            id,
             project_id: row.project_id,
             name: row.name,
-            status: row.status.parse()?,
+            status,
             target_step: row.target_step,
-            passed_steps: row
-                .passed_steps
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()
-                .map_err(|_| StorageError::InvalidPassedSteps(row.id))?
-                .unwrap_or_default(),
-            metadata: row
-                .metadata
-                .as_deref()
-                .map(serde_json::from_str)
-                .transpose()?,
+            passed_steps,
+            metadata,
             created_at: timestamp(row.created_at)?,
             updated_at: timestamp(row.updated_at)?,
         })

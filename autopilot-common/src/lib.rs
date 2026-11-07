@@ -1,11 +1,13 @@
-pub mod effort;
-pub mod model;
-pub mod project;
-pub mod storage_config;
-pub mod task;
-pub mod worktree_name;
+mod effort;
+mod error;
+mod model;
+mod project;
+mod storage_config;
+mod task;
+mod worktree_name;
 
 pub use effort::{Effort, ParseEffortError};
+pub use error::format_error;
 pub use model::{Model, ParseModelError};
 pub use project::{NewProject, Project, ProjectFilter};
 pub use storage_config::{StorageConfig, StorageConfigError};

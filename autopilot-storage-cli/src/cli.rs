@@ -87,14 +87,25 @@ pub struct UpdateTaskArgs {
     pub target_step: Option<String>,
     #[arg(
         long = "passed_steps",
-        value_parser = step_names,
+        value_parser = StepNames::from_str,
         help = "New passed steps of the task as a JSON array of step names, replaces the old ones"
     )]
-    pub passed_steps: Option<::std::vec::Vec<String>>,
+    pub passed_steps: Option<StepNames>,
     #[arg(long, value_parser = status_parser(), help = "New status of the task")]
     pub status: Option<TaskStatus>,
     #[arg(long, value_parser = Value::from_str, help = "New task metadata as JSON, replaces the old one")]
     pub metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StepNames(Vec<String>);
+
+impl FromStr for StepNames {
+    type Err = serde_json::Error;
+
+    fn from_str(json: &str) -> Result<Self, Self::Err> {
+        serde_json::from_str(json).map(StepNames)
+    }
 }
 
 #[derive(Debug, Args)]
@@ -110,10 +121,6 @@ pub struct AddTaskPropertyArgs {
 fn status_parser() -> impl TypedValueParser<Value = TaskStatus> {
     PossibleValuesParser::new(TaskStatus::ALL.map(TaskStatus::as_str))
         .try_map(|status| status.parse::<TaskStatus>())
-}
-
-fn step_names(json: &str) -> serde_json::Result<Vec<String>> {
-    serde_json::from_str(json)
 }
 
 fn canonical_directory(path: &str) -> io::Result<String> {
@@ -155,7 +162,7 @@ impl From<UpdateTaskArgs> for TaskUpdate {
             project_id: args.project_id,
             name: args.name,
             target_step: args.target_step,
-            passed_steps: args.passed_steps,
+            passed_steps: args.passed_steps.map(|s| s.0),
             status: args.status,
             metadata: args.metadata,
         }

@@ -48,11 +48,24 @@ impl FromStr for TaskStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid task status '{0}': expected one of DRAFT, ACTIVE, FINISHED, CANCELLED")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseTaskStatusError(pub String);
 
-#[derive(Debug, Clone, PartialEq)]
+impl fmt::Display for ParseTaskStatusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let allowed: Vec<&str> = TaskStatus::ALL.iter().map(|s| s.as_str()).collect();
+        write!(
+            f,
+            "invalid task status '{}': expected one of {}",
+            self.0,
+            allowed.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ParseTaskStatusError {}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
     pub id: i64,
     pub project_id: i64,
@@ -65,7 +78,7 @@ pub struct Task {
     pub updated_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewTask {
     pub project_id: i64,
     pub name: Option<String>,
@@ -74,7 +87,7 @@ pub struct NewTask {
     pub metadata: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TaskUpdate {
     pub id: i64,
     pub project_id: Option<i64>,
@@ -96,7 +109,7 @@ impl TaskUpdate {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProperty {
     pub task_id: i64,
     pub key: String,

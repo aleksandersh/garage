@@ -53,10 +53,14 @@ const WRITE_PRD: &str = "/prd prd/feat-x.md";
 const SETUP_ENVIRONMENT: &str = "run init.sh script to set up environment.";
 const WRITE_CODE: &str = "Implement prd/feat-x.md PRD.";
 
+const DEFAULT_ARGS: &str = "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto";
+
+#[allow(clippy::unnecessary_wraps)]
 fn alex() -> Option<Value> {
     Some(json!({"user_name": "Alex"}))
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn feature() -> Option<Value> {
     Some(json!({"feature_name": "feat-x", "prd_file": "prd/feat-x.md"}))
 }
@@ -265,13 +269,8 @@ async fn runs_task_through_every_step_until_finished() {
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     aps.stop().await;
-    assert_eq!(
-        f.runs(),
-        [
-            format!("-p {GREETING} --model claude-opus-4-6 --effort xhigh --permission-mode auto"),
-            format!("-p {FAREWELL} --model claude-opus-4-6 --effort xhigh --permission-mode auto"),
-        ]
-    );
+    assert_eq!(f.runs(), [DEFAULT_ARGS, DEFAULT_ARGS]);
+    assert_eq!(f.prompts(), [GREETING, FAREWELL]);
     assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
     assert_eq!(finished.name, task.name);
     assert_eq!(finished.project_id, task.project_id);
@@ -292,8 +291,9 @@ async fn passes_model_and_effort_of_step() {
     aps.stop().await;
     assert_eq!(
         f.runs(),
-        ["-p Review it --model claude-sonnet-5-5 --effort low --permission-mode auto"]
+        ["-p --model claude-sonnet-5-5 --effort low --permission-mode auto"]
     );
+    assert_eq!(f.prompts(), ["Review it"]);
 }
 
 #[tokio::test]
@@ -310,17 +310,9 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     aps.stop().await;
-    assert_eq!(
-        f.runs(),
-        [
-            format!(
-                "-p {GREETING} --model claude-fable-5-1 --effort medium --permission-mode auto"
-            ),
-            format!(
-                "-p {FAREWELL} --model claude-fable-5-1 --effort medium --permission-mode auto"
-            ),
-        ]
-    );
+    let fable_medium = "-p --model claude-fable-5-1 --effort medium --permission-mode auto";
+    assert_eq!(f.runs(), [fable_medium, fable_medium]);
+    assert_eq!(f.prompts(), [GREETING, FAREWELL]);
     assert_eq!(finished.metadata, task.metadata);
 }
 
@@ -351,11 +343,15 @@ async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
     assert_eq!(
         f.runs(),
         [
-            "-p Write PRD --model claude-opus-4-6 --effort low --permission-mode auto",
-            "-p Write code --model claude-opus-5-5 --effort high --permission-mode auto",
-            "-p Write PRD --model claude-fable-5-1 --effort xhigh --permission-mode auto",
-            "-p Write code --model claude-sonnet-5-5 --effort high --permission-mode auto",
+            "-p --model claude-opus-4-6 --effort low --permission-mode auto",
+            "-p --model claude-opus-5-5 --effort high --permission-mode auto",
+            "-p --model claude-fable-5-1 --effort xhigh --permission-mode auto",
+            "-p --model claude-sonnet-5-5 --effort high --permission-mode auto",
         ]
+    );
+    assert_eq!(
+        f.prompts(),
+        ["Write PRD", "Write code", "Write PRD", "Write code"]
     );
 }
 
@@ -429,8 +425,9 @@ async fn override_keys_are_not_template_variables() {
     );
     assert_eq!(
         f.runs(),
-        ["-p Hello Alice --model claude-fable-5-1 --effort xhigh --permission-mode auto"]
+        ["-p --model claude-fable-5-1 --effort xhigh --permission-mode auto"]
     );
+    assert_eq!(f.prompts(), ["Hello Alice"]);
 }
 
 #[tokio::test]
@@ -456,15 +453,12 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
     assert_eq!(
         f.runs(),
         [
-            format!(
-                "-p {GREETING} --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x"
-            ),
-            format!(
-                "-p {FAREWELL} --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x"
-            ),
-            format!("-p {FAREWELL} --model claude-opus-4-6 --effort xhigh --permission-mode auto"),
+            "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x",
+            "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x",
+            DEFAULT_ARGS,
         ]
     );
+    assert_eq!(f.prompts(), [GREETING, FAREWELL, FAREWELL]);
     assert_eq!(f.cwds(), [f.work_dir(), f.work_dir(), f.work_dir()]);
     assert_eq!(finished.metadata, worktree.metadata);
 }
@@ -494,7 +488,11 @@ async fn invalid_git_worktree_drafts_task_without_starting_claude() {
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
         assert_eq!(drafted.metadata, task.metadata);
-        assert!(drafted.passed_steps.is_empty());
+        assert!(
+            drafted.passed_steps.is_empty(),
+            "{:?}",
+            drafted.passed_steps
+        );
     }
 
     let stderr = stderr(&aps.stop().await);
@@ -561,7 +559,7 @@ async fn runs_dependencies_in_order_before_target_step() {
 #[tokio::test]
 async fn failed_dependency_drafts_task_keeping_passed_steps() {
     let f = Fixture::new(&format!(
-        r#"if [ "$2" = "{CHECKOUT_BRANCH}" ] && [ ! -e "$dir/failed" ]; then touch "$dir/failed"; exit 3; fi"#
+        r#"if [ "$prompt" = "{CHECKOUT_BRANCH}" ] && [ ! -e "$dir/failed" ]; then touch "$dir/failed"; exit 3; fi"#
     ))
     .await;
     f.workflow(PIPELINE);
@@ -1051,7 +1049,7 @@ async fn exits_at_once_on_signal_when_idle() {
 }
 
 #[tokio::test]
-async fn interrupt_stops_running_claude_and_drafts_task() {
+async fn interrupt_stops_running_claude_and_keeps_task_active() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
@@ -1064,21 +1062,22 @@ async fn interrupt_stops_running_claude_and_drafts_task() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task 1: signal 2, now DRAFT on target step 'greeting'"),
+        stderr.contains("task 1: interrupted, now ACTIVE on target step 'greeting'"),
         "{stderr}"
     );
-    let drafted = f.get(running.id).await;
+    let kept = f.get(running.id).await;
     assert_eq!(
-        (drafted.status, drafted.target_step.as_deref()),
-        (TaskStatus::Draft, Some("greeting"))
+        (kept.status, kept.target_step.as_deref()),
+        (TaskStatus::Active, Some("greeting"))
     );
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
     assert_eq!(f.get(next.id).await, next);
     assert_eq!(f.prompts(), [GREETING]);
     assert!(!is_running(f.stub_pid()));
 }
 
 #[tokio::test]
-async fn claude_handling_termination_completes_step() {
+async fn claude_handling_termination_keeps_task_active() {
     let f = Fixture::new(r#"trap 'exit 0' TERM; touch "$dir/ready"; while :; do sleep 0.1; done"#)
         .await;
     let running = f.task(Some("greeting"), alex()).await;
@@ -1090,11 +1089,12 @@ async fn claude_handling_termination_completes_step() {
     let output = aps.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let moved = f.get(running.id).await;
+    let kept = f.get(running.id).await;
     assert_eq!(
-        (moved.status, moved.target_step.as_deref()),
-        (TaskStatus::Active, Some("farewell"))
+        (kept.status, kept.target_step.as_deref()),
+        (TaskStatus::Active, Some("greeting"))
     );
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
     assert_eq!(f.get(next.id).await, next);
     assert_eq!(f.prompts(), [GREETING]);
     assert!(!is_running(f.stub_pid()));
@@ -1132,12 +1132,16 @@ async fn double_esc_exits_at_once_when_idle() {
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(pressed.elapsed() < Duration::from_secs(1));
-    assert_eq!(
-        stderr(&output),
-        format!(
-            "task 1: running step 'farewell'\ntask 1: success, now FINISHED on target step 'farewell'\n{HINT}\n"
-        )
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: running step 'farewell'"),
+        "{stderr}"
     );
+    assert!(
+        stderr.contains("task 1: success, now FINISHED on target step 'farewell'"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(HINT), "{stderr}");
 }
 
 #[tokio::test]
@@ -1156,17 +1160,23 @@ async fn double_esc_waits_for_running_task_then_exits() {
     let output = aps.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert_eq!(
-        stderr(&output),
-        format!(
-            "task 1: running step 'greeting'\n{HINT}\n{WAITING}\ntask 1: success, now ACTIVE on target step 'farewell'\n"
-        )
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: running step 'greeting'"),
+        "{stderr}"
     );
-    let moved = f.get(running.id).await;
-    assert_eq!(
-        (moved.status, moved.target_step.as_deref()),
-        (TaskStatus::Active, Some("farewell"))
+    assert!(stderr.contains(HINT), "{stderr}");
+    assert!(stderr.contains(WAITING), "{stderr}");
+    assert!(
+        stderr.contains("task 1: interrupted, now ACTIVE on target step 'greeting'"),
+        "{stderr}"
     );
+    let kept = f.get(running.id).await;
+    assert_eq!(
+        (kept.status, kept.target_step.as_deref()),
+        (TaskStatus::Active, Some("greeting"))
+    );
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
     assert_eq!(f.get(next.id).await, next);
     assert_eq!(f.prompts(), [GREETING]);
     assert!(!is_running(f.stub_pid()));
@@ -1189,14 +1199,15 @@ async fn signal_while_waiting_for_running_task_still_stops_claude() {
     let stderr = stderr(&output);
     assert!(stderr.contains(WAITING), "{stderr}");
     assert!(
-        stderr.contains("task 1: signal 2, now DRAFT on target step 'greeting'"),
+        stderr.contains("task 1: interrupted, now ACTIVE on target step 'greeting'"),
         "{stderr}"
     );
-    let drafted = f.get(running.id).await;
+    let kept = f.get(running.id).await;
     assert_eq!(
-        (drafted.status, drafted.target_step.as_deref()),
-        (TaskStatus::Draft, Some("greeting"))
+        (kept.status, kept.target_step.as_deref()),
+        (TaskStatus::Active, Some("greeting"))
     );
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
     assert!(!is_running(f.stub_pid()));
 }
 
@@ -1230,4 +1241,78 @@ async fn escape_sequences_are_not_esc_presses() {
     assert!(aps.is_running());
     let stderr = stderr(&aps.stop().await);
     assert!(!stderr.contains(HINT), "{stderr}");
+}
+
+#[tokio::test]
+async fn cancelled_task_during_run_is_not_overwritten() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Cancelled),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.write("bin/release", "");
+
+    let output = aps.stop().await;
+
+    let cancelled = f.get(task.id).await;
+    assert_eq!(cancelled.status, TaskStatus::Cancelled);
+    assert!(
+        cancelled.passed_steps.is_empty(),
+        "{:?}",
+        cancelled.passed_steps
+    );
+    let stderr = stderr(&output);
+    assert!(stderr.contains("task changed during the run"), "{stderr}");
+}
+
+#[tokio::test]
+async fn undecodable_task_row_does_not_block_other_tasks() {
+    let f = Fixture::new("").await;
+    let db_path = f.path("autopilot.db");
+    let sql = format!(
+        "INSERT INTO tasks (project_id, name, status, target_step, passed_steps, metadata, created_at, updated_at) \
+         VALUES ({}, 'bad', 'ACTIVE', 'greeting', '\"not-an-array\"', NULL, 0, 0)",
+        f.project_id
+    );
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg(&sql)
+        .output()
+        .unwrap();
+    let good = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(good.id, TaskStatus::Finished, "farewell").await;
+    aps.stop().await;
+
+    assert_eq!(f.prompts(), [FAREWELL]);
+}
+
+#[tokio::test]
+async fn large_prompt_is_passed_via_stdin() {
+    let f = Fixture::new("").await;
+    let big_value = "x".repeat(256 * 1024);
+    let metadata = json!({"user_name": big_value});
+    f.workflow("[[steps]]\nname = \"greeting\"\nprompt = \"{{ user_name }}\"\n");
+    let task = f.task(Some("greeting"), Some(metadata)).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "greeting").await;
+    aps.stop().await;
+
+    let prompts = f.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].len() >= 256 * 1024,
+        "prompt length {} is too small",
+        prompts[0].len()
+    );
 }

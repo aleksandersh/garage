@@ -58,7 +58,7 @@ pub fn fails(output: &Output, code: i32) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(code), "{stderr}");
-    assert!(stdout.is_empty(), "{stdout}");
-    assert!(!stderr.is_empty());
+    assert_eq!(stdout, "", "{stdout}");
+    assert_ne!(stderr, "");
     stderr
 }

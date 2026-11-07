@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 
 use autopilot_common::{Effort, Model, WorktreeName};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use rustix::process::{Pid, Signal, kill_process};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
@@ -34,7 +35,8 @@ impl Request {
     }
 
     fn claude_args(&self) -> Vec<&str> {
-        let mut options = vec![
+        let mut args = vec![
+            "-p",
             "--model",
             self.model.as_str(),
             "--effort",
@@ -43,15 +45,7 @@ impl Request {
             PERMISSION_MODE,
         ];
         if let Some(worktree) = &self.worktree {
-            options.extend(["-w", worktree.as_str()]);
-        }
-        let mut args = vec!["-p"];
-        if self.prompt.starts_with('-') {
-            args.extend(options);
-            args.extend(["--", &self.prompt]);
-        } else {
-            args.push(&self.prompt);
-            args.extend(options);
+            args.extend(["-w", worktree.as_str()]);
         }
         args
     }
@@ -61,13 +55,17 @@ impl Request {
 pub enum ExitStatus {
     Code(i32),
     Signal(i32),
+    Unknown,
 }
 
 impl From<process::ExitStatus> for ExitStatus {
     fn from(status: process::ExitStatus) -> Self {
         match status.signal() {
             Some(signal) => ExitStatus::Signal(signal),
-            None => ExitStatus::Code(status.code().unwrap_or_default()),
+            None => match status.code() {
+                Some(code) => ExitStatus::Code(code),
+                None => ExitStatus::Unknown,
+            },
         }
     }
 }
@@ -106,10 +104,14 @@ pub enum CancelSignal {
 }
 
 impl CancelSignal {
-    fn number(self) -> libc::c_int {
+    pub fn number(self) -> i32 {
+        self.to_signal().as_raw()
+    }
+
+    fn to_signal(self) -> Signal {
         match self {
-            CancelSignal::Interrupt => libc::SIGINT,
-            CancelSignal::Terminate => libc::SIGTERM,
+            CancelSignal::Interrupt => Signal::INT,
+            CancelSignal::Terminate => Signal::TERM,
         }
     }
 }
@@ -170,7 +172,7 @@ impl Executor {
         while self.signals.try_recv().is_ok() {}
         let mut child = command
             .args(self.request.claude_args())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -179,6 +181,13 @@ impl Executor {
                 program: self.program.to_string_lossy().into_owned(),
                 source,
             })?;
+        let stdin = child.stdin.take();
+        let prompt = self.request.prompt.clone();
+        tokio::spawn(async move {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(prompt.as_bytes()).await;
+            }
+        });
         let (stdout, stderr, status) = tokio::try_join!(
             read_to_end(child.stdout.take()),
             read_to_end(child.stderr.take()),
@@ -225,11 +234,14 @@ async fn wait(
 }
 
 fn send_signal(child: &Child, signal: CancelSignal) {
-    if let Some(pid) = child.id() {
-        unsafe {
-            libc::kill(pid as libc::pid_t, signal.number());
-        }
-    }
+    let Some(raw_pid) = child.id() else { return };
+    let Ok(raw_pid) = i32::try_from(raw_pid) else {
+        return;
+    };
+    let Some(pid) = Pid::from_raw(raw_pid) else {
+        return;
+    };
+    let _ = kill_process(pid, signal.to_signal());
 }
 
 #[cfg(test)]
@@ -281,10 +293,11 @@ mod tests {
         panic!("{} did not appear", path.display());
     }
 
+    #[allow(unsafe_code)]
     fn disposition(signal: libc::c_int) -> libc::sighandler_t {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         assert_eq!(
-            unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) },
+            unsafe { libc::sigaction(signal, std::ptr::null(), &raw mut action) },
             0
         );
         action.sa_sigaction
@@ -350,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn passes_prompt_model_effort_and_auto_permission_mode_to_claude() {
+    async fn passes_model_effort_and_auto_permission_mode_to_claude() {
         let stub = Stub::new(r#"printf '%s\n' "$@""#);
 
         let defaults = stub.run(Request::new("hi")).await.unwrap();
@@ -365,44 +378,47 @@ mod tests {
 
         assert_eq!(
             defaults.stdout,
-            b"-p\nhi\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n"
+            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n"
         );
         assert_eq!(
             explicit.stdout,
-            b"-p\nhi\n--model\nclaude-sonnet-5-5\n--effort\nlow\n--permission-mode\nauto\n"
+            b"-p\n--model\nclaude-sonnet-5-5\n--effort\nlow\n--permission-mode\nauto\n"
         );
     }
 
     #[tokio::test]
-    async fn passes_prompt_starting_with_dash_after_separator() {
-        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+    async fn passes_prompt_on_stdin() {
+        let stub = Stub::new("cat");
+
+        let output = stub.run(Request::new("hello world")).await.unwrap();
+
+        assert_eq!(output.stdout, b"hello world");
+    }
+
+    #[tokio::test]
+    async fn passes_prompt_starting_with_dash_on_stdin() {
+        let stub = Stub::new("cat");
 
         let output = stub.run(Request::new("--help")).await.unwrap();
 
-        assert_eq!(
-            output.stdout,
-            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n--\n--help\n"
-        );
+        assert_eq!(output.stdout, b"--help");
     }
 
     #[tokio::test]
-    async fn passes_worktree_to_claude_before_prompt_separator() {
+    async fn passes_worktree_to_claude() {
         let stub = Stub::new(r#"printf '%s\n' "$@""#);
-        let worktree = |prompt| Request {
-            worktree: Some("feat-x".parse().unwrap()),
-            ..Request::new(prompt)
-        };
 
-        let plain = stub.run(worktree("hi")).await.unwrap();
-        let dashed = stub.run(worktree("--help")).await.unwrap();
+        let output = stub
+            .run(Request {
+                worktree: Some("feat-x".parse().unwrap()),
+                ..Request::new("hi")
+            })
+            .await
+            .unwrap();
 
         assert_eq!(
-            plain.stdout,
-            b"-p\nhi\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n"
-        );
-        assert_eq!(
-            dashed.stdout,
-            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n--\n--help\n"
+            output.stdout,
+            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n"
         );
     }
 

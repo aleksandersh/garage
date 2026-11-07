@@ -11,17 +11,43 @@ use serde::Deserialize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Workflow {
-    pub steps: Vec<Step>,
+    steps: Vec<Step>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
-    pub name: String,
-    pub prompt: String,
-    pub model: Model,
-    pub effort: Effort,
-    pub on_complete: Option<String>,
-    pub dependencies: Vec<String>,
+    name: String,
+    prompt: String,
+    model: Model,
+    effort: Effort,
+    on_complete: Option<String>,
+    dependencies: Vec<String>,
+}
+
+impl Step {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    pub fn model(&self) -> Model {
+        self.model
+    }
+
+    pub fn effort(&self) -> Effort {
+        self.effort
+    }
+
+    pub fn on_complete(&self) -> Option<&str> {
+        self.on_complete.as_deref()
+    }
+
+    pub fn dependencies(&self) -> &[String] {
+        &self.dependencies
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +111,8 @@ pub enum Violation {
     UnknownDependency { step: StepRef, dependency: String },
     #[error("on_complete links form a cycle: {}", cycle_path(.0))]
     Cycle(Vec<String>),
+    #[error("dependencies form a cycle: {}", cycle_path(.0))]
+    DependencyCycle(Vec<String>),
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,10 +146,23 @@ impl Workflow {
                 path: path.to_owned(),
                 source,
             })?;
-        validate(file.steps).map_err(|violations| WorkflowError::Invalid {
+        validate(&file.steps).map_err(|violations| WorkflowError::Invalid {
             path: path.to_owned(),
             violations,
         })
+    }
+
+    pub fn from_toml_str(source: &str) -> Result<Workflow, WorkflowError> {
+        let path = PathBuf::from("<string>");
+        let file: WorkflowFile = toml::from_str(source).map_err(|source| WorkflowError::Parse {
+            path: path.clone(),
+            source,
+        })?;
+        validate(&file.steps).map_err(|violations| WorkflowError::Invalid { path, violations })
+    }
+
+    pub fn steps(&self) -> &[Step] {
+        &self.steps
     }
 
     pub fn step(&self, name: &str) -> Option<&Step> {
@@ -152,11 +193,11 @@ impl Workflow {
     }
 }
 
-fn validate(entries: Vec<StepEntry>) -> Result<Workflow, Vec<Violation>> {
+fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
     if entries.is_empty() {
         return Err(vec![Violation::NoSteps]);
     }
-    let first_by_name = first_index_by_name(&entries);
+    let first_by_name = first_index_by_name(entries);
     let mut violations = Vec::new();
     let mut steps = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
@@ -222,9 +263,14 @@ fn validate(entries: Vec<StepEntry>) -> Result<Workflow, Vec<Violation>> {
         });
     }
     violations.extend(
-        find_cycles(&entries, &first_by_name)
+        find_cycles(entries, &first_by_name)
             .into_iter()
             .map(Violation::Cycle),
+    );
+    violations.extend(
+        find_dependency_cycles(entries, &first_by_name)
+            .into_iter()
+            .map(Violation::DependencyCycle),
     );
     if violations.is_empty() {
         Ok(Workflow { steps })
@@ -279,6 +325,69 @@ fn find_cycles(entries: &[StepEntry], first_by_name: &HashMap<&str, usize>) -> V
     cycles
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Color {
+    White,
+    Gray,
+    Black,
+}
+
+fn find_dependency_cycles(
+    entries: &[StepEntry],
+    first_by_name: &HashMap<&str, usize>,
+) -> Vec<Vec<String>> {
+    let mut color = vec![Color::White; entries.len()];
+    let mut cycles = Vec::new();
+    for start in 0..entries.len() {
+        if color[start] == Color::White {
+            let mut path = Vec::new();
+            dfs_dependencies(
+                entries,
+                first_by_name,
+                start,
+                &mut color,
+                &mut path,
+                &mut cycles,
+            );
+        }
+    }
+    cycles
+}
+
+fn dfs_dependencies(
+    entries: &[StepEntry],
+    first_by_name: &HashMap<&str, usize>,
+    node: usize,
+    color: &mut [Color],
+    path: &mut Vec<usize>,
+    cycles: &mut Vec<Vec<String>>,
+) {
+    color[node] = Color::Gray;
+    path.push(node);
+    for dep_name in &entries[node].dependencies {
+        if let Some(&dep_index) = first_by_name.get(dep_name.as_str()) {
+            match color[dep_index] {
+                Color::White => {
+                    dfs_dependencies(entries, first_by_name, dep_index, color, path, cycles);
+                }
+                Color::Gray => {
+                    if let Some(cycle_start) = path.iter().position(|&i| i == dep_index) {
+                        cycles.push(
+                            path[cycle_start..]
+                                .iter()
+                                .map(|&i| entries[i].name.clone())
+                                .collect(),
+                        );
+                    }
+                }
+                Color::Black => {}
+            }
+        }
+    }
+    path.pop();
+    color[node] = Color::Black;
+}
+
 fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
@@ -298,10 +407,13 @@ fn template_error_message(err: &minijinja::Error) -> String {
 }
 
 fn lines(violations: &[Violation]) -> String {
+    use std::fmt::Write;
     violations
         .iter()
-        .map(|violation| format!("\n  {violation}"))
-        .collect()
+        .fold(String::new(), |mut output, violation| {
+            let _ = write!(output, "\n  {violation}");
+            output
+        })
 }
 
 fn cycle_path(names: &[String]) -> String {
@@ -415,7 +527,7 @@ dependencies = ["write_prd", "setup_environment"]
         workflow
             .dependencies(target)
             .into_iter()
-            .map(|step| step.name.clone())
+            .map(|step| step.name().to_owned())
             .collect()
     }
 
@@ -428,29 +540,24 @@ dependencies = ["write_prd", "setup_environment"]
 
     #[test]
     fn parses_example_with_defaults() {
+        let workflow = parse(EXAMPLE);
+
+        assert_eq!(workflow.steps().len(), 2);
+        let greeting = &workflow.steps()[0];
+        assert_eq!(greeting.name(), "greeting");
         assert_eq!(
-            parse(EXAMPLE),
-            Workflow {
-                steps: vec![
-                    Step {
-                        name: "greeting".to_owned(),
-                        prompt: "My name is {{ user_name }}. What is yours?".to_owned(),
-                        model: Model::ClaudeOpus4_6,
-                        effort: Effort::Xhigh,
-                        on_complete: Some("farewell".to_owned()),
-                        dependencies: Vec::new(),
-                    },
-                    Step {
-                        name: "farewell".to_owned(),
-                        prompt: "OK, bye!".to_owned(),
-                        model: Model::ClaudeOpus4_6,
-                        effort: Effort::Xhigh,
-                        on_complete: None,
-                        dependencies: Vec::new(),
-                    },
-                ],
-            }
+            greeting.prompt(),
+            "My name is {{ user_name }}. What is yours?"
         );
+        assert_eq!(greeting.model(), Model::ClaudeOpus4_6);
+        assert_eq!(greeting.effort(), Effort::Xhigh);
+        assert_eq!(greeting.on_complete(), Some("farewell"));
+        assert_eq!(greeting.dependencies(), [] as [String; 0]);
+
+        let farewell = &workflow.steps()[1];
+        assert_eq!(farewell.name(), "farewell");
+        assert_eq!(farewell.prompt(), "OK, bye!");
+        assert_eq!(farewell.on_complete(), None);
     }
 
     #[test]
@@ -458,9 +565,9 @@ dependencies = ["write_prd", "setup_environment"]
         let workflow = parse(PIPELINE);
 
         let dependencies: Vec<(&str, &[String])> = workflow
-            .steps
+            .steps()
             .iter()
-            .map(|step| (step.name.as_str(), step.dependencies.as_slice()))
+            .map(|step| (step.name(), step.dependencies()))
             .collect();
         assert_eq!(
             dependencies,
@@ -485,15 +592,15 @@ dependencies = ["write_prd", "setup_environment"]
         let workflow =
             parse(&[with_dependencies("a", &["b"]), with_dependencies("b", &[])].concat());
 
-        assert_eq!(workflow.steps[0].dependencies, ["b"]);
-        assert!(workflow.steps[1].dependencies.is_empty());
+        assert_eq!(workflow.steps()[0].dependencies(), ["b"]);
+        assert_eq!(workflow.steps()[1].dependencies(), [] as [String; 0]);
     }
 
     #[test]
     fn finds_steps_by_exact_name() {
         let workflow = parse(EXAMPLE);
 
-        assert_eq!(workflow.step("farewell"), Some(&workflow.steps[1]));
+        assert_eq!(workflow.step("farewell"), Some(&workflow.steps()[1]));
         for missing in ["Farewell", "farewell ", ""] {
             assert_eq!(workflow.step(missing), None, "{missing:?}");
         }
@@ -516,7 +623,10 @@ dependencies = ["write_prd", "setup_environment"]
             dependency_names(&workflow, "write_prd"),
             ["create_worktree", "checkout_branch"]
         );
-        assert!(dependency_names(&workflow, "create_worktree").is_empty());
+        assert_eq!(
+            dependency_names(&workflow, "create_worktree"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -538,8 +648,8 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     #[test]
-    fn dependency_cycles_end_the_walk() {
-        let workflow = parse(
+    fn rejects_dependency_cycles() {
+        let vs = violations(
             &[
                 with_dependencies("a", &["b"]),
                 with_dependencies("b", &["a", "c"]),
@@ -548,8 +658,19 @@ dependencies = ["write_prd", "setup_environment"]
             .concat(),
         );
 
-        assert_eq!(dependency_names(&workflow, "a"), ["c", "b"]);
-        assert_eq!(dependency_names(&workflow, "c"), Vec::<String>::new());
+        assert!(
+            vs.iter()
+                .any(|v| matches!(v, Violation::DependencyCycle(_))),
+            "{vs:?}"
+        );
+    }
+
+    #[test]
+    fn rejects_self_dependency() {
+        let vs = violations(&with_dependencies("x", &["x"]));
+
+        assert_eq!(vs, [Violation::DependencyCycle(vec!["x".to_owned()])]);
+        assert_eq!(vs[0].to_string(), "dependencies form a cycle: 'x' -> 'x'");
     }
 
     #[test]
@@ -558,8 +679,8 @@ dependencies = ["write_prd", "setup_environment"]
             "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
         );
 
-        assert_eq!(workflow.steps[0].model, Model::ClaudeSonnet5_5);
-        assert_eq!(workflow.steps[0].effort, Effort::Low);
+        assert_eq!(workflow.steps()[0].model(), Model::ClaudeSonnet5_5);
+        assert_eq!(workflow.steps()[0].effort(), Effort::Low);
     }
 
     #[test]
@@ -570,8 +691,8 @@ dependencies = ["write_prd", "setup_environment"]
                     "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"{model}\"\neffort = \"{effort}\"\n"
                 ));
 
-                assert_eq!(workflow.steps[0].model, model);
-                assert_eq!(workflow.steps[0].effort, effort);
+                assert_eq!(workflow.steps()[0].model(), model);
+                assert_eq!(workflow.steps()[0].effort(), effort);
             }
         }
     }
@@ -583,7 +704,7 @@ dependencies = ["write_prd", "setup_environment"]
         );
 
         assert_eq!(
-            workflow.steps[0].prompt,
+            workflow.steps()[0].prompt(),
             "  First line\n\tSecond {{ x }}\n\n  "
         );
     }
@@ -599,7 +720,7 @@ dependencies = ["write_prd", "setup_environment"]
         for links in cases {
             let workflow = parse(&steps(links));
 
-            let names: Vec<&str> = workflow.steps.iter().map(|s| s.name.as_str()).collect();
+            let names: Vec<&str> = workflow.steps().iter().map(Step::name).collect();
             let expected: Vec<&str> = links.iter().map(|&(name, _)| name).collect();
             assert_eq!(names, expected);
         }
@@ -609,14 +730,14 @@ dependencies = ["write_prd", "setup_environment"]
     fn does_not_render_templates() {
         let workflow = parse(&step("a", "Hi {{ anything }}", None));
 
-        assert_eq!(workflow.steps[0].prompt, "Hi {{ anything }}");
+        assert_eq!(workflow.steps()[0].prompt(), "Hi {{ anything }}");
     }
 
     #[test]
     fn step_names_are_case_sensitive() {
         let workflow = parse(&steps(&[("Greeting", None), ("greeting", None)]));
 
-        assert_eq!(workflow.steps.len(), 2);
+        assert_eq!(workflow.steps().len(), 2);
     }
 
     #[test]

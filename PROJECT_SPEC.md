@@ -8,93 +8,62 @@ This project is a very small task-tracker based on the SQLite database.
     - target/
     - autopilot-common/
         - src/
-            - task.rs
-            - project.rs
-            - storage-config.rs
     - autopilot-storage-cli/
-        - src/main.rs
+        - src/
+            - main.rs
     - autopilot-storage/
-        - src/storage.rs
+        - src/
     - autopilot-executor/
-        - src/main.rs
-        - src/executor.rs
+        - src/
+            - main.rs
     - autopilot-server/
-        - src/main.rs
-        - src/server.rs
+        - src/
+            - main.rs
+    - autopilot-workflow/
+        - src/
+            - main.rs
 
 ## Applications and libraries
 
 #### Autopilot server
 
-The program periodically (every 10 seconds) reads active tasks (status `Active`) from the storage
-and executes them.
+The program polls the storage for active tasks and runs them one at a time, oldest first.
 
-- It runs one task at a time: the oldest active task whose target step names a step of the
-  workflow. Active tasks with an empty or unknown target step are skipped.
-- It runs the first dependency of the target step that the task hasn't passed yet, or the target
-  step itself when every dependency is passed (see Target step and dependencies).
-- It renders the step prompt with the task metadata and runs it in the project directory (or the
-  server's working directory) with the step's model and effort, unless the task overrides them.
-- On success the step is added to the task's passed steps. A passed dependency keeps the task
-  `ACTIVE` on the same target step. A passed target step moves the task to the target step's
-  `on_complete` step, or makes it `FINISHED` on the last step. On failure it becomes `DRAFT` on the
-  same target step and keeps its passed steps.
-- After a run it looks for the next task right away. It waits `interval` only when there is
-  nothing to run.
-- SIGINT or SIGTERM stop the server. A running Claude gets the same signal and the server waits for
-  it before exiting.
-- `Esc` prints `Press Esc twice to exit`. A second `Esc` within 1.5 seconds stops the server: at
-  once when no task is running, otherwise it prints `Waiting for the active task completion and
-  exit`, lets the running step finish without starting new tasks and then exits. Escape sequences
-  such as arrow keys are not `Esc` presses.
-- Keys are read from stdin when it is a pipe or a terminal with the server in the foreground. The
-  terminal is switched to non-canonical mode without echo and restored on exit.
+- For a task it runs the next step towards the task's target step (see Target step and
+  dependencies). The step prompt is rendered with the task metadata and executed by Claude in the
+  project directory.
+- On success the step is added to the task's passed steps. When the target step passes, the task
+  moves to its `on_complete` step, or becomes `FINISHED` if there is none. On failure the task
+  becomes `DRAFT`.
+- If the task was changed while its step was running, the result is discarded.
+- SIGINT or SIGTERM stop the server together with the running Claude. The task stays `ACTIVE`.
+- Pressing `Esc` twice stops the server after the running step finishes.
 
 Binary: `aps`
 
 ##### Target step and dependencies
 
-- The task's `target_step` is the step the task has to reach. Its `passed_steps` lists the steps
-  the task has completed, in completion order. New tasks start with empty passed steps.
-- The dependencies of the target step are walked depth first in their declared order: the
-  dependencies of a dependency come before it. A step reachable by several paths is listed once.
-  E.g. `write_code` with dependencies `["write_prd", "setup_environment"]`, where `write_prd` has
-  dependencies `["create_worktree", "checkout_branch"]`, runs `create_worktree`,
-  `checkout_branch`, `write_prd`, `setup_environment` and then `write_code`.
-- Dependencies in `passed_steps` are skipped. The target step always runs once its dependencies
-  are passed, even if it's in `passed_steps` already.
-- A step is added to `passed_steps` only once.
+- `target_step` is the step the task has to reach. `passed_steps` lists the steps the task has
+  completed.
+- Before the target step, its dependencies run depth first in their declared order, each once.
+  E.g. `write_code` with dependencies `["write_prd", "setup_environment"]`, where `write_prd`
+  depends on `["create_worktree", "checkout_branch"]`, runs `create_worktree`, `checkout_branch`,
+  `write_prd`, `setup_environment` and then `write_code`.
+- Passed dependencies are skipped. The target step always runs.
 
 ##### Task overrides
 
 The task metadata can override the model and effort of the workflow steps:
 
 - `model` and `effort` top-level keys apply to every step of the task.
-- `model` and `effort` keys of the object under a step name apply only to that step, e.g.
-  `{"prd": {"model": "claude-fable-5-1"}}`. The step name matches exactly.
-- A step override takes priority over a task override, which takes priority over the workflow step.
-- Every override in the metadata must be a known model or effort string, also overrides of other
-  steps. Otherwise the task becomes `DRAFT` on the same step without running Claude.
+- `model` and `effort` under a step name apply only to that step, e.g.
+  `{"prd": {"model": "claude-fable-5-1"}}`. They take priority over the top-level keys.
+- An unknown model or effort makes the task `DRAFT`.
 
 ##### Git worktree
 
 The `git_worktree` top-level key of the task metadata names a git worktree for Claude to create and
-work in:
-
-- A valid worktree name runs Claude with `-w <git_worktree>` for every step of the task. Claude
-  still starts in the project directory (or the server's working directory).
-- An absent or `null` key runs Claude without `-w`.
-- Any other value (a string that isn't a valid worktree name, a number, an object, ...) makes the
-  task `DRAFT` on the same target step without running Claude.
-
-A valid worktree name follows the rules of Claude Code and of git branch names (Claude names the
-branch `worktree-<name>`):
-
-- It is a string of 1 to 64 characters that doesn't start with `-`.
-- It consists of `/`-separated segments. Each segment is non-empty and contains only letters,
-  digits, dots, underscores and dashes.
-- No segment is `.`, `..` or `.git` (case-insensitive, trailing dots ignored).
-- It doesn't contain `..` and doesn't end with `.` or `.lock`.
+work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT`.
 
 ##### CLI
 
@@ -109,9 +78,7 @@ branch `worktree-<name>`):
 
 #### Autopilot executor
 
-Executes prompt using Claude code non-interactive mode. Claude always runs in `auto` permission mode
-(`--permission-mode auto`): nobody can approve permission prompts in non-interactive mode, so in the
-default mode Claude is denied tools like file writes.
+Executes prompt using Claude code non-interactive mode in `auto` permission mode.
 
 Binary: `autopilot-executor`\
 Library: `autopilot-executor`
@@ -120,8 +87,7 @@ Library: `autopilot-executor`
     - `dir` - (opt, default current directory)
     - `model` - (opt, default `claude-opus-4-6`)
     - `effort` - (opt, default `xhigh`)
-    - `worktree` - (opt) git worktree for Claude to create and work in, passed to Claude as `-w`.
-      Must be a valid worktree name (see Git worktree).
+    - `worktree` - (opt) git worktree for Claude to create and work in
     - `prompt` - (required) prompt to execute
 
 #### Autopilot workflow
@@ -142,25 +108,15 @@ Step properties:
 - `effort` (opt, default `xhigh`)
 - `on_complete` (opt)
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
-  Every name must be a step of the workflow.
 
 ##### Template for prompts
 
 Use `minijinja` library.
 
-The server renders the prompt of the task's current step before running it:
-
-- Each top-level key of the task metadata is a template variable with its JSON value. Nested values
-  are reachable with template syntax, e.g. `{{ git.branch }}`.
-- Task overrides are not template variables: neither the top-level `model` and `effort` keys nor
-  the `model` and `effort` keys of the object under a step name.
-- `git_worktree` stays a template variable, e.g. `{{ git_worktree }}`.
-- Metadata that is missing, `null` or not a JSON object gives the template no metadata variables.
-- `autopilot_task_id` and `autopilot_project_id` are template variables with the task's `id` and
-  `project_id`, e.g. `{{ autopilot_task_id }}`. They are always set, whatever the metadata is, and
-  take priority over metadata keys of the same name.
-- Rendering is strict: a variable or attribute the metadata doesn't have fails the render, and the
-  task becomes `DRAFT` on the same step without running Claude.
+- Each top-level key of the task metadata is a template variable, e.g. `{{ git.branch }}`. Task
+  overrides are not template variables.
+- `autopilot_task_id` and `autopilot_project_id` are always available.
+- A missing variable makes the task `DRAFT`.
 
 #### Autopilot storage
 
@@ -230,3 +186,5 @@ Output of all the commands should be always in JSON format.
 - Use `clap` library as a command line argument parser.
 - Use `sqlite` database and `sqlx` library to access the database.
 - Use `minijinja` library for templates.
+- Use `tracing` and `tracing-subscriber` for logging.
+- Use `rustix` for Unix system calls.

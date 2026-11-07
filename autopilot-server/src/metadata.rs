@@ -4,7 +4,7 @@ use std::str::FromStr;
 use autopilot_common::{
     Effort, Model, ParseEffortError, ParseModelError, ParseWorktreeNameError, WorktreeName,
 };
-use autopilot_workflow::{Step, Workflow};
+use autopilot_workflow::Workflow;
 use serde_json::{Map, Value};
 
 const MODEL: &str = "model";
@@ -48,10 +48,10 @@ impl TaskMetadata {
         let mut variables = properties.clone();
         let task = Overrides::take(&mut variables, "")?;
         let mut steps = HashMap::new();
-        for step in &workflow.steps {
-            if let Some(Value::Object(properties)) = variables.get_mut(&step.name) {
-                let overrides = Overrides::take(properties, &format!("{}.", step.name))?;
-                steps.insert(step.name.clone(), overrides);
+        for step in workflow.steps() {
+            if let Some(Value::Object(properties)) = variables.get_mut(step.name()) {
+                let overrides = Overrides::take(properties, &format!("{}.", step.name()))?;
+                steps.insert(step.name().to_owned(), overrides);
             }
         }
         let worktree = read_worktree(&variables)?;
@@ -63,22 +63,22 @@ impl TaskMetadata {
         })
     }
 
-    pub fn model(&self, step: &Step) -> Model {
-        self.step_overrides(step)
+    pub fn model_for(&self, step_name: &str, default: Model) -> Model {
+        self.step_overrides(step_name)
             .model
             .or(self.task.model)
-            .unwrap_or(step.model)
+            .unwrap_or(default)
     }
 
-    pub fn effort(&self, step: &Step) -> Effort {
-        self.step_overrides(step)
+    pub fn effort_for(&self, step_name: &str, default: Effort) -> Effort {
+        self.step_overrides(step_name)
             .effort
             .or(self.task.effort)
-            .unwrap_or(step.effort)
+            .unwrap_or(default)
     }
 
-    fn step_overrides(&self, step: &Step) -> Overrides {
-        self.steps.get(&step.name).copied().unwrap_or_default()
+    fn step_overrides(&self, step_name: &str) -> Overrides {
+        self.steps.get(step_name).copied().unwrap_or_default()
     }
 }
 
@@ -126,40 +126,43 @@ mod tests {
 
     use super::*;
 
+    const WORKFLOW_TOML: &str = r#"
+[[steps]]
+name = "prd"
+prompt = "Hi"
+model = "claude-opus-4-6"
+effort = "xhigh"
+
+[[steps]]
+name = "code"
+prompt = "Hi"
+model = "claude-opus-5-5"
+effort = "high"
+"#;
+
     fn workflow() -> Workflow {
-        Workflow {
-            steps: vec![
-                step("prd", Model::ClaudeOpus4_6, Effort::Xhigh),
-                step("code", Model::ClaudeOpus5_5, Effort::High),
-            ],
-        }
+        Workflow::from_toml_str(WORKFLOW_TOML).unwrap()
     }
 
-    fn step(name: &str, model: Model, effort: Effort) -> Step {
-        Step {
-            name: name.to_owned(),
-            prompt: "Hi".to_owned(),
-            model,
-            effort,
-            on_complete: None,
-            dependencies: Vec::new(),
-        }
-    }
-
-    fn parsed(metadata: Value) -> TaskMetadata {
-        TaskMetadata::parse(Some(&metadata), &workflow()).unwrap()
+    fn parsed(metadata: &Value) -> TaskMetadata {
+        TaskMetadata::parse(Some(metadata), &workflow()).unwrap()
     }
 
     fn settings(metadata: &TaskMetadata) -> Vec<(Model, Effort)> {
         workflow()
-            .steps
+            .steps()
             .iter()
-            .map(|step| (metadata.model(step), metadata.effort(step)))
+            .map(|step| {
+                (
+                    metadata.model_for(step.name(), step.model()),
+                    metadata.effort_for(step.name(), step.effort()),
+                )
+            })
             .collect()
     }
 
-    fn error(metadata: Value) -> MetadataError {
-        TaskMetadata::parse(Some(&metadata), &workflow()).unwrap_err()
+    fn error(metadata: &Value) -> MetadataError {
+        TaskMetadata::parse(Some(metadata), &workflow()).unwrap_err()
     }
 
     fn variables(value: Value) -> Map<String, Value> {
@@ -173,7 +176,7 @@ mod tests {
     fn steps_keep_workflow_settings_without_overrides() {
         for metadata in [json!({}), json!({"user_name": "Alex", "prd": "draft"})] {
             assert_eq!(
-                settings(&parsed(metadata)),
+                settings(&parsed(&metadata)),
                 [
                     (Model::ClaudeOpus4_6, Effort::Xhigh),
                     (Model::ClaudeOpus5_5, Effort::High),
@@ -184,7 +187,7 @@ mod tests {
 
     #[test]
     fn task_wide_overrides_apply_to_every_step() {
-        let metadata = parsed(json!({"model": "claude-fable-5-1", "effort": "medium"}));
+        let metadata = parsed(&json!({"model": "claude-fable-5-1", "effort": "medium"}));
 
         assert_eq!(
             settings(&metadata),
@@ -198,14 +201,14 @@ mod tests {
     #[test]
     fn model_and_effort_are_overridden_independently() {
         assert_eq!(
-            settings(&parsed(json!({"model": "claude-fable-5-1"}))),
+            settings(&parsed(&json!({"model": "claude-fable-5-1"}))),
             [
                 (Model::ClaudeFable5_1, Effort::Xhigh),
                 (Model::ClaudeFable5_1, Effort::High),
             ]
         );
         assert_eq!(
-            settings(&parsed(json!({"effort": "medium"}))),
+            settings(&parsed(&json!({"effort": "medium"}))),
             [
                 (Model::ClaudeOpus4_6, Effort::Medium),
                 (Model::ClaudeOpus5_5, Effort::Medium),
@@ -215,7 +218,7 @@ mod tests {
 
     #[test]
     fn step_overrides_apply_only_to_their_step() {
-        let metadata = parsed(json!({"prd": {"model": "claude-fable-5-1", "effort": "low"}}));
+        let metadata = parsed(&json!({"prd": {"model": "claude-fable-5-1", "effort": "low"}}));
 
         assert_eq!(
             settings(&metadata),
@@ -228,7 +231,7 @@ mod tests {
 
     #[test]
     fn step_overrides_take_priority_over_task_wide_overrides() {
-        let metadata = parsed(json!({
+        let metadata = parsed(&json!({
             "model": "claude-sonnet-5-5",
             "effort": "max",
             "prd": {"model": "claude-fable-5-1"},
@@ -246,7 +249,7 @@ mod tests {
 
     #[test]
     fn step_names_match_exactly() {
-        let metadata = parsed(json!({
+        let metadata = parsed(&json!({
             "PRD": {"model": "claude-fable-5-1"},
             "prd.model": "claude-haiku-5-5",
             "prd ": {"effort": "low"},
@@ -260,7 +263,7 @@ mod tests {
 
     #[test]
     fn override_keys_are_not_variables() {
-        let metadata = parsed(json!({
+        let metadata = parsed(&json!({
             "model": "claude-fable-5-1",
             "effort": "low",
             "name": "Alice",
@@ -299,14 +302,14 @@ mod tests {
     #[test]
     fn invalid_task_wide_overrides_fail() {
         assert_eq!(
-            error(json!({"model": "gpt-4"})),
+            error(&json!({"model": "gpt-4"})),
             MetadataError::Model {
                 key: "model".to_owned(),
                 error: ParseModelError("gpt-4".to_owned()),
             }
         );
         assert_eq!(
-            error(json!({"effort": "extreme"})),
+            error(&json!({"effort": "extreme"})),
             MetadataError::Effort {
                 key: "effort".to_owned(),
                 error: ParseEffortError("extreme".to_owned()),
@@ -317,14 +320,14 @@ mod tests {
     #[test]
     fn invalid_step_overrides_fail_for_every_step() {
         assert_eq!(
-            error(json!({"code": {"model": "CLAUDE-OPUS-4-6"}})),
+            error(&json!({"code": {"model": "CLAUDE-OPUS-4-6"}})),
             MetadataError::Model {
                 key: "code.model".to_owned(),
                 error: ParseModelError("CLAUDE-OPUS-4-6".to_owned()),
             }
         );
         assert_eq!(
-            error(json!({"prd": {"effort": "HIGH"}})),
+            error(&json!({"prd": {"effort": "HIGH"}})),
             MetadataError::Effort {
                 key: "prd.effort".to_owned(),
                 error: ParseEffortError("HIGH".to_owned()),
@@ -334,7 +337,7 @@ mod tests {
 
     #[test]
     fn invalid_task_wide_override_fails_even_when_step_overrides_it() {
-        let err = error(json!({"model": "gpt-4", "prd": {"model": "claude-fable-5-1"}}));
+        let err = error(&json!({"model": "gpt-4", "prd": {"model": "claude-fable-5-1"}}));
 
         assert_eq!(
             err,
@@ -357,7 +360,7 @@ mod tests {
         ];
 
         for (metadata, shown) in cases {
-            let err = error(metadata);
+            let err = error(&metadata);
 
             assert!(
                 matches!(&err, MetadataError::Model { error, .. } if error.0 == shown),
@@ -365,7 +368,7 @@ mod tests {
             );
         }
         assert!(matches!(
-            error(json!({"effort": {"prd": "low"}})),
+            error(&json!({"effort": {"prd": "low"}})),
             MetadataError::Effort { error, .. } if error.0 == "{\"prd\":\"low\"}"
         ));
     }
@@ -373,14 +376,14 @@ mod tests {
     #[test]
     fn error_names_the_override_key_and_allowed_values() {
         assert_eq!(
-            error(json!({"prd": {"effort": "extreme"}})).to_string(),
+            error(&json!({"prd": {"effort": "extreme"}})).to_string(),
             "invalid override 'prd.effort': invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
         );
     }
 
     #[test]
     fn git_worktree_is_read_and_stays_a_variable() {
-        let metadata = parsed(json!({"git_worktree": "feat-x", "branch": "main"}));
+        let metadata = parsed(&json!({"git_worktree": "feat-x", "branch": "main"}));
 
         assert_eq!(metadata.worktree, Some("feat-x".parse().unwrap()));
         assert_eq!(
@@ -392,7 +395,7 @@ mod tests {
     #[test]
     fn absent_or_null_git_worktree_gives_no_worktree() {
         for metadata in [json!({"name": "fix bug"}), json!({"git_worktree": null})] {
-            assert_eq!(parsed(metadata.clone()).worktree, None, "{metadata}");
+            assert_eq!(parsed(&metadata).worktree, None, "{metadata}");
         }
     }
 
@@ -407,7 +410,7 @@ mod tests {
 
         for (worktree, shown) in cases {
             assert_eq!(
-                error(json!({ "git_worktree": worktree })),
+                error(&json!({ "git_worktree": worktree })),
                 MetadataError::WorktreeNotString(shown.to_owned())
             );
         }
@@ -422,7 +425,7 @@ mod tests {
             ("feat x", WorktreeNameRule::SegmentCharacters),
         ] {
             assert_eq!(
-                error(json!({ "git_worktree": name })),
+                error(&json!({ "git_worktree": name })),
                 MetadataError::Worktree(ParseWorktreeNameError {
                     name: name.to_owned(),
                     rule,
@@ -434,11 +437,11 @@ mod tests {
     #[test]
     fn worktree_errors_name_the_key_and_the_problem() {
         assert_eq!(
-            error(json!({"git_worktree": 42})).to_string(),
+            error(&json!({"git_worktree": 42})).to_string(),
             "invalid 'git_worktree': expected a string, got 42"
         );
         assert_eq!(
-            error(json!({"git_worktree": "-x"})).to_string(),
+            error(&json!({"git_worktree": "-x"})).to_string(),
             "invalid 'git_worktree': invalid worktree name '-x': must not start with '-'"
         );
     }

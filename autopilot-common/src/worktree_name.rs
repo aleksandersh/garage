@@ -88,7 +88,7 @@ fn check(name: &str) -> Result<(), WorktreeNameRule> {
     if name.contains("..") {
         return Err(WorktreeNameRule::NoDoubleDot);
     }
-    if name.ends_with('.') || name.ends_with(".lock") {
+    if name.ends_with('.') || name.strip_suffix("lock").is_some_and(|s| s.ends_with('.')) {
         return Err(WorktreeNameRule::NoTrailingDotOrLock);
     }
     Ok(())

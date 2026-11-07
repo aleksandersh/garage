@@ -8,6 +8,9 @@ name = "autopilot-storage"
 path = "src/main.rs"
 doc = false
 
+[lints]
+workspace = true
+
 [dependencies]
 autopilot-common.workspace = true
 autopilot-storage.workspace = true

@@ -8,6 +8,7 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use rustix::process::{Pid, Signal, kill_process, test_kill_process};
 use tempfile::TempDir;
 
 const PRELUDE: &str = r#"#!/bin/sh
@@ -68,8 +69,9 @@ impl Stub {
             .collect()
     }
 
-    pub fn pid(&self) -> libc::pid_t {
-        self.read("pid").trim().parse().unwrap()
+    pub fn pid(&self) -> Pid {
+        let raw: i32 = self.read("pid").trim().parse().unwrap();
+        Pid::from_raw(raw).unwrap()
     }
 }
 
@@ -104,12 +106,14 @@ pub fn finish(mut child: Child) -> Output {
     child.wait_with_output().unwrap()
 }
 
-pub fn send_signal(child: &Child, signal: libc::c_int) {
-    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+pub fn send_signal(child: &Child, signal: Signal) {
+    let raw_pid = i32::try_from(child.id()).unwrap();
+    let pid = Pid::from_raw(raw_pid).unwrap();
+    kill_process(pid, signal).unwrap();
 }
 
-pub fn is_running(pid: libc::pid_t) -> bool {
-    unsafe { libc::kill(pid, 0) == 0 }
+pub fn is_running(pid: Pid) -> bool {
+    test_kill_process(pid).is_ok()
 }
 
 pub fn succeeds(output: &Output) {

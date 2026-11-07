@@ -48,12 +48,22 @@ impl FromStr for Model {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "invalid model '{0}': expected one of claude-opus-4-6, claude-fable-5-1, claude-opus-5-5, \
-     claude-sonnet-5-5, claude-haiku-5-5"
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseModelError(pub String);
+
+impl fmt::Display for ParseModelError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let allowed: Vec<&str> = Model::ALL.iter().map(|m| m.as_str()).collect();
+        write!(
+            f,
+            "invalid model '{}': expected one of {}",
+            self.0,
+            allowed.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ParseModelError {}
 
 #[cfg(test)]
 mod tests {

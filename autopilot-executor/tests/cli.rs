@@ -1,8 +1,8 @@
 mod support;
 
 use std::fs;
-use std::process::Stdio;
 
+use rustix::process::Signal;
 use support::{
     Stub, executor_command, fails, finish, is_running, send_signal, succeeds, wait_until,
 };
@@ -23,7 +23,6 @@ fn passes_default_model_effort_and_auto_permission_mode() {
         stub.args(),
         [
             "-p",
-            "hi",
             "--model",
             "claude-opus-4-6",
             "--effort",
@@ -51,7 +50,6 @@ fn passes_given_model_and_effort_with_auto_permission_mode() {
         stub.args(),
         [
             "-p",
-            "hi",
             "--model",
             "claude-sonnet-5-5",
             "--effort",
@@ -81,35 +79,22 @@ fn accepts_flags_with_equals_sign() {
 }
 
 #[test]
-fn passes_prompt_as_single_unchanged_argument() {
-    let stub = Stub::new("");
+fn passes_prompt_on_stdin_unchanged() {
+    let stub = Stub::new(r#"cat > "$dir/stdin""#);
     let prompt = "it's \"quoted\" $HOME `whoami`\nпривет";
 
     succeeds(&stub.run(&["--prompt", prompt]));
 
-    assert_eq!(stub.args()[1], prompt);
+    assert_eq!(stub.read("stdin"), prompt);
 }
 
 #[test]
-fn passes_prompt_starting_with_dash_as_text() {
-    let stub = Stub::new("");
+fn passes_prompt_starting_with_dash_on_stdin() {
+    let stub = Stub::new(r#"cat > "$dir/stdin""#);
 
     succeeds(&stub.run(&["--prompt=--help"]));
 
-    assert_eq!(
-        stub.args(),
-        [
-            "-p",
-            "--model",
-            "claude-opus-4-6",
-            "--effort",
-            "xhigh",
-            "--permission-mode",
-            "auto",
-            "--",
-            "--help"
-        ]
-    );
+    assert_eq!(stub.read("stdin"), "--help");
 }
 
 #[test]
@@ -129,7 +114,6 @@ fn passes_worktree_and_runs_in_callers_directory() {
         stub.args(),
         [
             "-p",
-            "hi",
             "--model",
             "claude-opus-4-6",
             "--effort",
@@ -212,24 +196,12 @@ fn prints_usage() {
 }
 
 #[test]
-fn claude_reads_empty_stdin() {
+fn claude_receives_prompt_on_stdin() {
     let stub = Stub::new(r#"cat > "$dir/stdin""#);
-    let mut child = stub
-        .command()
-        .args(["--prompt", "hi"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdin = child.stdin.take();
 
-    let output = finish(child);
-    drop(stdin);
+    succeeds(&stub.run(&["--prompt", "hi"]));
 
-    succeeds(&output);
-    assert!(stub.path("stdin").exists());
-    assert_eq!(stub.read("stdin"), "");
+    assert_eq!(stub.read("stdin"), "hi");
 }
 
 #[test]
@@ -313,6 +285,16 @@ fn prints_claude_output_and_exits_with_its_code() {
 }
 
 #[test]
+fn passes_large_prompt_on_stdin() {
+    let stub = Stub::new(r#"cat > "$dir/stdin""#);
+    let prompt = "x".repeat(256 * 1024);
+
+    succeeds(&stub.run(&["--prompt", &prompt]));
+
+    assert_eq!(stub.read("stdin"), prompt);
+}
+
+#[test]
 fn reproduces_large_output_on_both_streams() {
     let stub = Stub::new(
         "head -c 1048576 /dev/zero | tr '\\0' e >&2; head -c 1048576 /dev/zero | tr '\\0' o",
@@ -342,7 +324,7 @@ fn reports_missing_claude() {
 
 #[test]
 fn forwards_signal_and_exits_with_128_plus_signal() {
-    for (signal, code) in [(libc::SIGINT, 130), (libc::SIGTERM, 143)] {
+    for (signal, code) in [(Signal::INT, 130), (Signal::TERM, 143)] {
         let stub = Stub::new(WAIT_FOR_SIGNAL);
         let child = stub.spawn(&["--prompt", "hi"]);
         wait_until(|| stub.path("ready").exists());
@@ -350,7 +332,7 @@ fn forwards_signal_and_exits_with_128_plus_signal() {
         send_signal(&child, signal);
         let output = finish(child);
 
-        assert_eq!(output.status.code(), Some(code), "signal {signal}");
+        assert_eq!(output.status.code(), Some(code));
         assert_eq!(output.stdout, b"partial");
         assert!(!is_running(stub.pid()));
     }
@@ -364,7 +346,7 @@ fn mirrors_claude_result_when_it_handles_the_signal() {
     let child = stub.spawn(&["--prompt", "hi"]);
     wait_until(|| stub.path("ready").exists());
 
-    send_signal(&child, libc::SIGINT);
+    send_signal(&child, Signal::INT);
     let output = finish(child);
 
     assert_eq!(output.status.code(), Some(0));
@@ -381,9 +363,9 @@ fn forwards_every_repeated_signal() {
     let child = stub.spawn(&["--prompt", "hi"]);
     wait_until(|| stub.path("ready").exists());
 
-    send_signal(&child, libc::SIGINT);
+    send_signal(&child, Signal::INT);
     wait_until(|| stub.read("count") == "1\n");
-    send_signal(&child, libc::SIGINT);
+    send_signal(&child, Signal::INT);
     let output = finish(child);
 
     assert_eq!(output.status.code(), Some(0));

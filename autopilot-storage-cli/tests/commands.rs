@@ -64,10 +64,12 @@ fn assert_keys(object: &Value, expected: &[&str]) {
 }
 
 fn assert_recent(seconds: &Value) {
-    let now = SystemTime::now()
+    let now: i64 = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
-        .as_secs() as i64;
+        .as_secs()
+        .try_into()
+        .unwrap();
     let seconds = seconds.as_i64().unwrap();
     assert!((now - seconds).abs() <= 5, "{seconds} vs {now}");
 }

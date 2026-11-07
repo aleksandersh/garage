@@ -43,19 +43,23 @@ async fn execute(storage: &Storage, command: Command) -> anyhow::Result<()> {
             print_json(&ProjectJson::from(&project))
         }
         Command::Tasks(TaskCommand::Get(args)) => {
-            let tasks = storage.get_tasks(args.into()).await?;
+            let filter: autopilot_common::TaskFilter = args.into();
+            let tasks = storage.get_tasks(filter).await?;
             print_json(&tasks.iter().map(TaskJson::from).collect::<Vec<_>>())
         }
         Command::Tasks(TaskCommand::Add(args)) => {
-            let task = storage.create_task(args.into()).await?;
+            let new_task: autopilot_common::NewTask = args.into();
+            let task = storage.create_task(new_task).await?;
             print_json(&TaskJson::from(&task))
         }
         Command::Tasks(TaskCommand::Update(args)) => {
-            let task = storage.update_task(args.into()).await?;
+            let update: autopilot_common::TaskUpdate = args.into();
+            let task = storage.update_task(update).await?;
             print_json(&TaskJson::from(&task))
         }
         Command::Tasks(TaskCommand::AddProperty(args)) => {
-            let task = storage.set_task_property(args.into()).await?;
+            let property: autopilot_common::TaskProperty = args.into();
+            let task = storage.set_task_property(property).await?;
             print_json(&TaskJson::from(&task))
         }
     }

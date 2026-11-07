@@ -67,11 +67,7 @@ async fn all_tasks(storage: &Storage) -> Vec<Task> {
 }
 
 async fn task(storage: &Storage, id: i64) -> Task {
-    let filter = TaskFilter {
-        id: Some(id),
-        ..TaskFilter::default()
-    };
-    storage.get_tasks(filter).await.unwrap().pop().unwrap()
+    storage.get_task(id).await.unwrap()
 }
 
 fn ids(tasks: &[Task]) -> Vec<i64> {
@@ -109,6 +105,25 @@ async fn connect_to_missing_directory_reports_url() {
     let err = Storage::connect(&config).await.err().unwrap();
     assert!(matches!(err, StorageError::Open { .. }), "{err:?}");
     assert!(err.to_string().contains(&url), "{err}");
+}
+
+#[tokio::test]
+async fn connect_sets_schema_version() {
+    let f = fixture().await;
+    let version = f.storage.schema_version().await.unwrap();
+    assert_eq!(version, 1);
+}
+
+#[tokio::test]
+async fn connect_enables_wal_mode() {
+    let f = fixture().await;
+    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
+    let mode: String = sqlx::query_scalar("PRAGMA journal_mode")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(mode, "wal");
+    pool.close().await;
 }
 
 #[tokio::test]
@@ -203,7 +218,7 @@ async fn connect_renames_stage_to_target_step_in_old_tasks_table() {
 
     let old = task(&storage, 1).await;
     assert_eq!(old.target_step.as_deref(), Some("review"));
-    assert!(old.passed_steps.is_empty());
+    assert!(old.passed_steps.is_empty(), "{:?}", old.passed_steps);
     let created = storage
         .create_task(NewTask {
             target_step: Some("plan".to_owned()),
@@ -263,7 +278,7 @@ async fn connect_renames_step_to_target_step_and_adds_passed_steps() {
 
     let old = task(&storage, 1).await;
     assert_eq!(old.target_step.as_deref(), Some("write_code"));
-    assert!(old.passed_steps.is_empty());
+    assert!(old.passed_steps.is_empty(), "{:?}", old.passed_steps);
     assert_eq!(old.metadata, Some(json!({"k": 1})));
     let updated = storage
         .update_task(TaskUpdate {
@@ -369,7 +384,7 @@ async fn get_missing_project_returns_empty() {
         .await
         .unwrap();
 
-    assert!(projects.is_empty());
+    assert!(projects.is_empty(), "{projects:?}");
 }
 
 #[tokio::test]
@@ -382,7 +397,26 @@ async fn get_projects_from_empty_database_returns_empty() {
         .await
         .unwrap();
 
-    assert!(projects.is_empty());
+    assert!(projects.is_empty(), "{projects:?}");
+}
+
+#[tokio::test]
+async fn get_project_by_id() {
+    let f = fixture().await;
+    let created = f.storage.create_project(named("Alpha")).await.unwrap();
+
+    let project = f.storage.get_project(1).await.unwrap();
+
+    assert_eq!(project, created);
+}
+
+#[tokio::test]
+async fn get_missing_project_fails_with_not_found() {
+    let f = fixture().await;
+
+    let err = f.storage.get_project(42).await.unwrap_err();
+
+    assert!(matches!(err, StorageError::ProjectNotFound(42)), "{err:?}");
 }
 
 #[tokio::test]
@@ -400,7 +434,11 @@ async fn create_task_with_defaults() {
     assert_eq!(created.status, TaskStatus::Draft);
     assert_eq!(created.name, None);
     assert_eq!(created.target_step, None);
-    assert!(created.passed_steps.is_empty());
+    assert!(
+        created.passed_steps.is_empty(),
+        "{:?}",
+        created.passed_steps
+    );
     assert_eq!(created.metadata, None);
     assert_eq!(created.created_at, created.updated_at);
     assert_recent(created.created_at);
@@ -475,7 +513,11 @@ async fn create_task_for_missing_project_fails() {
     let err = f.storage.create_task(new_task(999)).await.unwrap_err();
 
     assert!(matches!(err, StorageError::ProjectNotFound(999)), "{err:?}");
-    assert!(all_tasks(&f.storage).await.is_empty());
+    assert!(
+        all_tasks(&f.storage).await.is_empty(),
+        "{:?}",
+        all_tasks(&f.storage).await
+    );
 }
 
 async fn three_tasks() -> Fixture {
@@ -558,7 +600,11 @@ async fn get_tasks_filters_combine_with_and() {
         id: Some(3),
         ..TaskFilter::default()
     };
-    assert!(f.storage.get_tasks(filter).await.unwrap().is_empty());
+    assert!(
+        f.storage.get_tasks(filter).await.unwrap().is_empty(),
+        "{:?}",
+        f.storage.get_tasks(filter).await.unwrap()
+    );
 }
 
 #[tokio::test]
@@ -568,7 +614,62 @@ async fn get_missing_task_returns_empty() {
         id: Some(42),
         ..TaskFilter::default()
     };
-    assert!(f.storage.get_tasks(filter).await.unwrap().is_empty());
+    assert!(
+        f.storage.get_tasks(filter).await.unwrap().is_empty(),
+        "{:?}",
+        f.storage.get_tasks(filter).await.unwrap()
+    );
+}
+
+#[tokio::test]
+async fn get_tasks_skips_undecodable_rows() {
+    let f = fixture().await;
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
+    f.storage.create_task(new_task(1)).await.unwrap();
+    f.storage
+        .create_task(NewTask {
+            name: Some("good".to_owned()),
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+
+    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
+    sqlx::query("UPDATE tasks SET status = 'BOGUS' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+
+    let tasks = all_tasks(&f.storage).await;
+    assert_eq!(ids(&tasks), [2]);
+    assert_eq!(tasks[0].name.as_deref(), Some("good"));
+}
+
+#[tokio::test]
+async fn get_task_returns_single_task_by_id() {
+    let f = fixture().await;
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
+    let created = f.storage.create_task(new_task(1)).await.unwrap();
+
+    let found = f.storage.get_task(1).await.unwrap();
+
+    assert_eq!(found, created);
+}
+
+#[tokio::test]
+async fn get_task_missing_returns_not_found() {
+    let f = fixture().await;
+
+    let err = f.storage.get_task(99).await.unwrap_err();
+
+    assert!(matches!(err, StorageError::TaskNotFound(99)), "{err:?}");
 }
 
 async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
@@ -671,12 +772,12 @@ async fn update_replaces_passed_steps() {
         })
         .await
         .unwrap();
-    assert!(reset.passed_steps.is_empty());
+    assert!(reset.passed_steps.is_empty(), "{:?}", reset.passed_steps);
     assert_eq!(task(&f.storage, 1).await, reset);
 }
 
 #[tokio::test]
-async fn stored_passed_steps_other_than_a_string_array_fail() {
+async fn stored_passed_steps_other_than_a_string_array_are_skipped() {
     let (f, _) = one_task(None).await;
     let pool = SqlitePool::connect(&f.config.url).await.unwrap();
 
@@ -687,21 +788,35 @@ async fn stored_passed_steps_other_than_a_string_array_fail() {
             .await
             .unwrap();
 
-        let err = f
-            .storage
-            .get_tasks(TaskFilter::default())
-            .await
-            .unwrap_err();
+        let tasks = f.storage.get_tasks(TaskFilter::default()).await.unwrap();
         assert!(
-            matches!(err, StorageError::InvalidPassedSteps(1)),
-            "{err:?}"
-        );
-        assert_eq!(
-            err.to_string(),
-            "stored passed steps of task 1 are not a JSON array of strings"
+            tasks.is_empty(),
+            "should skip undecodable row for {stored}: {tasks:?}"
         );
     }
     pool.close().await;
+}
+
+#[test]
+fn invalid_status_error_includes_task_id() {
+    use autopilot_common::ParseTaskStatusError;
+
+    let err = StorageError::InvalidStatus {
+        id: 42,
+        source: ParseTaskStatusError("BOGUS".to_owned()),
+    };
+    let message = err.to_string();
+    assert!(message.contains("task 42"), "{message}");
+    assert!(message.contains("invalid status"), "{message}");
+}
+
+#[test]
+fn invalid_metadata_error_includes_task_id() {
+    let source = serde_json::from_str::<Value>("not-json").unwrap_err();
+    let err = StorageError::InvalidMetadata { id: 7, source };
+    let message = err.to_string();
+    assert!(message.contains("task 7"), "{message}");
+    assert!(message.contains("metadata"), "{message}");
 }
 
 #[tokio::test]
@@ -780,6 +895,182 @@ async fn update_to_missing_project_fails_and_keeps_task() {
 
     assert!(matches!(err, StorageError::ProjectNotFound(999)), "{err:?}");
     assert_eq!(task(&f.storage, 1).await, before);
+}
+
+#[tokio::test]
+async fn transition_task_succeeds_when_state_matches() {
+    let (f, created) = one_task(None).await;
+    let activated = f
+        .storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    let result = f
+        .storage
+        .transition_task(
+            &activated,
+            TaskUpdate {
+                id: activated.id,
+                status: Some(TaskStatus::Finished),
+                passed_steps: Some(vec!["s1".to_owned()]),
+                ..TaskUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let transitioned = result.expect("transition should succeed");
+    assert_eq!(transitioned.status, TaskStatus::Finished);
+    assert_eq!(transitioned.passed_steps, ["s1"]);
+    assert_eq!(task(&f.storage, created.id).await, transitioned);
+}
+
+#[tokio::test]
+async fn transition_task_returns_none_when_status_changed() {
+    let (f, created) = one_task(None).await;
+    let activated = f
+        .storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    f.storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Cancelled),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    let result = f
+        .storage
+        .transition_task(
+            &activated,
+            TaskUpdate {
+                id: activated.id,
+                status: Some(TaskStatus::Finished),
+                passed_steps: Some(vec!["s1".to_owned()]),
+                ..TaskUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_none());
+    let current = task(&f.storage, created.id).await;
+    assert_eq!(current.status, TaskStatus::Cancelled);
+}
+
+#[tokio::test]
+async fn transition_task_returns_none_when_passed_steps_changed() {
+    let (f, created) = one_task(None).await;
+    let activated = f
+        .storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    f.storage
+        .update_task(TaskUpdate {
+            passed_steps: Some(vec!["extra".to_owned()]),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    let result = f
+        .storage
+        .transition_task(
+            &activated,
+            TaskUpdate {
+                id: activated.id,
+                status: Some(TaskStatus::Finished),
+                ..TaskUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn transition_task_returns_none_when_target_step_changed() {
+    let (f, created) = one_task(None).await;
+    let activated = f
+        .storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    f.storage
+        .update_task(TaskUpdate {
+            target_step: Some("different".to_owned()),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    let result = f
+        .storage
+        .transition_task(
+            &activated,
+            TaskUpdate {
+                id: activated.id,
+                status: Some(TaskStatus::Finished),
+                ..TaskUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_none());
+}
+
+#[tokio::test]
+async fn transition_task_with_null_target_step_matches_null() {
+    let f = fixture().await;
+    f.storage
+        .create_project(NewProject::default())
+        .await
+        .unwrap();
+    let created = f
+        .storage
+        .create_task(NewTask {
+            status: Some(TaskStatus::Active),
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+    assert_eq!(created.target_step, None);
+
+    let result = f
+        .storage
+        .transition_task(
+            &created,
+            TaskUpdate {
+                id: created.id,
+                status: Some(TaskStatus::Finished),
+                ..TaskUpdate::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(result.is_some());
 }
 
 #[tokio::test]

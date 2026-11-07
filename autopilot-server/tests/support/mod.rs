@@ -31,7 +31,8 @@ const PRELUDE: &str = r#"#!/bin/sh
 dir=${0%/*}
 echo $$ > "$dir/pid"
 printf '%s\n' "$*" >> "$dir/runs"
-printf '%s\n' "$2" >> "$dir/prompts"
+read -r prompt
+printf '%s\n' "$prompt" >> "$dir/prompts"
 pwd -P >> "$dir/cwds"
 "#;
 const DB_VARS: [&str; 2] = [StorageConfig::URL_VAR, StorageConfig::MAX_CONNECTIONS_VAR];
@@ -124,7 +125,7 @@ impl Fixture {
         self.stub_file("cwds").lines().map(str::to_owned).collect()
     }
 
-    pub fn stub_pid(&self) -> libc::pid_t {
+    pub fn stub_pid(&self) -> i32 {
         self.stub_file("pid").trim().parse().unwrap()
     }
 
@@ -211,6 +212,7 @@ impl Aps {
         Aps { child: Some(child) }
     }
 
+    #[allow(unsafe_code)]
     pub fn signal(&self, signal: libc::c_int) {
         let pid = self.child.as_ref().unwrap().id() as libc::pid_t;
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
@@ -277,7 +279,8 @@ pub async fn wait_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
-pub fn is_running(pid: libc::pid_t) -> bool {
+#[allow(unsafe_code)]
+pub fn is_running(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
@@ -293,6 +296,6 @@ pub fn fails(output: &Output, code: i32) -> String {
     let stderr = stderr(output);
     assert_eq!(output.status.code(), Some(code), "{stderr}");
     assert!(output.stdout.is_empty(), "{}", stdout(output));
-    assert!(!stderr.is_empty());
+    assert_ne!(stderr, "");
     stderr
 }

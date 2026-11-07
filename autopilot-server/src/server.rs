@@ -5,20 +5,22 @@ use std::pin::pin;
 use std::time::Duration;
 
 use anyhow::Context;
-use autopilot_common::{ProjectFilter, Task, TaskFilter, TaskStatus, TaskUpdate};
+use autopilot_common::{ProjectFilter, Task, TaskFilter, TaskStatus, TaskUpdate, format_error};
 use autopilot_executor::{CancelSignal, Executor, ExitStatus, Output, Request};
 use autopilot_storage::{Storage, StorageError};
-use autopilot_workflow::{Step, Workflow};
+use autopilot_workflow::Workflow;
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value};
-use tokio::signal::unix::{Signal, SignalKind, signal};
+use tokio::signal::unix::{self, Signal, SignalKind};
+use tracing::{error, info, warn};
 
 use crate::keyboard::Keyboard;
 use crate::metadata::TaskMetadata;
 
 const TASK_ID: &str = "autopilot_task_id";
 const PROJECT_ID: &str = "autopilot_project_id";
+const MAX_RETRIES: u32 = 5;
 
 pub struct Server {
     workflow: Workflow,
@@ -29,9 +31,34 @@ pub struct Server {
 
 struct Job<'a> {
     task: Task,
-    step: &'a Step,
-    target: &'a Step,
+    step: StepRef<'a>,
+    target: StepRef<'a>,
     dir: Option<PathBuf>,
+}
+
+struct StepRef<'a> {
+    name: &'a str,
+    prompt: &'a str,
+    model: autopilot_common::Model,
+    effort: autopilot_common::Effort,
+    on_complete: Option<&'a str>,
+}
+
+impl<'a> StepRef<'a> {
+    fn from_step(step: &'a autopilot_workflow::Step) -> Self {
+        StepRef {
+            name: step.name(),
+            prompt: step.prompt(),
+            model: step.model(),
+            effort: step.effort(),
+            on_complete: step.on_complete(),
+        }
+    }
+}
+
+enum AfterJob {
+    Continue,
+    Stop,
 }
 
 impl Server {
@@ -56,13 +83,13 @@ impl Server {
             };
             match next {
                 Ok(Some(job)) => {
-                    if self.run_job(job, &mut signals, &mut keyboard).await {
+                    if let AfterJob::Stop = self.run_job(job, &mut signals, &mut keyboard).await {
                         break;
                     }
                     continue;
                 }
                 Ok(None) => {}
-                Err(err) => eprintln!("error: failed to read tasks: {err:#}"),
+                Err(err) => error!("failed to read tasks: {}", format_error(err.as_ref())),
             }
             tokio::select! {
                 _ = signals.recv() => break,
@@ -98,68 +125,116 @@ impl Server {
             .workflow
             .dependencies(target)
             .into_iter()
-            .find(|dependency| !task.passed_steps.contains(&dependency.name))
+            .find(|dependency| !task.passed_steps.contains(&dependency.name().to_owned()))
             .unwrap_or(target);
         Ok(Some(Job {
             task,
-            step,
-            target,
+            step: StepRef::from_step(step),
+            target: StepRef::from_step(target),
             dir: project.directory.map(PathBuf::from),
         }))
     }
 
-    async fn run_job(&self, job: Job<'_>, signals: &mut Signals, keyboard: &mut Keyboard) -> bool {
+    async fn run_job(
+        &self,
+        job: Job<'_>,
+        signals: &mut Signals,
+        keyboard: &mut Keyboard,
+    ) -> AfterJob {
         let Job {
             task,
             step,
             target,
             dir,
         } = job;
-        eprintln!("task {}: running step '{}'", task.id, step.name);
-        let (outcome, stopping) = match self.request(&task, step, dir) {
+        info!("task {}: running step '{}'", task.id, step.name);
+        let (outcome, stopping) = match self.request(&task, &step, dir) {
             Ok(request) => execute(request, signals, keyboard).await,
             Err(err) => (Outcome::Failed(err), false),
         };
-        self.update(&task, step, target, &outcome).await;
-        stopping
+        self.save_with_retry(&task, &step, &target, &outcome).await;
+        if stopping {
+            AfterJob::Stop
+        } else {
+            AfterJob::Continue
+        }
     }
 
-    fn request(&self, task: &Task, step: &Step, dir: Option<PathBuf>) -> anyhow::Result<Request> {
+    fn request(
+        &self,
+        task: &Task,
+        step: &StepRef<'_>,
+        dir: Option<PathBuf>,
+    ) -> anyhow::Result<Request> {
         let metadata = TaskMetadata::parse(task.metadata.as_ref(), &self.workflow)?;
         let prompt = self
             .templates
-            .render(&step.prompt, task, &metadata.variables)
+            .render(step.prompt, task, &metadata.variables)
             .context("failed to render prompt")?;
         Ok(Request {
             prompt,
-            model: metadata.model(step),
-            effort: metadata.effort(step),
+            model: metadata.model_for(step.name, step.model),
+            effort: metadata.effort_for(step.name, step.effort),
             dir,
             worktree: metadata.worktree,
         })
     }
 
-    async fn update(&self, task: &Task, step: &Step, target: &Step, outcome: &Outcome) {
-        let next = next_state(&task.passed_steps, step, target, outcome);
+    async fn save_with_retry(
+        &self,
+        task: &Task,
+        step: &StepRef<'_>,
+        target: &StepRef<'_>,
+        outcome: &Outcome,
+    ) {
+        let next = next_state(&task.passed_steps, step.name, target, outcome);
         let update = TaskUpdate {
             id: task.id,
             status: Some(next.status),
-            target_step: Some(next.target_step),
-            passed_steps: Some(next.passed_steps),
+            target_step: Some(next.target_step.clone()),
+            passed_steps: Some(next.passed_steps.clone()),
             ..TaskUpdate::default()
         };
-        match self.storage.update_task(update).await {
-            Ok(task) => eprintln!(
-                "task {}: {outcome}, now {} on target step '{}'",
-                task.id,
-                task.status,
-                task.target_step.as_deref().unwrap_or_default()
-            ),
-            Err(err) => eprintln!(
-                "error: task {}: {outcome}, failed to update the task: {:#}",
-                task.id,
-                anyhow::Error::new(err)
-            ),
+        let mut delay = Duration::from_millis(100);
+        for attempt in 0..=MAX_RETRIES {
+            match self.storage.transition_task(task, update.clone()).await {
+                Ok(Some(saved)) => {
+                    info!(
+                        "task {}: {outcome}, now {} on target step '{}'",
+                        saved.id,
+                        saved.status,
+                        saved.target_step.as_deref().unwrap_or_default()
+                    );
+                    return;
+                }
+                Ok(None) => {
+                    warn!(
+                        "task {}: {outcome}, task changed during the run, discarding result",
+                        task.id
+                    );
+                    return;
+                }
+                Err(err) => {
+                    if attempt < MAX_RETRIES {
+                        warn!(
+                            "task {}: {outcome}, failed to save (attempt {}/{}): {}",
+                            task.id,
+                            attempt + 1,
+                            MAX_RETRIES,
+                            format_error(&err)
+                        );
+                        tokio::time::sleep(delay).await;
+                        delay = (delay * 2).min(Duration::from_secs(5));
+                    } else {
+                        error!(
+                            "task {}: {outcome}, failed to update the task after {} attempts: {}",
+                            task.id,
+                            MAX_RETRIES + 1,
+                            format_error(&err)
+                        );
+                    }
+                }
+            }
         }
     }
 }
@@ -182,7 +257,7 @@ async fn execute(
                 cancel.send(signal);
             }
             () = keyboard.exit_request(), if !stopping => {
-                eprintln!("Waiting for the active task completion and exit");
+                info!("Waiting for the active task completion and exit");
                 stopping = true;
             }
         }
@@ -190,9 +265,13 @@ async fn execute(
     let outcome = match result {
         Ok(output) => {
             if let Err(err) = print_output(&output) {
-                eprintln!("error: failed to print claude output: {err}");
+                error!("failed to print claude output: {err}");
             }
-            Outcome::Exited(output.status)
+            if stopping {
+                Outcome::Interrupted
+            } else {
+                Outcome::Exited(output.status)
+            }
         }
         Err(err) => Outcome::Failed(err.into()),
     };
@@ -238,8 +317,8 @@ struct Signals {
 impl Signals {
     fn new() -> io::Result<Self> {
         Ok(Signals {
-            interrupts: signal(SignalKind::interrupt())?,
-            terminations: signal(SignalKind::terminate())?,
+            interrupts: unix::signal(SignalKind::interrupt())?,
+            terminations: unix::signal(SignalKind::terminate())?,
         })
     }
 
@@ -254,6 +333,7 @@ impl Signals {
 #[derive(Debug)]
 enum Outcome {
     Exited(ExitStatus),
+    Interrupted,
     Failed(anyhow::Error),
 }
 
@@ -269,7 +349,9 @@ impl fmt::Display for Outcome {
             Outcome::Exited(ExitStatus::Code(0)) => f.write_str("success"),
             Outcome::Exited(ExitStatus::Code(code)) => write!(f, "exit code {code}"),
             Outcome::Exited(ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
-            Outcome::Failed(err) => write!(f, "{err:#}"),
+            Outcome::Exited(ExitStatus::Unknown) => f.write_str("unknown exit status"),
+            Outcome::Interrupted => f.write_str("interrupted"),
+            Outcome::Failed(err) => f.write_str(&format_error(err.as_ref())),
         }
     }
 }
@@ -281,22 +363,34 @@ struct NextState {
     passed_steps: Vec<String>,
 }
 
-fn next_state(passed_steps: &[String], step: &Step, target: &Step, outcome: &Outcome) -> NextState {
+fn next_state(
+    passed_steps: &[String],
+    step_name: &str,
+    target: &StepRef<'_>,
+    outcome: &Outcome,
+) -> NextState {
     let mut passed_steps = passed_steps.to_vec();
-    if !outcome.succeeded() {
+    if matches!(outcome, Outcome::Interrupted) {
         return NextState {
-            status: TaskStatus::Draft,
-            target_step: target.name.clone(),
+            status: TaskStatus::Active,
+            target_step: target.name.to_owned(),
             passed_steps,
         };
     }
-    if !passed_steps.contains(&step.name) {
-        passed_steps.push(step.name.clone());
+    if !outcome.succeeded() {
+        return NextState {
+            status: TaskStatus::Draft,
+            target_step: target.name.to_owned(),
+            passed_steps,
+        };
     }
-    let (status, target_step) = match &target.on_complete {
-        _ if step.name != target.name => (TaskStatus::Active, target.name.clone()),
-        Some(next) => (TaskStatus::Active, next.clone()),
-        None => (TaskStatus::Finished, target.name.clone()),
+    if !passed_steps.iter().any(|s| s == step_name) {
+        passed_steps.push(step_name.to_owned());
+    }
+    let (status, target_step) = match target.on_complete {
+        _ if step_name != target.name => (TaskStatus::Active, target.name.to_owned()),
+        Some(next) => (TaskStatus::Active, next.to_owned()),
+        None => (TaskStatus::Finished, target.name.to_owned()),
     };
     NextState {
         status,
@@ -308,14 +402,14 @@ fn next_state(passed_steps: &[String], step: &Step, target: &Step, outcome: &Out
 #[cfg(test)]
 mod tests {
     use autopilot_common::{Effort, Model};
+    use chrono::DateTime;
     use serde_json::json;
 
     use super::*;
 
     fn render(template: &str, metadata: Option<Value>) -> Result<String, minijinja::Error> {
-        let workflow = Workflow {
-            steps: vec![step("greeting", None)],
-        };
+        let toml = "[[steps]]\nname = \"greeting\"\nprompt = \"Hi\"\n";
+        let workflow = Workflow::from_toml_str(toml).unwrap();
         let task = Task {
             id: 42,
             project_id: 7,
@@ -324,21 +418,20 @@ mod tests {
             target_step: Some("greeting".to_owned()),
             passed_steps: Vec::new(),
             metadata,
-            created_at: Default::default(),
-            updated_at: Default::default(),
+            created_at: DateTime::default(),
+            updated_at: DateTime::default(),
         };
         let metadata = TaskMetadata::parse(task.metadata.as_ref(), &workflow).unwrap();
         Templates::new().render(template, &task, &metadata.variables)
     }
 
-    fn step(name: &str, on_complete: Option<&str>) -> Step {
-        Step {
-            name: name.to_owned(),
-            prompt: "Hi".to_owned(),
+    fn step_ref<'a>(name: &'a str, on_complete: Option<&'a str>) -> StepRef<'a> {
+        StepRef {
+            name,
+            prompt: "Hi",
             model: Model::default(),
             effort: Effort::default(),
-            on_complete: on_complete.map(str::to_owned),
-            dependencies: Vec::new(),
+            on_complete,
         }
     }
 
@@ -528,12 +621,12 @@ mod tests {
     #[test]
     fn dependency_success_passes_it_and_keeps_target_step() {
         for on_complete in [Some("review"), None] {
-            let target = step("write_code", on_complete);
+            let target = step_ref("write_code", on_complete);
 
             assert_eq!(
                 next_state(
                     &names(&["create_worktree"]),
-                    &step("checkout_branch", None),
+                    "checkout_branch",
                     &target,
                     &success()
                 ),
@@ -548,31 +641,31 @@ mod tests {
 
     #[test]
     fn target_success_moves_task_to_on_complete_step() {
-        let target = step("greeting", Some("farewell"));
+        let target = step_ref("greeting", Some("farewell"));
 
         assert_eq!(
-            next_state(&names(&["prepare"]), &target, &target, &success()),
+            next_state(&names(&["prepare"]), target.name, &target, &success()),
             state(TaskStatus::Active, "farewell", &["prepare", "greeting"])
         );
     }
 
     #[test]
     fn target_success_on_last_step_finishes_task() {
-        let target = step("greeting", None);
+        let target = step_ref("greeting", None);
 
         assert_eq!(
-            next_state(&[], &target, &target, &success()),
+            next_state(&[], target.name, &target, &success()),
             state(TaskStatus::Finished, "greeting", &["greeting"])
         );
     }
 
     #[test]
     fn success_does_not_pass_a_step_twice() {
-        let target = step("greeting", None);
+        let target = step_ref("greeting", None);
         let passed = names(&["greeting", "prepare"]);
 
         assert_eq!(
-            next_state(&passed, &target, &target, &success()),
+            next_state(&passed, target.name, &target, &success()),
             state(TaskStatus::Finished, "greeting", &["greeting", "prepare"])
         );
     }
@@ -581,17 +674,30 @@ mod tests {
     fn failure_drafts_task_keeping_target_and_passed_steps() {
         let passed = names(&["create_worktree"]);
         for on_complete in [Some("farewell"), None] {
-            let target = step("greeting", on_complete);
-            for running in [step("prepare", None), target.clone()] {
+            let target = step_ref("greeting", on_complete);
+            for running in ["prepare", target.name] {
                 for outcome in failures() {
                     assert_eq!(
-                        next_state(&passed, &running, &target, &outcome),
+                        next_state(&passed, running, &target, &outcome),
                         state(TaskStatus::Draft, "greeting", &["create_worktree"]),
-                        "{} {outcome}",
-                        running.name
+                        "{running} {outcome}"
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn interrupted_keeps_task_active_without_touching_passed_steps() {
+        let passed = names(&["create_worktree"]);
+        let target = step_ref("greeting", Some("farewell"));
+
+        for running in ["prepare", target.name] {
+            assert_eq!(
+                next_state(&passed, running, &target, &Outcome::Interrupted),
+                state(TaskStatus::Active, "greeting", &["create_worktree"]),
+                "{running}"
+            );
         }
     }
 
@@ -602,6 +708,7 @@ mod tests {
             (Outcome::Exited(ExitStatus::Code(0)), "success"),
             (Outcome::Exited(ExitStatus::Code(3)), "exit code 3"),
             (Outcome::Exited(ExitStatus::Signal(2)), "signal 2"),
+            (Outcome::Interrupted, "interrupted"),
             (
                 Outcome::Failed(render_error),
                 "failed to render prompt: undefined value",

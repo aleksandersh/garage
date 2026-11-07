@@ -48,9 +48,22 @@ impl FromStr for Effort {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid effort '{0}': expected one of low, medium, high, xhigh, max")]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseEffortError(pub String);
+
+impl fmt::Display for ParseEffortError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let allowed: Vec<&str> = Effort::ALL.iter().map(|e| e.as_str()).collect();
+        write!(
+            f,
+            "invalid effort '{}': expected one of {}",
+            self.0,
+            allowed.join(", ")
+        )
+    }
+}
+
+impl std::error::Error for ParseEffortError {}
 
 #[cfg(test)]
 mod tests {
