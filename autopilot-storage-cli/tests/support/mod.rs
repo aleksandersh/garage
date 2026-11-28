@@ -25,6 +25,7 @@ pub fn succeeds(output: &Output) -> Value {
     serde_json::from_str(&stdout).unwrap()
 }
 
+#[allow(dead_code)]
 pub fn fails(output: &Output, code: i32) -> String {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr).into_owned();

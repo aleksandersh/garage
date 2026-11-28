@@ -1,27 +1,22 @@
 # Project specification
 
-This project is a very small task-tracker based on the SQLite database.
+Autopilot CLI is an agentic workflow execution engine. It stores tasks in SQLite, reads multi-step
+workflow definitions from TOML, resolves step dependencies, and executes each step by launching
+Claude Code in non-interactive mode. Shell scripts provide a user-facing workflow on top of the
+storage CLI.
 
-## Project structure
+## Architecture
 
-- autopilot-cli/
-    - target/
-    - autopilot-common/
-        - src/
-    - autopilot-storage-cli/
-        - src/
-            - main.rs
-    - autopilot-storage/
-        - src/
-    - autopilot-executor/
-        - src/
-            - main.rs
-    - autopilot-server/
-        - src/
-            - main.rs
-    - autopilot-workflow/
-        - src/
-            - main.rs
+The system has three parts:
+
+- **Storage** — SQLite-backed persistence for projects and tasks. Tracks task status, target step,
+  passed steps, and metadata. Exposed as a Rust library and a standalone CLI.
+- **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
+  prompts, dependencies, and execution parameters (model, effort). Renders step prompts as
+  `minijinja` templates with task metadata as variables.
+- **Server** — polls storage for active tasks, resolves the next step for each task using the
+  workflow, renders and executes step prompts via the executor, and writes results back to storage.
+  Runs up to N tasks concurrently, each in its own Claude process.
 
 ## Applications and libraries
 
@@ -77,6 +72,43 @@ The task metadata can override the model and effort of the workflow steps:
 
 The `git_worktree` top-level key of the task metadata names a git worktree for Claude to create and
 work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT`.
+
+##### Logging
+
+The server logs task lifecycle and step lifecycle lines. `<task>` is `task <id> '<name>'` or
+`task <id>` when the task has no name. `<outcome>` is the result of the step: `success`,
+`exit code <n>`, `signal <n>`, `unknown exit status`, `interrupted`, or the error text.
+
+- Task run starts: `<task>: started, target step '<target>'`.
+- Step starts: `<task>: step '<step>' started`.
+- Step finishes, result saved: `<task>: step '<step>' finished: <outcome>`.
+- Step crashes: `<task>: step '<step>' crashed`.
+- Step finishes, result discarded: `<task>: step '<step>' finished: <outcome>, task changed during
+  the run, result discarded`.
+- Step finishes, result cannot be saved: `<task>: step '<step>' finished: <outcome>, failed to save
+  the result after <n> attempts: <error>`.
+- Save retry: `<task>: step '<step>' finished: <outcome>, failed to save (attempt <i>/<n>):
+  <error>`.
+- Claude output header: `<task>: step '<step>' claude output`.
+- Target step passed: `<task>: finished, now FINISHED: target step '<target>' passed`.
+- Step failed: `<task>: finished, now DRAFT: step '<step>' failed`.
+- Step crashed: `<task>: finished, now DRAFT: step '<step>' crashed`.
+- Status changed during the run: `<task>: finished, now <STATUS>: status changed during step
+  '<step>'`.
+- Server stopped during the step: `<task>: stopped, still ACTIVE: step '<step>' interrupted`.
+
+A task run starts when the server begins the first step of a task and ends when the target step
+passes, a step fails or crashes, the task status changes during a step, or the server stops during
+a step. A dependency that passes does not end the run; the next step continues the same run without
+a new task start line. After a restart, the first step of an active task begins a new run. A
+discarded result or a result that cannot be saved does not end the run.
+
+##### Prompt execution
+
+For each step the server renders the step's prompt template via `minijinja` with the task metadata
+as template variables (see Template for prompts) and passes the result to the executor. The executor
+runs Claude Code in non-interactive mode with `auto` permission mode in the project directory,
+using the step's model and effort (or the task overrides if present).
 
 ##### CLI
 
@@ -193,6 +225,27 @@ Output of all the commands should be always in JSON format.
 
 - `AUTOPILOT_DB_URL` - sqlite db url.
 - `AUTOPILOT_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
+
+## Workflow scripts
+
+Shell scripts in `.scripts/` provide a user-facing workflow on top of the storage CLI. The default
+workflow TOML defines the step chain: `prd` → `implement_prd` → `verify_quality` →
+`fast_development` → `git:commit_changes`.
+
+- `add_prd_task.sh <proposal_path>` — creates an `ACTIVE` task targeting the `prd` step with the
+  proposal's absolute path in the `proposal_path` metadata key.
+- `execute_prd.sh <task_id>` — continues a finished PRD task to implementation. Validates that the
+  task exists, has status `FINISHED` and target step `prd`. Updates it to status `ACTIVE` with
+  target step `fast_development`. Exits non-zero with a descriptive error if validation fails.
+- `add_fast_development_task.sh <prd_path>` — creates a new `ACTIVE` task targeting
+  `fast_development` with the `prd` step already passed.
+- `move_to_fast_development.sh <prd_path>` — finds the latest task matching the given PRD path,
+  validates it is `FINISHED` on `prd`, and updates it to `ACTIVE` with target step
+  `fast_development`.
+- `git_commit_changes.sh <task_id>` — continues a finished fast-development task to commit. Validates
+  that the task exists, has status `FINISHED` and target step `fast_development`. Updates it to
+  status `ACTIVE` with target step `git:commit_changes`. Exits non-zero with a descriptive error if
+  validation fails.
 
 ## Tech stack
 

@@ -394,9 +394,9 @@ async fn invalid_override_drafts_task_without_starting_claude() {
 
     let stderr = stderr(&aps.stop().await);
     assert!(!f.started());
-    for (task, (_, _, reason)) in tasks.iter().zip(&cases) {
-        let reason = format!("task {}: {reason}", task.id);
-        assert!(stderr.contains(&reason), "{stderr}");
+    for (task, (step, _, reason)) in tasks.iter().zip(&cases) {
+        let expected = format!("task {}: step '{step}' finished: {reason}", task.id);
+        assert!(stderr.contains(&expected), "{stderr}");
     }
 }
 
@@ -426,7 +426,10 @@ async fn override_keys_are_not_template_variables() {
 
     let stderr = stderr(&aps.stop().await);
     assert!(
-        stderr.contains(&format!("task {}: failed to render prompt: ", echo.id)),
+        stderr.contains(&format!(
+            "task {}: step 'echo' finished: failed to render prompt: ",
+            echo.id
+        )),
         "{stderr}"
     );
     assert_eq!(
@@ -517,8 +520,11 @@ async fn invalid_git_worktree_drafts_task_without_starting_claude() {
     let stderr = stderr(&aps.stop().await);
     assert!(!f.started());
     for (task, (_, problem)) in tasks.iter().zip(&cases) {
-        let reason = format!("task {}: invalid 'git_worktree': {problem}", task.id);
-        assert!(stderr.contains(&reason), "{stderr}");
+        let expected = format!(
+            "task {}: step 'greeting' finished: invalid 'git_worktree': {problem}",
+            task.id
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
     }
 }
 
@@ -561,18 +567,24 @@ async fn runs_dependencies_in_order_before_target_step() {
     assert!(
         stripped.starts_with(concat!(
             "server started\n",
-            "task 1: running step 'create_worktree'\n",
-            "task 1: success, now ACTIVE on target step 'write_code'\n",
-            "task 1: running step 'checkout_branch'\n",
+            "task 1: started, target step 'write_code'\n",
+            "task 1: step 'create_worktree' started\n",
+            "task 1: step 'create_worktree' finished: success\n",
+            "task 1: step 'checkout_branch' started\n",
         )),
         "{stripped}"
     );
     assert!(
         stripped.ends_with(concat!(
-            "task 1: running step 'write_code'\n",
-            "task 1: success, now FINISHED on target step 'write_code'\n",
+            "task 1: step 'write_code' started\n",
+            "task 1: step 'write_code' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'write_code' passed\n",
         )),
         "{stripped}"
+    );
+    assert!(
+        !stripped.contains("started, target step 'write_code'\ntask 1: started,"),
+        "task start line should appear only once: {stripped}"
     );
 }
 
@@ -603,8 +615,9 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
     let stripped = strip_timestamps(&stderr(&aps.stop().await));
     assert!(
         stripped.contains(concat!(
-            "task 1: running step 'checkout_branch'\n",
-            "task 1: exit code 3, now DRAFT on target step 'write_code'\n",
+            "task 1: step 'checkout_branch' started\n",
+            "task 1: step 'checkout_branch' finished: exit code 3\n",
+            "task 1: finished, now DRAFT: step 'checkout_branch' failed\n",
         )),
         "{stripped}"
     );
@@ -703,8 +716,9 @@ async fn target_success_finishes_task_without_advancement() {
     assert_eq!(finished.passed_steps, ["prepare", "code"]);
     assert!(
         stripped.contains(concat!(
-            "task 1: running step 'code'\n",
-            "task 1: success, now FINISHED on target step 'code'\n",
+            "task 1: step 'code' started\n",
+            "task 1: step 'code' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'code' passed\n",
         )),
         "{stripped}"
     );
@@ -953,8 +967,11 @@ async fn missing_variable_drafts_task_without_starting_claude() {
     let stderr = stderr(&aps.stop().await);
     assert!(!f.started());
     for task in &tasks {
-        let reason = format!("task {}: failed to render prompt: ", task.id);
-        assert!(stderr.contains(&reason), "{stderr}");
+        let expected = format!(
+            "task {}: step 'greeting' finished: failed to render prompt: ",
+            task.id
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
     }
     assert!(stderr.contains("user_name"), "{stderr}");
 }
@@ -981,7 +998,11 @@ async fn non_zero_exit_drafts_task_on_its_step() {
 
     let stderr = stderr(&aps.stop().await);
     assert!(
-        stderr.contains("task 1: exit code 3, now DRAFT on target step 'greeting'"),
+        stderr.contains("task 1: step 'greeting' finished: exit code 3"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now DRAFT: step 'greeting' failed"),
         "{stderr}"
     );
     assert_eq!(f.prompts(), [GREETING]);
@@ -1072,7 +1093,15 @@ async fn prints_claude_output_between_progress_lines() {
     assert_eq!(stdout(&output), "out\n");
     assert_eq!(
         strip_timestamps(&stderr(&output)),
-        "server started\ntask 1: running step 'farewell'\ntask 1: claude output\nerr\ntask 1: success, now FINISHED on target step 'farewell'\n"
+        concat!(
+            "server started\n",
+            "task 1: started, target step 'farewell'\n",
+            "task 1: step 'farewell' started\n",
+            "task 1: step 'farewell' claude output\n",
+            "err\n",
+            "task 1: step 'farewell' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'farewell' passed\n",
+        )
     );
 }
 
@@ -1107,7 +1136,11 @@ async fn interrupt_stops_running_claude_and_keeps_task_active() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task 1: interrupted, now ACTIVE on target step 'greeting'"),
+        stderr.contains("task 1: step 'greeting' finished: interrupted"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: stopped, still ACTIVE: step 'greeting' interrupted"),
         "{stderr}"
     );
     let kept = f.get(running.id).await;
@@ -1179,11 +1212,15 @@ async fn double_esc_exits_at_once_when_idle() {
     assert!(pressed.elapsed() < Duration::from_secs(1));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task 1: running step 'farewell'"),
+        stderr.contains("task 1: step 'farewell' started"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("task 1: success, now FINISHED on target step 'farewell'"),
+        stderr.contains("task 1: step 'farewell' finished: success"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now FINISHED: target step 'farewell' passed"),
         "{stderr}"
     );
     assert!(stderr.contains(HINT), "{stderr}");
@@ -1213,13 +1250,13 @@ async fn double_esc_saves_result_of_running_step_then_exits() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task 1: running step 'greeting'"),
+        stderr.contains("task 1: step 'greeting' started"),
         "{stderr}"
     );
     assert!(stderr.contains(HINT), "{stderr}");
     assert!(stderr.contains(WAITING), "{stderr}");
     assert!(
-        stderr.contains("task 1: success, now ACTIVE on target step 'farewell'"),
+        stderr.contains("task 1: step 'greeting' finished: success"),
         "{stderr}"
     );
     let saved = f.get(running.id).await;
@@ -1251,7 +1288,11 @@ async fn double_esc_saves_failure_of_running_step_then_exits() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task 1: exit code 3, now DRAFT on target step 'greeting'"),
+        stderr.contains("task 1: step 'greeting' finished: exit code 3"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now DRAFT: step 'greeting' failed"),
         "{stderr}"
     );
     let saved = f.get(running.id).await;
@@ -1279,7 +1320,11 @@ async fn signal_while_waiting_for_running_task_still_stops_claude() {
     let stderr = stderr(&output);
     assert!(stderr.contains(WAITING), "{stderr}");
     assert!(
-        stderr.contains("task 1: interrupted, now ACTIVE on target step 'greeting'"),
+        stderr.contains("task 1: step 'greeting' finished: interrupted"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: stopped, still ACTIVE: step 'greeting' interrupted"),
         "{stderr}"
     );
     let kept = f.get(running.id).await;
@@ -1351,7 +1396,7 @@ async fn cancelled_task_during_run_is_not_overwritten() {
     );
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task status changed to CANCELLED during the run"),
+        stderr.contains("task 1: finished, now CANCELLED: status changed during step 'greeting'"),
         "{stderr}"
     );
 }
@@ -1384,7 +1429,7 @@ async fn step_self_drafts_during_execution() {
     );
     let stderr = stderr(&output);
     assert!(
-        stderr.contains("task status changed to DRAFT during the run"),
+        stderr.contains("task 1: finished, now DRAFT: status changed during step 'greeting'"),
         "{stderr}"
     );
 }
@@ -1611,15 +1656,21 @@ async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
     let stderr = stderr(&output);
     assert!(stderr.contains(WAITING), "{stderr}");
     assert!(
-        stderr.contains(&format!("task {}: success, now FINISHED", a.id)),
+        stderr.contains(&format!(
+            "task {}: finished, now FINISHED: target step 'run' passed",
+            a.id
+        )),
         "{stderr}"
     );
     assert!(
-        stderr.contains(&format!("task {}: success, now FINISHED", b.id)),
+        stderr.contains(&format!(
+            "task {}: finished, now FINISHED: target step 'run' passed",
+            b.id
+        )),
         "{stderr}"
     );
     assert!(
-        !stderr.contains(&format!("task {}: running", queued.id)),
+        !stderr.contains(&format!("task {}: step", queued.id)),
         "{stderr}"
     );
     assert!(!f.stub_has("started_c"));
@@ -1680,11 +1731,17 @@ async fn named_task_includes_name_in_log_lines() {
     let stderr = stderr(&aps.stop().await);
     let label = format!("task {} 'deploy-api'", task.id);
     assert!(
-        stderr.contains(&format!("{label}: running step 'farewell'")),
+        stderr.contains(&format!("{label}: step 'farewell' started")),
         "{stderr}"
     );
     assert!(
-        stderr.contains(&format!("{label}: success, now FINISHED")),
+        stderr.contains(&format!("{label}: step 'farewell' finished: success")),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains(&format!(
+            "{label}: finished, now FINISHED: target step 'farewell' passed"
+        )),
         "{stderr}"
     );
 }
@@ -1699,7 +1756,7 @@ async fn unnamed_task_shows_only_id_in_log_lines() {
 
     let stderr = stderr(&aps.stop().await);
     assert!(
-        stderr.contains(&format!("task {}: running step 'farewell'", task.id)),
+        stderr.contains(&format!("task {}: step 'farewell' started", task.id)),
         "{stderr}"
     );
     assert!(
@@ -1876,4 +1933,174 @@ async fn failed_reload_while_idle_does_not_wake_server() {
     assert_eq!(f.get(task.id).await.status, TaskStatus::Active);
     assert_eq!(f.prompts().len(), 1);
     aps.stop().await;
+}
+
+#[tokio::test]
+async fn task_start_line_before_first_step_only() {
+    let f = Fixture::new("").await;
+    f.workflow(PIPELINE);
+    let task = f.task(Some("write_code"), feature()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "write_code")
+        .await;
+
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let start_count = stripped
+        .matches("task 1: started, target step 'write_code'")
+        .count();
+    assert_eq!(start_count, 1, "expected one task start line: {stripped}");
+    for step in PIPELINE_STEPS {
+        assert!(
+            stripped.contains(&format!("task 1: step '{step}' started")),
+            "missing step start for {step}: {stripped}"
+        );
+        assert!(
+            stripped.contains(&format!("task 1: step '{step}' finished: success")),
+            "missing step finish for {step}: {stripped}"
+        );
+    }
+    assert!(
+        stripped.contains("task 1: finished, now FINISHED: target step 'write_code' passed"),
+        "{stripped}"
+    );
+}
+
+#[tokio::test]
+async fn step_lines_never_contain_target_step_text() {
+    let f = Fixture::new("").await;
+    f.workflow(PIPELINE);
+    let task = f.task(Some("write_code"), feature()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "write_code")
+        .await;
+
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    for line in stripped.lines() {
+        let is_step_line = line.contains("step '")
+            && !line.contains("finished, now")
+            && !line.contains("stopped,")
+            && !line.contains("started, target step");
+        if is_step_line {
+            assert!(
+                !line.contains("target step"),
+                "step line should not contain 'target step': {line}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn claude_output_header_names_the_step() {
+    let f = Fixture::new("echo out; echo err >&2").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"greeting\"\n",
+        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "dependencies = [\"greeting\"]\n",
+    ));
+    let task = f.task(Some("farewell"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("task 1: step 'greeting' claude output"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: step 'farewell' claude output"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn restart_begins_new_task_run() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn(&INTERVAL);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+    aps.stop().await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Active),
+            passed_steps: Some(Vec::new()),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    let aps2 = f.spawn(&INTERVAL);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps2.stop().await);
+    assert!(
+        stderr.contains("task 1: started, target step 'farewell'"),
+        "restart should begin a new task run: {stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: step 'farewell' started"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn dependency_success_does_not_end_task_run() {
+    let f = Fixture::new("").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"greeting\"\n",
+        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "dependencies = [\"greeting\"]\n",
+    ));
+    let task = f.task(Some("farewell"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    assert!(
+        stripped.contains(concat!(
+            "task 1: step 'greeting' finished: success\n",
+            "task 1: step 'farewell' started\n",
+        )),
+        "no task finish or task start line between dependency and next step: {stripped}"
+    );
+    assert!(
+        !stripped.contains("task 1: step 'greeting' finished: success\ntask 1: finished,"),
+        "dependency success should not produce a task finish line: {stripped}"
+    );
+}
+
+#[tokio::test]
+async fn task_finish_line_on_failed_dependency() {
+    let f = Fixture::new("exit 3").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"greeting\"\n",
+        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "dependencies = [\"greeting\"]\n",
+    ));
+    let task = f.task(Some("farewell"), alex()).await;
+    let aps = f.spawn(&INTERVAL);
+
+    f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
+
+    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    assert!(
+        stripped.contains(concat!(
+            "task 1: started, target step 'farewell'\n",
+            "task 1: step 'greeting' started\n",
+            "task 1: step 'greeting' finished: exit code 3\n",
+            "task 1: finished, now DRAFT: step 'greeting' failed\n",
+        )),
+        "{stripped}"
+    );
+    assert!(
+        !stripped.contains("step 'farewell' started"),
+        "farewell should not have started: {stripped}"
+    );
 }
