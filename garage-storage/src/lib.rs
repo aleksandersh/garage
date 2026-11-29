@@ -1,3 +1,3 @@
 mod storage;
 
-pub use storage::{Storage, StorageError};
+pub use storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};

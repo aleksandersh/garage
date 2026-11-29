@@ -52,9 +52,17 @@ variables, handle signals, or interact with the terminal.
 - For a task it runs the next step towards the task's target step (see Target step and
   dependencies). The step prompt is rendered with the task metadata and executed by Claude in the
   project directory.
-- On success the step is added to the task's passed steps. When the target step passes, the task
-  becomes `FINISHED`. On failure the task becomes `DRAFT`.
-- If running a step crashes, the task becomes `DRAFT` and is not run again until the server
+- After a step finishes, the runner saves the result in a single transaction: it reads the current
+  task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and writes
+  only status and passed steps. Target step, metadata, name, and project are never written by the
+  runner, so changes made to them during a step are preserved.
+- On success the step is added to the task's current passed steps. When the finished step equals the
+  task's current target step, the task becomes `FINISHED`; otherwise it stays `ACTIVE`. On failure
+  the task becomes `DRAFT`. On interruption the task is left unchanged.
+- If the task is no longer `ACTIVE` when the result is saved, the result is discarded and the task
+  is left as it is.
+- If running a step crashes, the runner reads the fresh task and sets it to `DRAFT` only if it is
+  still `ACTIVE`, using the same transactional approach. The task is not run again until the server
   restarts.
 - Stop and reload events arrive through the injected `EventSource` trait. The CLI implements this
   trait by combining Unix signal listeners (SIGINT, SIGTERM for cancel; SIGUSR1 for reload) with

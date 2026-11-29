@@ -3,7 +3,7 @@ use garage_common::{
     NewProject, NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskProperty,
     TaskStatus, TaskUpdate,
 };
-use garage_storage::{Storage, StorageError};
+use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
 use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use tempfile::TempDir;
@@ -898,10 +898,9 @@ async fn update_to_missing_project_fails_and_keeps_task() {
 }
 
 #[tokio::test]
-async fn transition_task_succeeds_when_state_matches() {
+async fn save_step_result_saves_when_active() {
     let (f, created) = one_task(None).await;
-    let activated = f
-        .storage
+    f.storage
         .update_task(TaskUpdate {
             status: Some(TaskStatus::Active),
             ..update(created.id)
@@ -911,36 +910,33 @@ async fn transition_task_succeeds_when_state_matches() {
 
     let result = f
         .storage
-        .transition_task(
-            &activated,
-            TaskUpdate {
-                id: activated.id,
-                status: Some(TaskStatus::Finished),
-                passed_steps: Some(vec!["s1".to_owned()]),
-                ..TaskUpdate::default()
-            },
-        )
+        .save_step_result(created.id, |_fresh| {
+            Some(StepResultUpdate {
+                status: TaskStatus::Finished,
+                passed_steps: vec!["s1".to_owned()],
+            })
+        })
         .await
         .unwrap();
 
-    let transitioned = result.expect("transition should succeed");
-    assert_eq!(transitioned.status, TaskStatus::Finished);
-    assert_eq!(transitioned.passed_steps, ["s1"]);
-    assert_eq!(task(&f.storage, created.id).await, transitioned);
+    let SaveStepResult::Saved(saved) = result else {
+        panic!("expected Saved, got {result:?}");
+    };
+    assert_eq!(saved.status, TaskStatus::Finished);
+    assert_eq!(saved.passed_steps, ["s1"]);
+    assert_eq!(task(&f.storage, created.id).await, saved);
 }
 
 #[tokio::test]
-async fn transition_task_returns_none_when_status_changed() {
+async fn save_step_result_unchanged_when_not_active() {
     let (f, created) = one_task(None).await;
-    let activated = f
-        .storage
+    f.storage
         .update_task(TaskUpdate {
             status: Some(TaskStatus::Active),
             ..update(created.id)
         })
         .await
         .unwrap();
-
     f.storage
         .update_task(TaskUpdate {
             status: Some(TaskStatus::Cancelled),
@@ -951,28 +947,23 @@ async fn transition_task_returns_none_when_status_changed() {
 
     let result = f
         .storage
-        .transition_task(
-            &activated,
-            TaskUpdate {
-                id: activated.id,
-                status: Some(TaskStatus::Finished),
-                passed_steps: Some(vec!["s1".to_owned()]),
-                ..TaskUpdate::default()
-            },
-        )
+        .save_step_result(created.id, |_fresh| {
+            panic!("decide must not be called when task is not ACTIVE");
+        })
         .await
         .unwrap();
 
-    assert!(result.is_none());
-    let current = task(&f.storage, created.id).await;
-    assert_eq!(current.status, TaskStatus::Cancelled);
+    let SaveStepResult::Unchanged(unchanged) = result else {
+        panic!("expected Unchanged, got {result:?}");
+    };
+    assert_eq!(unchanged.status, TaskStatus::Cancelled);
+    assert_eq!(task(&f.storage, created.id).await, unchanged);
 }
 
 #[tokio::test]
-async fn transition_task_returns_none_when_passed_steps_changed() {
+async fn save_step_result_unchanged_when_decide_returns_none() {
     let (f, created) = one_task(None).await;
-    let activated = f
-        .storage
+    f.storage
         .update_task(TaskUpdate {
             status: Some(TaskStatus::Active),
             ..update(created.id)
@@ -980,45 +971,27 @@ async fn transition_task_returns_none_when_passed_steps_changed() {
         .await
         .unwrap();
 
-    f.storage
-        .update_task(TaskUpdate {
-            passed_steps: Some(vec!["extra".to_owned()]),
-            ..update(created.id)
-        })
-        .await
-        .unwrap();
-
     let result = f
         .storage
-        .transition_task(
-            &activated,
-            TaskUpdate {
-                id: activated.id,
-                status: Some(TaskStatus::Finished),
-                ..TaskUpdate::default()
-            },
-        )
+        .save_step_result(created.id, |_fresh| None)
         .await
         .unwrap();
 
-    assert!(result.is_none());
+    let SaveStepResult::Unchanged(unchanged) = result else {
+        panic!("expected Unchanged, got {result:?}");
+    };
+    assert_eq!(unchanged.status, TaskStatus::Active);
+    assert_eq!(task(&f.storage, created.id).await, unchanged);
 }
 
 #[tokio::test]
-async fn transition_task_returns_none_when_target_step_changed() {
-    let (f, created) = one_task(None).await;
-    let activated = f
-        .storage
+async fn save_step_result_only_writes_status_and_passed_steps() {
+    let (f, created) = one_task(Some(json!({"branch": "main"}))).await;
+    f.storage
         .update_task(TaskUpdate {
             status: Some(TaskStatus::Active),
-            ..update(created.id)
-        })
-        .await
-        .unwrap();
-
-    f.storage
-        .update_task(TaskUpdate {
-            target_step: Some("different".to_owned()),
+            name: Some("original-name".to_owned()),
+            target_step: Some("original-target".to_owned()),
             ..update(created.id)
         })
         .await
@@ -1026,22 +999,28 @@ async fn transition_task_returns_none_when_target_step_changed() {
 
     let result = f
         .storage
-        .transition_task(
-            &activated,
-            TaskUpdate {
-                id: activated.id,
-                status: Some(TaskStatus::Finished),
-                ..TaskUpdate::default()
-            },
-        )
+        .save_step_result(created.id, |_fresh| {
+            Some(StepResultUpdate {
+                status: TaskStatus::Finished,
+                passed_steps: vec!["s1".to_owned()],
+            })
+        })
         .await
         .unwrap();
 
-    assert!(result.is_none());
+    let SaveStepResult::Saved(saved) = result else {
+        panic!("expected Saved, got {result:?}");
+    };
+    assert_eq!(saved.status, TaskStatus::Finished);
+    assert_eq!(saved.passed_steps, ["s1"]);
+    assert_eq!(saved.name.as_deref(), Some("original-name"));
+    assert_eq!(saved.target_step.as_deref(), Some("original-target"));
+    assert_eq!(saved.metadata, Some(json!({"branch": "main"})));
+    assert_eq!(saved.project_id, created.project_id);
 }
 
 #[tokio::test]
-async fn transition_task_with_null_target_step_matches_null() {
+async fn save_step_result_with_null_passed_steps() {
     let f = fixture().await;
     f.storage
         .create_project(NewProject::default())
@@ -1051,26 +1030,89 @@ async fn transition_task_with_null_target_step_matches_null() {
         .storage
         .create_task(NewTask {
             status: Some(TaskStatus::Active),
+            target_step: Some("s1".to_owned()),
             ..new_task(1)
         })
         .await
         .unwrap();
-    assert_eq!(created.target_step, None);
+    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
+    sqlx::query("UPDATE tasks SET passed_steps = NULL WHERE id = ?1")
+        .bind(created.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
 
     let result = f
         .storage
-        .transition_task(
-            &created,
-            TaskUpdate {
-                id: created.id,
-                status: Some(TaskStatus::Finished),
-                ..TaskUpdate::default()
-            },
-        )
+        .save_step_result(created.id, |fresh| {
+            assert_eq!(fresh.passed_steps, Vec::<String>::new());
+            Some(StepResultUpdate {
+                status: TaskStatus::Finished,
+                passed_steps: vec!["s1".to_owned()],
+            })
+        })
         .await
         .unwrap();
 
-    assert!(result.is_some());
+    let SaveStepResult::Saved(saved) = result else {
+        panic!("expected Saved, got {result:?}");
+    };
+    assert_eq!(saved.status, TaskStatus::Finished);
+    assert_eq!(saved.passed_steps, ["s1"]);
+}
+
+#[tokio::test]
+async fn save_step_result_decide_sees_fresh_state() {
+    let (f, created) = one_task(None).await;
+    f.storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            passed_steps: Some(vec!["a".to_owned()]),
+            target_step: Some("c".to_owned()),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    let result = f
+        .storage
+        .save_step_result(created.id, |fresh| {
+            assert_eq!(fresh.passed_steps, ["a"]);
+            assert_eq!(fresh.target_step.as_deref(), Some("c"));
+            let mut passed = fresh.passed_steps.clone();
+            passed.push("b".to_owned());
+            Some(StepResultUpdate {
+                status: TaskStatus::Active,
+                passed_steps: passed,
+            })
+        })
+        .await
+        .unwrap();
+
+    let SaveStepResult::Saved(saved) = result else {
+        panic!("expected Saved, got {result:?}");
+    };
+    assert_eq!(saved.passed_steps, ["a", "b"]);
+    assert_eq!(saved.target_step.as_deref(), Some("c"));
+}
+
+#[tokio::test]
+async fn save_step_result_not_found() {
+    let f = fixture().await;
+
+    let err = f
+        .storage
+        .save_step_result(999, |_| {
+            Some(StepResultUpdate {
+                status: TaskStatus::Draft,
+                passed_steps: Vec::new(),
+            })
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, StorageError::TaskNotFound(999)), "{err:?}");
 }
 
 #[tokio::test]

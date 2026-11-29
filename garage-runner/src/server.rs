@@ -7,9 +7,9 @@ use std::sync;
 use std::time::Duration;
 
 use anyhow::Context;
-use garage_common::{ProjectFilter, Task, TaskFilter, TaskStatus, TaskUpdate, format_error};
+use garage_common::{ProjectFilter, Task, TaskFilter, TaskStatus, format_error};
 use garage_executor::{Executor, ExitStatus, Output, Request};
-use garage_storage::{Storage, StorageError};
+use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
 use garage_workflow::Workflow;
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
@@ -209,83 +209,56 @@ impl Server {
         stderr.flush().await
     }
 
-    async fn save_with_retry(
-        &self,
-        task: &Task,
-        step: &StepSpec,
-        target: &StepSpec,
-        outcome: &Outcome,
-    ) -> bool {
-        let label = task_label(task.id, task.name.as_deref());
-        let step_finished = format!("{label}: step '{}' finished: {outcome}", step.name);
+    async fn save_with_retry(&self, task: &Task, step: &StepSpec, outcome: &Outcome) -> bool {
+        let fallback_label = task_label(task.id, task.name.as_deref());
         let mut delay = Duration::from_millis(100);
         for attempt in 0..=MAX_RETRIES {
-            let current = match self.storage.get_task(task.id).await {
-                Ok(current) => current,
-                Err(err) => {
-                    if attempt < MAX_RETRIES {
-                        warn!(
-                            "{step_finished}, failed to save (attempt {}/{}): {}",
-                            attempt + 1,
-                            MAX_RETRIES,
-                            format_error(&err)
-                        );
-                        tokio::time::sleep(delay).await;
-                        delay = (delay * 2).min(Duration::from_secs(5));
-                        continue;
+            let step_name = step.name.clone();
+            let result = self
+                .storage
+                .save_step_result(task.id, |fresh| {
+                    if matches!(outcome, Outcome::Interrupted) {
+                        return None;
                     }
-                    error!(
-                        "{step_finished}, failed to save the result after {} attempts: {}",
-                        MAX_RETRIES + 1,
-                        format_error(&err)
-                    );
-                    return false;
-                }
-            };
-            if current.status != TaskStatus::Active {
-                info!("{step_finished}");
-                info!(
-                    "{label}: finished, now {}: status changed during step '{}'",
-                    current.status, step.name
-                );
-                return true;
-            }
-            let next = next_state(&current.passed_steps, &step.name, target, outcome);
-            let update = TaskUpdate {
-                id: task.id,
-                status: Some(next.status),
-                target_step: Some(next.target_step.clone()),
-                passed_steps: Some(next.passed_steps.clone()),
-                ..TaskUpdate::default()
-            };
-            match self.storage.transition_task(&current, update).await {
-                Ok(Some(saved)) => {
-                    info!("{step_finished}");
+                    let target = fresh.target_step.as_deref().unwrap_or("");
+                    Some(next_state(&fresh.passed_steps, &step_name, target, outcome))
+                })
+                .await;
+            match result {
+                Ok(SaveStepResult::Saved(saved)) => {
+                    let label = task_label(task.id, saved.name.as_deref());
+                    info!("{label}: step '{}' finished: {outcome}", step.name);
                     match saved.status {
                         TaskStatus::Finished => {
-                            info!(
-                                "{label}: finished, now FINISHED: target step '{}' passed",
-                                target.name
-                            );
+                            let target = saved.target_step.as_deref().unwrap_or("");
+                            info!("{label}: finished, now FINISHED: target step '{target}' passed");
                         }
                         TaskStatus::Draft => {
                             info!("{label}: finished, now DRAFT: step '{}' failed", step.name);
-                        }
-                        TaskStatus::Active if matches!(outcome, Outcome::Interrupted) => {
-                            info!(
-                                "{label}: stopped, still ACTIVE: step '{}' interrupted",
-                                step.name
-                            );
                         }
                         _ => return false,
                     }
                     return true;
                 }
-                Ok(None) => {
-                    warn!("{step_finished}, task changed during the run, result discarded");
-                    return false;
+                Ok(SaveStepResult::Unchanged(fresh)) => {
+                    let label = task_label(task.id, fresh.name.as_deref());
+                    info!("{label}: step '{}' finished: {outcome}", step.name);
+                    if fresh.status == TaskStatus::Active {
+                        info!(
+                            "{label}: stopped, still ACTIVE: step '{}' interrupted",
+                            step.name
+                        );
+                    } else {
+                        info!(
+                            "{label}: finished, now {}: status changed during step '{}'",
+                            fresh.status, step.name
+                        );
+                    }
+                    return true;
                 }
                 Err(err) => {
+                    let step_finished =
+                        format!("{fallback_label}: step '{}' finished: {outcome}", step.name);
                     if attempt < MAX_RETRIES {
                         warn!(
                             "{step_finished}, failed to save (attempt {}/{}): {}",
@@ -311,51 +284,43 @@ impl Server {
     async fn draft_crashed(&self, id: i64) {
         let step_name = self.running_steps.lock().unwrap().remove(&id);
         self.open_runs.lock().unwrap().remove(&id);
-        let task = match self.storage.get_task(id).await {
-            Ok(task) => task,
-            Err(err) => {
-                error!(
-                    "task {id}: crashed, failed to read the task: {}",
-                    format_error(&err)
-                );
-                return;
-            }
-        };
-        let label = task_label(id, task.name.as_deref());
-        if let Some(step) = &step_name {
-            info!("{label}: step '{step}' crashed");
-        }
-        if task.status != TaskStatus::Active {
-            if let Some(step) = &step_name {
-                info!(
-                    "{label}: finished, now {}: status changed during step '{step}'",
-                    task.status
-                );
-            } else {
-                warn!("{label}: crashed, task changed during the run, leaving it as is");
-            }
-            return;
-        }
-        let update = TaskUpdate {
-            id,
-            status: Some(TaskStatus::Draft),
-            ..TaskUpdate::default()
-        };
-        match self.storage.transition_task(&task, update).await {
-            Ok(Some(_)) => {
+        match self
+            .storage
+            .save_step_result(id, |fresh| {
+                Some(StepResultUpdate {
+                    status: TaskStatus::Draft,
+                    passed_steps: fresh.passed_steps.clone(),
+                })
+            })
+            .await
+        {
+            Ok(SaveStepResult::Saved(saved)) => {
+                let label = task_label(id, saved.name.as_deref());
                 if let Some(step) = &step_name {
+                    info!("{label}: step '{step}' crashed");
                     info!("{label}: finished, now DRAFT: step '{step}' crashed");
                 } else {
                     info!("{label}: crashed, now DRAFT");
                 }
             }
-            Ok(None) => {
-                warn!("{label}: crashed, task changed during the run, leaving it as is");
+            Ok(SaveStepResult::Unchanged(task)) => {
+                let label = task_label(id, task.name.as_deref());
+                if let Some(step) = &step_name {
+                    info!("{label}: step '{step}' crashed");
+                    info!(
+                        "{label}: finished, now {}: status changed during step '{step}'",
+                        task.status
+                    );
+                } else {
+                    warn!("{label}: crashed, task changed during the run, leaving it as is");
+                }
             }
-            Err(err) => error!(
-                "{label}: crashed, failed to update the task: {}",
-                format_error(&err)
-            ),
+            Err(err) => {
+                error!(
+                    "task {id}: crashed, failed to read the task: {}",
+                    format_error(&err)
+                );
+            }
         }
     }
 }
@@ -397,7 +362,7 @@ impl Worker for Server {
             Ok(request) => self.execute(&label, &step.name, request, shutdown).await,
             Err(err) => Outcome::Failed(err),
         };
-        let run_ended = self.save_with_retry(&task, &step, &target, &outcome).await;
+        let run_ended = self.save_with_retry(&task, &step, &outcome).await;
         if run_ended {
             self.open_runs.lock().unwrap().remove(&task.id);
         }
@@ -471,45 +436,29 @@ impl fmt::Display for Outcome {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-struct NextState {
-    status: TaskStatus,
-    target_step: String,
-    passed_steps: Vec<String>,
-}
-
 fn next_state(
     passed_steps: &[String],
     step_name: &str,
-    target: &StepSpec,
+    target_step: &str,
     outcome: &Outcome,
-) -> NextState {
+) -> StepResultUpdate {
     let mut passed_steps = passed_steps.to_vec();
-    if matches!(outcome, Outcome::Interrupted) {
-        return NextState {
-            status: TaskStatus::Active,
-            target_step: target.name.clone(),
-            passed_steps,
-        };
-    }
     if !outcome.succeeded() {
-        return NextState {
+        return StepResultUpdate {
             status: TaskStatus::Draft,
-            target_step: target.name.clone(),
             passed_steps,
         };
     }
     if !passed_steps.iter().any(|s| s == step_name) {
         passed_steps.push(step_name.to_owned());
     }
-    let status = if step_name == target.name {
+    let status = if step_name == target_step {
         TaskStatus::Finished
     } else {
         TaskStatus::Active
     };
-    NextState {
+    StepResultUpdate {
         status,
-        target_step: target.name.clone(),
         passed_steps,
     }
 }
@@ -517,7 +466,6 @@ fn next_state(
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
-    use garage_common::{Effort, Model};
     use serde_json::json;
 
     use super::*;
@@ -540,23 +488,13 @@ mod tests {
         Templates::new().render(template, &task, &metadata.variables)
     }
 
-    fn step_ref(name: &str) -> StepSpec {
-        StepSpec {
-            name: name.to_owned(),
-            prompt: "Hi".to_owned(),
-            model: Model::default(),
-            effort: Effort::default(),
-        }
-    }
-
     fn names(names: &[&str]) -> Vec<String> {
         names.iter().map(|&name| name.to_owned()).collect()
     }
 
-    fn state(status: TaskStatus, target_step: &str, passed_steps: &[&str]) -> NextState {
-        NextState {
+    fn result(status: TaskStatus, passed_steps: &[&str]) -> StepResultUpdate {
+        StepResultUpdate {
             status,
-            target_step: target_step.to_owned(),
             passed_steps: names(passed_steps),
         }
     }
@@ -733,71 +671,47 @@ mod tests {
     }
 
     #[test]
-    fn dependency_success_passes_it_and_keeps_target_step() {
-        let target = step_ref("write_code");
-
+    fn dependency_success_passes_it_and_stays_active() {
         assert_eq!(
             next_state(
                 &names(&["create_worktree"]),
                 "checkout_branch",
-                &target,
+                "write_code",
                 &success()
             ),
-            state(
-                TaskStatus::Active,
-                "write_code",
-                &["create_worktree", "checkout_branch"]
-            )
+            result(TaskStatus::Active, &["create_worktree", "checkout_branch"])
         );
     }
 
     #[test]
     fn target_success_finishes_task() {
-        let target = step_ref("greeting");
-
         assert_eq!(
-            next_state(&[], &target.name, &target, &success()),
-            state(TaskStatus::Finished, "greeting", &["greeting"])
+            next_state(&[], "greeting", "greeting", &success()),
+            result(TaskStatus::Finished, &["greeting"])
         );
     }
 
     #[test]
     fn success_does_not_pass_a_step_twice() {
-        let target = step_ref("greeting");
         let passed = names(&["greeting", "prepare"]);
 
         assert_eq!(
-            next_state(&passed, &target.name, &target, &success()),
-            state(TaskStatus::Finished, "greeting", &["greeting", "prepare"])
+            next_state(&passed, "greeting", "greeting", &success()),
+            result(TaskStatus::Finished, &["greeting", "prepare"])
         );
     }
 
     #[test]
-    fn failure_drafts_task_keeping_target_and_passed_steps() {
+    fn failure_drafts_task_keeping_passed_steps() {
         let passed = names(&["create_worktree"]);
-        let target = step_ref("greeting");
-        for running in ["prepare", &target.name] {
+        for running in ["prepare", "greeting"] {
             for outcome in failures() {
                 assert_eq!(
-                    next_state(&passed, running, &target, &outcome),
-                    state(TaskStatus::Draft, "greeting", &["create_worktree"]),
+                    next_state(&passed, running, "greeting", &outcome),
+                    result(TaskStatus::Draft, &["create_worktree"]),
                     "{running} {outcome}"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn interrupted_keeps_task_active_without_touching_passed_steps() {
-        let passed = names(&["create_worktree"]);
-        let target = step_ref("greeting");
-
-        for running in ["prepare", &target.name] {
-            assert_eq!(
-                next_state(&passed, running, &target, &Outcome::Interrupted),
-                state(TaskStatus::Active, "greeting", &["create_worktree"]),
-                "{running}"
-            );
         }
     }
 

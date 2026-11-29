@@ -84,6 +84,18 @@ macro_rules! task_columns {
     };
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct StepResultUpdate {
+    pub status: TaskStatus,
+    pub passed_steps: Vec<String>,
+}
+
+#[derive(Debug)]
+pub enum SaveStepResult {
+    Saved(Task),
+    Unchanged(Task),
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
     #[error("failed to open database '{url}'")]
@@ -321,41 +333,23 @@ impl Storage {
         row.ok_or(StorageError::TaskNotFound(id))?.try_into()
     }
 
-    pub async fn transition_task(
+    pub async fn save_step_result(
         &self,
-        expected: &Task,
-        update: TaskUpdate,
-    ) -> Result<Option<Task>, StorageError> {
-        let id = expected.id;
-        let row: Option<TaskRow> = sqlx::query_as(concat!(
-            "UPDATE tasks SET
-                status = COALESCE(?1, status),
-                target_step = COALESCE(?2, target_step),
-                passed_steps = COALESCE(jsonb(?3), passed_steps),
-                updated_at = ?4
-             WHERE id = ?5
-               AND status = ?6
-               AND target_step IS ?7
-               AND json(passed_steps) = ?8
-             RETURNING ",
-            task_columns!()
-        ))
-        .bind(update.status.map(TaskStatus::as_str))
-        .bind(update.target_step)
-        .bind(
-            update
-                .passed_steps
-                .map(|passed_steps| Value::from(passed_steps).to_string()),
-        )
-        .bind(now())
-        .bind(id)
-        .bind(expected.status.as_str())
-        .bind(expected.target_step.as_deref())
-        .bind(Value::from(expected.passed_steps.clone()).to_string())
-        .fetch_optional(&self.pool)
-        .await?;
+        id: i64,
+        decide: impl FnOnce(&Task) -> Option<StepResultUpdate>,
+    ) -> Result<SaveStepResult, StorageError> {
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
 
-        row.map(Task::try_from).transpose()
+        let result = save_step_result_inner(&mut conn, id, decide).await;
+
+        if result.is_ok() {
+            sqlx::query("COMMIT").execute(&mut *conn).await?;
+        } else {
+            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+        }
+
+        result
     }
 
     pub async fn set_task_property(&self, property: TaskProperty) -> Result<Task, StorageError> {
@@ -395,6 +389,49 @@ impl Storage {
             .await?;
         Ok(version)
     }
+}
+
+async fn save_step_result_inner(
+    conn: &mut SqliteConnection,
+    id: i64,
+    decide: impl FnOnce(&Task) -> Option<StepResultUpdate>,
+) -> Result<SaveStepResult, StorageError> {
+    let row: Option<TaskRow> = sqlx::query_as(concat!(
+        "SELECT ",
+        task_columns!(),
+        " FROM tasks WHERE id = ?1"
+    ))
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    let task: Task = row.ok_or(StorageError::TaskNotFound(id))?.try_into()?;
+
+    if task.status != TaskStatus::Active {
+        return Ok(SaveStepResult::Unchanged(task));
+    }
+
+    let Some(update) = decide(&task) else {
+        return Ok(SaveStepResult::Unchanged(task));
+    };
+
+    let row: TaskRow = sqlx::query_as(concat!(
+        "UPDATE tasks SET
+            status = ?1,
+            passed_steps = jsonb(?2),
+            updated_at = ?3
+         WHERE id = ?4
+         RETURNING ",
+        task_columns!()
+    ))
+    .bind(update.status.as_str())
+    .bind(Value::from(update.passed_steps).to_string())
+    .bind(now())
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    Ok(SaveStepResult::Saved(row.try_into()?))
 }
 
 async fn column_exists(

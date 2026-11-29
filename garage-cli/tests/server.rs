@@ -2135,3 +2135,148 @@ async fn task_finish_line_on_failed_dependency() {
         "farewell should not have started: {stripped}"
     );
 }
+
+#[tokio::test]
+async fn null_passed_steps_task_completes_without_rerun() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let db_path = f.path("autopilot.db");
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg(format!(
+            "UPDATE tasks SET passed_steps = NULL WHERE id = {}",
+            task.id
+        ))
+        .output()
+        .unwrap();
+    let aps = f.spawn_with_interval(1, &[]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(finished.passed_steps, ["farewell"]);
+    assert_eq!(f.prompts(), [FAREWELL]);
+}
+
+#[tokio::test]
+async fn target_step_change_during_run_is_preserved() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"greeting\"\n",
+        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "dependencies = [\"greeting\"]\n\n",
+        "[[steps]]\nname = \"review\"\nprompt = \"Review\"\n",
+        "dependencies = [\"greeting\", \"farewell\"]\n",
+    ));
+    let task = f.task(Some("farewell"), alex()).await;
+    let aps = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            target_step: Some("review".to_owned()),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.write("bin/release", "");
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    aps.stop().await;
+    assert_eq!(finished.target_step.as_deref(), Some("review"));
+    assert_eq!(f.prompts(), [GREETING, FAREWELL, "Review"]);
+}
+
+#[tokio::test]
+async fn name_change_during_run_is_preserved() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            name: Some("renamed".to_owned()),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.write("bin/release", "");
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(finished.name.as_deref(), Some("renamed"));
+    assert_eq!(finished.passed_steps, ["farewell"]);
+}
+
+#[tokio::test]
+async fn project_change_during_run_is_preserved() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let other_project = f.add_project(None).await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            project_id: Some(other_project),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    f.write("bin/release", "");
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    aps.stop().await;
+    assert_eq!(finished.project_id, other_project);
+    assert_eq!(finished.passed_steps, ["farewell"]);
+}
+
+#[tokio::test]
+async fn crash_recovery_respects_status_change() {
+    let f = Fixture::new(WAIT_FOR_SIGNAL).await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let aps = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Cancelled),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    aps.signal(libc::SIGINT);
+    let output = aps.finish().await;
+
+    let kept = f.get(task.id).await;
+    assert_eq!(kept.status, TaskStatus::Cancelled);
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("status changed during step 'greeting'"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn log_lines_reflect_post_save_target_step() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&aps.stop().await);
+    assert!(
+        stderr.contains("finished, now FINISHED: target step 'farewell' passed"),
+        "{stderr}"
+    );
+}
