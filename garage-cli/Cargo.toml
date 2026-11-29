@@ -1,0 +1,33 @@
+[package]
+name = "garage-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "garage"
+path = "src/main.rs"
+doc = false
+
+[lints]
+workspace = true
+
+[dependencies]
+garage-common.workspace = true
+garage-executor.workspace = true
+garage-storage.workspace = true
+garage-workflow.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+minijinja = { workspace = true, features = ["serde"] }
+rustix.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["io-std", "io-util", "signal", "sync", "time"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+libc.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

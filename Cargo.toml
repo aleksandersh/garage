@@ -1,12 +1,12 @@
 [workspace]
 resolver = "3"
 members = [
-    "autopilot-common",
-    "autopilot-executor",
-    "autopilot-server",
-    "autopilot-storage",
-    "autopilot-storage-cli",
-    "autopilot-workflow",
+    "garage-common",
+    "garage-executor",
+    "garage-cli",
+    "garage-storage",
+    "garage-storage-cli",
+    "garage-workflow",
 ]
 
 [workspace.package]
@@ -24,10 +24,10 @@ missing_panics_doc = "allow"
 must_use_candidate = "allow"
 
 [workspace.dependencies]
-autopilot-common = { path = "autopilot-common" }
-autopilot-executor = { path = "autopilot-executor" }
-autopilot-storage = { path = "autopilot-storage" }
-autopilot-workflow = { path = "autopilot-workflow" }
+garage-common = { path = "garage-common" }
+garage-executor = { path = "garage-executor" }
+garage-storage = { path = "garage-storage" }
+garage-workflow = { path = "garage-workflow" }
 anyhow = "1.0"
 chrono = { version = "0.4.45", default-features = false, features = ["now"] }
 clap = { version = "4.6", features = ["derive"] }
