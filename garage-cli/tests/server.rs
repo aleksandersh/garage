@@ -7,7 +7,7 @@ use garage_common::{NewTask, StorageConfig, TaskStatus, TaskUpdate};
 use serde_json::{Value, json};
 use support::{
     ESC, EXAMPLE, Fixture, Server, fails, is_running, sqlite_url, stderr, stdout, strip_ansi,
-    strip_timestamps, wait_until,
+    strip_timestamps, succeeds, wait_until,
 };
 use tempfile::TempDir;
 
@@ -2692,4 +2692,353 @@ async fn lost_task_stays_active_after_restart() {
     server2.stop().await;
 
     assert_eq!(finished.passed_steps, ["farewell"]);
+}
+
+const DEFAULT_PROPERTIES: &str = r#"[properties]
+model = "claude-opus-4-6"
+effort = "low"
+git_base_branch = "origin/main"
+
+"#;
+
+fn args(model: &str, effort: &str) -> String {
+    format!("-p --model {model} --effort {effort} --permission-mode auto")
+}
+
+#[tokio::test]
+async fn invalid_properties_exit_with_1_naming_the_key() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("greeting"), alex()).await;
+    let cases = [
+        (
+            "model = \"\"",
+            "properties.model: model must contain a non-whitespace character",
+        ),
+        (
+            "model = \"  \"",
+            "properties.model: model must contain a non-whitespace character",
+        ),
+        ("model = 4", "properties.model: expected a string, got 4"),
+        (
+            "effort = \"extreme\"",
+            "properties.effort: invalid effort 'extreme': expected one of low, medium, high, xhigh, max",
+        ),
+        (
+            "garage = \"x\"",
+            "properties.garage: the 'garage' key is reserved for Garage",
+        ),
+        (
+            "[properties.garage]\ntask_id = 1",
+            "properties.garage: the 'garage' key is reserved for Garage",
+        ),
+        (
+            "[properties.greeting]\nmodel = \"claude-fable-5-1\"",
+            "properties.greeting: key is the name of step #1; set the settings of a step in the step itself",
+        ),
+        (
+            "git_worktree = \"-x\"",
+            "properties.git_worktree: invalid worktree name '-x': must not start with '-'",
+        ),
+        (
+            "git_worktree = 1",
+            "properties.git_worktree: expected a string, got 1",
+        ),
+        (
+            "released = 2026-01-01",
+            "properties.released: date and time values have no JSON equivalent",
+        ),
+    ];
+
+    for (properties, violation) in cases {
+        f.workflow(&format!("[properties]\n{properties}\n\n{EXAMPLE}"));
+
+        let stderr = fails(&f.run(&[]).await, 1);
+
+        assert!(
+            stderr.starts_with(&format!(
+                "error: workflow file 'garage_workflow.toml' is invalid:\n  {violation}\n"
+            )),
+            "{properties}: {stderr}"
+        );
+    }
+    assert!(!f.started());
+    assert_eq!(f.get(task.id).await, task);
+}
+
+#[tokio::test]
+async fn workflow_without_properties_runs_with_built_in_defaults() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "[properties]\ngit_base_branch = \"origin/main\"\n\n{}",
+        step("plain", "Plain")
+    ));
+    let with_block = f.task(Some("plain"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+    f.wait_for(with_block.id, TaskStatus::Finished, "plain")
+        .await;
+    server.stop().await;
+
+    f.workflow(&step("plain", "Plain"));
+    let without_block = f.task(Some("plain"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+    f.wait_for(without_block.id, TaskStatus::Finished, "plain")
+        .await;
+    server.stop().await;
+
+    assert_eq!(f.runs(), [DEFAULT_ARGS, DEFAULT_ARGS]);
+}
+
+#[tokio::test]
+async fn default_model_and_effort_apply_below_step_and_task_settings() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{DEFAULT_PROPERTIES}{}{}",
+        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\n\n",
+        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\ndependencies = [\"prd\"]\n",
+    ));
+    let plain = f.task(Some("code"), None).await;
+    let task_wide = f
+        .task(Some("code"), Some(json!({"model": "claude-fable-5-1"})))
+        .await;
+    let per_step = f
+        .task(
+            Some("code"),
+            Some(json!({"prd": {"model": "claude-fable-5-1"}})),
+        )
+        .await;
+    let server = f.spawn_with_concurrency(1, 1, &[]);
+
+    for task in [&plain, &task_wide, &per_step] {
+        let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
+        assert_eq!(finished.properties, task.properties);
+    }
+
+    server.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            args("claude-opus-4-6", "low"),
+            args("claude-sonnet-5-5", "high"),
+            args("claude-fable-5-1", "low"),
+            args("claude-fable-5-1", "high"),
+            args("claude-fable-5-1", "low"),
+            args("claude-sonnet-5-5", "high"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn default_model_is_passed_to_claude_unchanged() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "[properties]\nmodel = \"CLAUDE-OPUS-6-0\"\n\n{}",
+        step("plain", "Plain")
+    ));
+    let task = f.task(Some("plain"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "plain").await;
+
+    server.stop().await;
+    assert_eq!(f.runs(), [args("CLAUDE-OPUS-6-0", "xhigh")]);
+}
+
+#[tokio::test]
+async fn default_model_is_not_a_template_variable() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{DEFAULT_PROPERTIES}{}",
+        step("show", "{{ model }}")
+    ));
+    let task = f.task(Some("show"), Some(json!({}))).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Draft, "show").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(!f.started());
+    assert!(
+        stderr.contains(&format!(
+            "task {}: step 'show' finished: failed to render prompt: ",
+            task.id
+        )),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn default_properties_render_when_the_task_does_not_set_them() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{DEFAULT_PROPERTIES}{}",
+        step(
+            "rebase",
+            "Rebase on {{ git_base_branch }} for task {{ garage.task_id }}"
+        )
+    ));
+    let missing = f.task(Some("rebase"), None).await;
+    let own = f
+        .task(
+            Some("rebase"),
+            Some(json!({"git_base_branch": "origin/dev"})),
+        )
+        .await;
+    let server = f.spawn_with_concurrency(1, 1, &[]);
+
+    for task in [&missing, &own] {
+        let finished = f.wait_for(task.id, TaskStatus::Finished, "rebase").await;
+        assert_eq!(finished.properties, task.properties);
+    }
+
+    server.stop().await;
+    assert_eq!(
+        f.prompts(),
+        [
+            format!("Rebase on origin/main for task {}", missing.id),
+            format!("Rebase on origin/dev for task {}", own.id),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn nested_default_properties_merge_with_task_objects() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "[properties.git]\nbase_branch = \"origin/main\"\nremote = \"origin\"\n\n{}{}",
+        step(
+            "merged",
+            "{{ git.base_branch }} {{ git.remote }} {{ git.branch }}"
+        ),
+        step("replaced", "{{ git.remote }}"),
+    ));
+    let merged = f
+        .task(
+            Some("merged"),
+            Some(json!({"git": {"base_branch": "origin/dev", "branch": "feature"}})),
+        )
+        .await;
+    let replaced = f.task(Some("replaced"), Some(json!({"git": "none"}))).await;
+    let server = f.spawn_with_concurrency(1, 1, &[]);
+
+    f.wait_for(merged.id, TaskStatus::Finished, "merged").await;
+    let drafted = f.wait_for(replaced.id, TaskStatus::Draft, "replaced").await;
+
+    server.stop().await;
+    assert_eq!(f.prompts(), ["origin/dev origin feature"]);
+    assert_eq!(drafted.properties, replaced.properties);
+}
+
+#[tokio::test]
+async fn default_git_worktree_is_used_when_the_task_has_none() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "[properties]\ngit_worktree = \"shared\"\n\n{}",
+        step("plain", "Plain")
+    ));
+    let default = f.task(Some("plain"), None).await;
+    let own = f
+        .task(Some("plain"), Some(json!({"git_worktree": "feat-x"})))
+        .await;
+    let server = f.spawn_with_concurrency(1, 1, &[]);
+
+    f.wait_for(default.id, TaskStatus::Finished, "plain").await;
+    f.wait_for(own.id, TaskStatus::Finished, "plain").await;
+
+    server.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            format!("{DEFAULT_ARGS} -w shared"),
+            format!("{DEFAULT_ARGS} -w feat-x"),
+        ]
+    );
+    assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
+}
+
+#[tokio::test]
+async fn default_properties_are_not_stored_in_the_task() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{DEFAULT_PROPERTIES}{}",
+        step("rebase", "Rebase on {{ git_base_branch }}")
+    ));
+    let task = f.task(Some("rebase"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "rebase").await;
+
+    server.stop().await;
+    let output = f
+        .command()
+        .args(["tasks", "get", "--id", &task.id.to_string()])
+        .output()
+        .unwrap();
+    let tasks = succeeds(&output);
+    assert_eq!(tasks[0]["properties"], Value::Null, "{tasks}");
+    assert_eq!(f.prompts(), ["Rebase on origin/main"]);
+}
+
+#[tokio::test]
+async fn reload_with_invalid_properties_keeps_current_workflow() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let server = f.spawn_with_interval(60, &[]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    f.workflow(&format!("[properties]\neffort = \"extreme\"\n\n{EXAMPLE}"));
+    server.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    f.workflow(EXAMPLE);
+    let task = f.task(Some("farewell"), None).await;
+    server.signal(libc::SIGUSR1);
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(
+        stderr.contains(
+            "properties.effort: invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+        ),
+        "{stderr}"
+    );
+    assert_eq!(f.runs(), [DEFAULT_ARGS, DEFAULT_ARGS]);
+}
+
+#[tokio::test]
+async fn reloaded_default_model_applies_to_the_next_step_of_an_active_task() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let pipeline = |model: &str| {
+        format!(
+            "[properties]\nmodel = \"{model}\"\n\n{}{}",
+            step("greeting", "Hello"),
+            "[[steps]]\nname = \"farewell\"\nprompt = \"Bye\"\ndependencies = [\"greeting\"]\n",
+        )
+    };
+    f.workflow(&pipeline("claude-opus-4-6"));
+    let task = f.task(Some("farewell"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    f.workflow(&pipeline("claude-opus-5-5"));
+    server.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(is_running(f.stub_pid()));
+
+    f.write("bin/release", "");
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(
+        stderr.contains("workflow 'garage_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(
+        f.runs(),
+        [
+            args("claude-opus-4-6", "xhigh"),
+            args("claude-opus-5-5", "xhigh")
+        ]
+    );
+    assert_eq!(finished.passed_steps, ["greeting", "farewell"]);
 }

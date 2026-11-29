@@ -4,6 +4,9 @@ use std::str::FromStr;
 use serde_json::Value;
 
 pub const RESERVED_PROPERTY: &str = "garage";
+pub const MODEL_PROPERTY: &str = "model";
+pub const EFFORT_PROPERTY: &str = "effort";
+pub const GIT_WORKTREE_PROPERTY: &str = "git_worktree";
 const PART_SEPARATOR: &str = ".";
 
 pub fn has_reserved_property(properties: &Value) -> bool {

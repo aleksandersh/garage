@@ -11,8 +11,8 @@ The system has four parts:
 - **Storage** — SQLite-backed persistence for projects and tasks. Tracks task status, target step,
   passed steps, and properties. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
-  prompts, dependencies, and execution parameters (model, effort). Renders step prompts as
-  `minijinja` templates with task properties as variables.
+  prompts, dependencies, execution parameters (model, effort), and default task properties. Renders
+  step prompts as `minijinja` templates with task properties as variables.
 - **Runner** — polls storage for active tasks, resolves the next step for each task using the
   workflow, renders and executes step prompts via the executor, and writes results back to storage.
   Runs up to N tasks concurrently, each in its own Claude process. Receives storage configuration
@@ -46,7 +46,8 @@ receives a `StorageConfig` and an `EventSource` from the CLI — it does not rea
 variables, handle signals, or interact with the terminal.
 
 - Up to N tasks run simultaneously (concurrency is set by the CLI), each in its own Claude process.
-  The single polling loop dispatches tasks and waits for a free slot when all slots are taken. A task
+  The single polling loop dispatches tasks and waits for a free slot when all slots are taken. A
+  task
   that is already running is skipped.
 - For a task it runs the next step towards the task's target step (see Target step and
   dependencies). The step prompt is rendered with the task properties and executed by Claude in the
@@ -71,9 +72,12 @@ variables, handle signals, or interact with the terminal.
   their results are saved.
 - Reload reads and validates the workflow file specified by `--workflow`. On success the in-memory
   workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
-  logged and the current workflow is kept. A running step finishes with the workflow it started with;
-  the new workflow applies only to subsequent task picks. When the server is idle, a successful
-  reload makes it check for tasks right away instead of waiting the remaining poll interval; a failed
+  logged and the current workflow is kept. A running step finishes with the workflow it started
+  with;
+  the new workflow, including its default properties, applies only to subsequent task picks, also
+  for further steps of already active tasks. When the server is idle, a successful
+  reload makes it check for tasks right away instead of waiting the remaining poll interval; a
+  failed
   reload does not.
 
 Library: `garage-runner`
@@ -91,7 +95,8 @@ Library: `garage-runner`
 ##### Task properties
 
 Each task carries free-form JSON properties. Workflow authors use them as prompt template variables
-(see Template for prompts), and they hold the task overrides and the `git_worktree` key.
+(see Template for prompts), and they hold the task overrides and the `git_worktree` key. The
+workflow can set default properties for all tasks (see Default properties).
 
 - `tasks add --properties` sets the initial properties; `tasks update --properties` replaces the
   whole object.
@@ -118,6 +123,10 @@ The task properties can override the model and effort of the workflow steps:
 - `model` and `effort` top-level keys apply to every step of the task.
 - `model` and `effort` under a step name apply only to that step, e.g.
   `{"prd": {"model": "claude-fable-5-1"}}`. They take priority over the top-level keys.
+- The model of a step is resolved with this priority, highest first: task property `<step>.model`,
+  task property `model`, the step's `model` in the workflow, `model` in the workflow
+  `[properties]`, the built-in default `claude-opus-5-5`. The effort is resolved the same way, with
+  the built-in default `xhigh`. Model and effort are resolved independently.
 - A `model` override is any non-blank string, including models Garage does not know (e.g.
   `claude-opus-6-0`, `opus`). A blank or non-string `model` makes the task `DRAFT` with an error
   naming the override key (`model` or `<step>.model`).
@@ -161,9 +170,10 @@ discarded result or a result that cannot be saved does not end the run.
 ##### Prompt execution
 
 For each step the server renders the step's prompt template via `minijinja` with the task properties
-as template variables (see Template for prompts) and passes the result to the executor. The executor
-runs Claude Code in non-interactive mode with `auto` permission mode in the project directory,
-using the step's model and effort (or the task overrides if present). The model is passed to Claude
+merged with the workflow default properties as template variables (see Template for prompts) and
+passes the result to the executor. The executor runs Claude Code in non-interactive mode with `auto`
+permission mode in the project directory, using the model and effort resolved for the step (see
+Task overrides). The model is passed to Claude
 Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage, decides
 whether it exists. A step whose model Claude Code rejects fails like any other failed step.
 
@@ -185,7 +195,8 @@ whether it exists. A step whose model Claude Code rejects fails like any other f
     - `target_step` - (opt) target step of the task
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `properties` - (opt) task properties, must not have a top-level `garage` key
-- `garage tasks update --id ? --project_id ? --name ? --target_step ? --passed_steps [] --properties {}`
+-
+`garage tasks update --id ? --project_id ? --name ? --target_step ? --passed_steps [] --properties {}`
     - `id` - (required) update task by its ID
     - `project_id` - (opt) update task project if present
     - `name` - (opt) update task name if present
@@ -201,7 +212,8 @@ whether it exists. A step whose model Claude Code rejects fails like any other f
     - last positional argument - (required) value of the property, stored as a string
 
 Task output (`tasks get`, `tasks add`, `tasks update`, `tasks set-property`) shows the task
-properties in the `properties` field.
+properties in the `properties` field. It shows only the task's own properties, without the workflow
+default properties.
 
 ##### Environment variables
 
@@ -227,16 +239,57 @@ Library: `garage-workflow`
 Input: TOML config of the workflow\
 Output: Workflow model
 
+The workflow file has `[[steps]]` and an optional `[properties]` block.
+
 Step properties:
 
 - `name` (required)
 - `prompt` (required)
-- `model` (opt, default `claude-opus-5-5`) - any non-blank string. Garage keeps no list of known
-  models, so new models can be used as soon as Claude Code supports them. A blank or non-string
-  model is a validation error.
-- `effort` (opt, default `xhigh`) - one of `low`, `medium`, `high`, `xhigh`, `max`. An unknown effort
-  is a validation error.
+- `model` (opt, default `model` in `[properties]`, else `claude-opus-5-5`) - any non-blank string.
+  Garage keeps no list of known models, so new models can be used as soon as Claude Code supports
+  them. A blank or non-string model is a validation error.
+- `effort` (opt, default `effort` in `[properties]`, else `xhigh`) - one of `low`, `medium`, `high`,
+  `xhigh`, `max`. An unknown effort is a validation error.
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
+
+##### Default properties
+
+The optional `[properties]` block holds default properties for all tasks. They have the lowest
+priority: task properties and step settings override them. A workflow without `[properties]` has no
+defaults.
+
+```toml
+[properties]
+model = "claude-opus-4-6"
+effort = "low"
+git_base_branch = "origin/main"
+```
+
+- `model` and `effort` are the workflow-wide default model and effort, used for steps that set
+  neither themselves when the task has no override (see Task overrides). They are not template
+  variables. The default model is passed to Claude Code exactly as written.
+- Every other key is a default task property, used when the task properties do not have the key,
+  e.g. as a template variable or as `git_worktree`.
+- The task's own properties win. Objects are merged recursively: when both the default and the task
+  have an object under the same key, the task gets the keys of both, and on a conflict at any level
+  the task value wins. When either value is not an object, the task value replaces the default
+  entirely. A task without properties, or with properties that are not an object, gets all
+  defaults.
+- Any TOML value with a JSON equivalent is accepted: strings, integers, floats, booleans, arrays and
+  tables (nested tables become nested objects).
+- Defaults are applied when a step runs and are never written to the stored task.
+
+`[properties]` is no less strict than task properties. Each of these is a validation error naming
+the
+offending key (e.g. `properties.model`), reported together with the other workflow violations:
+
+- `model` that is not a string or is blank;
+- `effort` that is not one of `low`, `medium`, `high`, `xhigh`, `max`;
+- a top-level `garage` key (reserved for Garage);
+- a top-level key equal to a step name (per-step settings belong in the step itself);
+- `git_worktree` that is not a string or is not a valid worktree name;
+- a TOML date/time value or a non-finite float (`nan`, `inf`) at any level, which have no JSON
+  equivalent.
 
 ##### Template for prompts
 
@@ -244,9 +297,12 @@ Use `minijinja` library.
 
 - Each top-level key of the task properties is a template variable, e.g. `{{ git.branch }}`,
   except the reserved `garage` key. Task overrides are not template variables.
+- The workflow default properties are template variables like task properties (see Default
+  properties): a prompt using `{{ git_base_branch }}` renders for a task that does not set it when
+  `[properties]` sets it. The default `model` and `effort` are not template variables.
 - The reserved `garage` object is always available and always comes from Garage: `garage.task_id`
   is the ID of the task being run and `garage.project_id` is the ID of its project. A stored
-  `garage` property is ignored.
+  `garage` property is ignored, and `[properties]` cannot set it.
 - A missing variable makes the task `DRAFT`.
 
 #### Garage storage

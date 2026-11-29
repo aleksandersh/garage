@@ -69,10 +69,26 @@ dependencies = ["prd"]
 
 Each step supports `name`, `prompt`, `model`, `effort`, and `dependencies`.
 
+#### Default properties
+
+The optional `[properties]` block sets default properties for every task:
+
+```toml
+[properties]
+model = "claude-opus-4-6"
+effort = "low"
+git_base_branch = "origin/main"
+```
+
 #### Template variables
 
-Each top-level key of the task properties is available as a template variable, e.g.
-`{{ git.branch }}`. A missing variable makes the task `DRAFT`.
+Each top-level key of the task properties, or of the workflow `[properties]` when the task does not
+set it, is available as a template variable, e.g. `{{ git.branch }}`. A missing variable makes the
+task `DRAFT`.
+
+`git_worktree` is a template variable too. Besides naming the git worktree Claude creates and works
+in (`claude -w <git_worktree>`), it can be used in prompts, e.g. `{{ git_worktree }}`. It comes from
+the task properties, or from `[properties]` when the task does not set it.
 
 Garage provides the reserved `garage` object, always available regardless of the task properties:
 

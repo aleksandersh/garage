@@ -478,6 +478,7 @@ dependencies = [
  "garage-common",
  "minijinja",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "toml",

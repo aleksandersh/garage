@@ -1,6 +1,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use serde_json::Value;
+
 use crate::named_enum::{self, NamedEnum, ParseNamedEnumError};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -42,6 +44,15 @@ impl FromStr for Effort {
     }
 }
 
+impl Effort {
+    pub fn from_property(value: Value) -> Result<Self, ParseEffortError> {
+        match value {
+            Value::String(text) => text.parse(),
+            other => Err(ParseEffortError::new(other.to_string())),
+        }
+    }
+}
+
 pub type ParseEffortError = ParseNamedEnumError<Effort>;
 
 #[cfg(test)]
@@ -66,6 +77,15 @@ mod tests {
     #[test]
     fn effort_parsing_is_case_sensitive() {
         assert!("HIGH".parse::<Effort>().is_err());
+    }
+
+    #[test]
+    fn effort_property_must_be_a_known_string() {
+        assert_eq!(Effort::from_property(Value::from("high")), Ok(Effort::High));
+        assert_eq!(
+            Effort::from_property(Value::from(2)),
+            Err(ParseEffortError::new("2".to_owned()))
+        );
     }
 
     #[test]

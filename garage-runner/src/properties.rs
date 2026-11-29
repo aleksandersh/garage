@@ -1,15 +1,11 @@
 use std::collections::HashMap;
 
 use garage_common::{
-    Effort, Model, ParseEffortError, ParseModelError, ParseWorktreeNameError, RESERVED_PROPERTY,
-    WorktreeName,
+    EFFORT_PROPERTY, Effort, GIT_WORKTREE_PROPERTY, MODEL_PROPERTY, Model, ParseEffortError,
+    ParseModelError, ParseWorktreeNameError, RESERVED_PROPERTY, WorktreeName,
 };
 use garage_workflow::Workflow;
 use serde_json::{Map, Value};
-
-const MODEL: &str = "model";
-const EFFORT: &str = "effort";
-const GIT_WORKTREE: &str = "git_worktree";
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskProperties {
@@ -44,10 +40,10 @@ pub enum PropertiesError {
 
 impl TaskProperties {
     pub fn parse(properties: Option<&Value>, workflow: &Workflow) -> Result<Self, PropertiesError> {
-        let Some(Value::Object(properties)) = properties else {
-            return Ok(Self::default());
+        let mut variables = match properties {
+            Some(Value::Object(properties)) => properties.clone(),
+            _ => Map::new(),
         };
-        let mut variables = properties.clone();
         variables.remove(RESERVED_PROPERTY);
         let task = Overrides::take(&mut variables, "")?;
         let mut steps = HashMap::new();
@@ -57,6 +53,7 @@ impl TaskProperties {
                 steps.insert(step.name().to_owned(), overrides);
             }
         }
+        add_defaults(&mut variables, workflow.properties());
         let worktree = read_worktree(&variables)?;
         Ok(Self {
             variables,
@@ -88,15 +85,15 @@ impl TaskProperties {
 impl Overrides {
     fn take(properties: &mut Map<String, Value>, prefix: &str) -> Result<Self, PropertiesError> {
         let model = properties
-            .remove(MODEL)
-            .map(|value| parse_model(value, &format!("{prefix}{MODEL}")))
+            .remove(MODEL_PROPERTY)
+            .map(|value| parse_model(value, &format!("{prefix}{MODEL_PROPERTY}")))
             .transpose()?;
         let effort = properties
-            .remove(EFFORT)
-            .map(parse_effort)
+            .remove(EFFORT_PROPERTY)
+            .map(Effort::from_property)
             .transpose()
             .map_err(|error| PropertiesError::Effort {
-                key: format!("{prefix}{EFFORT}"),
+                key: format!("{prefix}{EFFORT_PROPERTY}"),
                 error,
             })?;
         Ok(Self { model, effort })
@@ -116,15 +113,20 @@ fn parse_model(value: Value, key: &str) -> Result<Model, PropertiesError> {
     }
 }
 
-fn parse_effort(value: Value) -> Result<Effort, ParseEffortError> {
-    match value {
-        Value::String(text) => text.parse(),
-        other => Err(ParseEffortError::new(other.to_string())),
+fn add_defaults(variables: &mut Map<String, Value>, defaults: &Map<String, Value>) {
+    for (key, default) in defaults {
+        match (variables.get_mut(key), default) {
+            (None, _) => {
+                variables.insert(key.clone(), default.clone());
+            }
+            (Some(Value::Object(own)), Value::Object(default)) => add_defaults(own, default),
+            (Some(_), _) => {}
+        }
     }
 }
 
 fn read_worktree(variables: &Map<String, Value>) -> Result<Option<WorktreeName>, PropertiesError> {
-    match variables.get(GIT_WORKTREE) {
+    match variables.get(GIT_WORKTREE_PROPERTY) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(name)) => name.parse().map(Some).map_err(PropertiesError::Worktree),
         Some(other) => Err(PropertiesError::WorktreeNotString(other.to_string())),
@@ -475,6 +477,197 @@ effort = "high"
         assert_eq!(
             error(&json!({"prd": {"effort": "extreme"}})).to_string(),
             "invalid override 'prd.effort': invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+        );
+    }
+
+    const DEFAULTS_TOML: &str = r#"
+[properties]
+model = "claude-opus-4-6"
+effort = "low"
+git_base_branch = "origin/main"
+git_worktree = "shared"
+
+[properties.git]
+remote = "origin"
+base_branch = "origin/main"
+
+[properties.git.ci]
+retries = 3
+
+[[steps]]
+name = "prd"
+prompt = "Hi"
+
+[[steps]]
+name = "code"
+prompt = "Hi"
+model = "claude-sonnet-5-5"
+effort = "high"
+"#;
+
+    fn with_defaults(properties: Option<&Value>) -> TaskProperties {
+        TaskProperties::parse(properties, &defaults_workflow()).unwrap()
+    }
+
+    fn defaults_workflow() -> Workflow {
+        Workflow::from_toml_str(DEFAULTS_TOML).unwrap()
+    }
+
+    fn default_settings(properties: &TaskProperties) -> Vec<(String, Effort)> {
+        defaults_workflow()
+            .steps()
+            .iter()
+            .map(|step| {
+                (
+                    properties.model_for(step.name(), step.model()).to_string(),
+                    properties.effort_for(step.name(), step.effort()),
+                )
+            })
+            .collect()
+    }
+
+    fn all_defaults() -> Map<String, Value> {
+        variables(json!({
+            "git_base_branch": "origin/main",
+            "git_worktree": "shared",
+            "git": {"remote": "origin", "base_branch": "origin/main", "ci": {"retries": 3}},
+        }))
+    }
+
+    #[test]
+    fn tasks_without_properties_get_every_default() {
+        for properties in [
+            None,
+            Some(Value::Null),
+            Some(json!([1, 2])),
+            Some(json!("x")),
+            Some(json!({})),
+        ] {
+            let parsed = with_defaults(properties.as_ref());
+
+            assert_eq!(parsed.variables, all_defaults(), "{properties:?}");
+            assert_eq!(parsed.worktree, Some("shared".parse().unwrap()));
+        }
+    }
+
+    #[test]
+    fn task_properties_win_over_defaults() {
+        let parsed = with_defaults(Some(&json!({
+            "git_base_branch": "origin/dev",
+            "user_name": "Alex",
+        })));
+
+        assert_eq!(parsed.variables["git_base_branch"], json!("origin/dev"));
+        assert_eq!(parsed.variables["user_name"], json!("Alex"));
+        assert_eq!(parsed.variables["git_worktree"], json!("shared"));
+    }
+
+    #[test]
+    fn nested_objects_merge_with_task_values_winning_at_every_level() {
+        let parsed = with_defaults(Some(&json!({
+            "git": {"base_branch": "origin/dev", "branch": "feature", "ci": {"cache": true}},
+        })));
+
+        assert_eq!(
+            parsed.variables["git"],
+            json!({
+                "remote": "origin",
+                "base_branch": "origin/dev",
+                "branch": "feature",
+                "ci": {"retries": 3, "cache": true},
+            })
+        );
+    }
+
+    #[test]
+    fn non_object_values_replace_the_default_entirely() {
+        let parsed = with_defaults(Some(&json!({
+            "git": "none",
+            "git_base_branch": {"name": "main"},
+        })));
+
+        assert_eq!(parsed.variables["git"], json!("none"));
+        assert_eq!(parsed.variables["git_base_branch"], json!({"name": "main"}));
+        assert_eq!(
+            with_defaults(Some(&json!({"git": {"ci": [1]}}))).variables["git"]["ci"],
+            json!([1])
+        );
+    }
+
+    #[test]
+    fn task_git_worktree_wins_over_the_default() {
+        assert_eq!(
+            with_defaults(Some(&json!({"git_worktree": "feat-x"}))).worktree,
+            Some("feat-x".parse().unwrap())
+        );
+        assert_eq!(
+            with_defaults(Some(&json!({"git_worktree": null}))).worktree,
+            None
+        );
+    }
+
+    #[test]
+    fn stored_garage_key_stays_ignored_with_defaults() {
+        let parsed = with_defaults(Some(&json!({"garage": {"task_id": 99}})));
+
+        assert_eq!(parsed.variables, all_defaults());
+    }
+
+    #[test]
+    fn default_model_and_effort_are_not_variables() {
+        let parsed = with_defaults(None);
+
+        assert!(!parsed.variables.contains_key("model"));
+        assert!(!parsed.variables.contains_key("effort"));
+    }
+
+    #[test]
+    fn steps_without_settings_use_the_defaults_and_steps_with_settings_keep_them() {
+        assert_eq!(
+            default_settings(&with_defaults(None)),
+            [
+                setting("claude-opus-4-6", Effort::Low),
+                setting("claude-sonnet-5-5", Effort::High),
+            ]
+        );
+    }
+
+    #[test]
+    fn task_overrides_win_over_default_model_and_effort() {
+        assert_eq!(
+            default_settings(&with_defaults(Some(
+                &json!({"model": "claude-fable-5-1", "effort": "max"})
+            ))),
+            [
+                setting("claude-fable-5-1", Effort::Max),
+                setting("claude-fable-5-1", Effort::Max),
+            ]
+        );
+        assert_eq!(
+            default_settings(&with_defaults(Some(
+                &json!({"prd": {"model": "claude-fable-5-1"}})
+            ))),
+            [
+                setting("claude-fable-5-1", Effort::Low),
+                setting("claude-sonnet-5-5", Effort::High),
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_task_overrides_still_fail_with_defaults() {
+        assert_eq!(
+            TaskProperties::parse(Some(&json!({"model": " "})), &defaults_workflow()),
+            Err(PropertiesError::Model {
+                key: "model".to_owned(),
+                error: ParseModelError::Blank,
+            })
+        );
+        assert_eq!(
+            TaskProperties::parse(Some(&json!({"git_worktree": "-x"})), &defaults_workflow())
+                .unwrap_err()
+                .to_string(),
+            "invalid 'git_worktree': invalid worktree name '-x': must not start with '-'"
         );
     }
 

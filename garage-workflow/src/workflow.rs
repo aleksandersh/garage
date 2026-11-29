@@ -8,10 +8,14 @@ use std::str::FromStr;
 use garage_common::{Effort, Model, ParseEffortError, ParseModelError};
 use minijinja::Environment;
 use serde::Deserialize;
+use serde_json::{Map, Value};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+use crate::properties::{self, DefaultProperties, PropertyProblem};
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Workflow {
     steps: Vec<Step>,
+    properties: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,6 +108,11 @@ pub enum Violation {
     UnknownDependency { step: StepRef, dependency: String },
     #[error("dependencies form a cycle: {}", cycle_path(.0))]
     DependencyCycle(Vec<String>),
+    #[error("properties.{key}: {problem}")]
+    InvalidProperty {
+        key: String,
+        problem: PropertyProblem,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -111,6 +120,8 @@ pub enum Violation {
 struct WorkflowFile {
     #[serde(default)]
     steps: Vec<StepEntry>,
+    #[serde(default)]
+    properties: toml::Table,
 }
 
 #[derive(Debug, Deserialize)]
@@ -140,6 +151,10 @@ impl Workflow {
 
     pub fn steps(&self) -> &[Step] {
         &self.steps
+    }
+
+    pub fn properties(&self) -> &Map<String, Value> {
+        &self.properties
     }
 
     pub fn step(&self, name: &str) -> Option<&Step> {
@@ -175,18 +190,26 @@ fn parse_and_validate(source: &str, path: &Path) -> Result<Workflow, WorkflowErr
         path: path.to_owned(),
         source,
     })?;
-    validate(&file.steps).map_err(|violations| WorkflowError::Invalid {
+    validate(file).map_err(|violations| WorkflowError::Invalid {
         path: path.to_owned(),
         violations,
     })
 }
 
-fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
+fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
+    let WorkflowFile {
+        steps: entries,
+        properties,
+    } = file;
+    let first_by_name = first_index_by_name(&entries);
+    let (defaults, mut violations) = match properties::validate(properties, &first_by_name) {
+        Ok(defaults) => (defaults, Vec::new()),
+        Err(violations) => (DefaultProperties::default(), violations),
+    };
     if entries.is_empty() {
-        return Err(vec![Violation::NoSteps]);
+        violations.push(Violation::NoSteps);
+        return Err(violations);
     }
-    let first_by_name = first_index_by_name(entries);
-    let mut violations = Vec::new();
     let mut steps = Vec::with_capacity(entries.len());
     for (index, entry) in entries.iter().enumerate() {
         let step = StepRef {
@@ -211,14 +234,20 @@ fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
                 message: template_error_message(&err),
             });
         }
-        let model = parse_or_default(entry.model.as_deref()).unwrap_or_else(|error| {
+        let model = parse_or(entry.model.as_deref(), || {
+            defaults.model.clone().unwrap_or_default()
+        })
+        .unwrap_or_else(|error| {
             violations.push(Violation::InvalidModel {
                 step: step.clone(),
                 error,
             });
             Model::default()
         });
-        let effort = parse_or_default(entry.effort.as_deref()).unwrap_or_else(|error| {
+        let effort = parse_or(entry.effort.as_deref(), || {
+            defaults.effort.unwrap_or_default()
+        })
+        .unwrap_or_else(|error| {
             violations.push(Violation::UnknownEffort {
                 step: step.clone(),
                 error,
@@ -242,12 +271,15 @@ fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
         });
     }
     violations.extend(
-        find_dependency_cycles(entries, &first_by_name)
+        find_dependency_cycles(&entries, &first_by_name)
             .into_iter()
             .map(Violation::DependencyCycle),
     );
     if violations.is_empty() {
-        Ok(Workflow { steps })
+        Ok(Workflow {
+            steps,
+            properties: defaults.variables,
+        })
     } else {
         Err(violations)
     }
@@ -337,8 +369,8 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-fn parse_or_default<T: FromStr + Default>(value: Option<&str>) -> Result<T, T::Err> {
-    value.map_or_else(|| Ok(T::default()), str::parse)
+fn parse_or<T: FromStr>(value: Option<&str>, fallback: impl FnOnce() -> T) -> Result<T, T::Err> {
+    value.map_or_else(|| Ok(fallback()), str::parse)
 }
 
 fn template_error_message(err: &minijinja::Error) -> String {
@@ -374,7 +406,8 @@ fn cycle_path(names: &[String]) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use garage_common::NamedEnum;
+    use garage_common::{NamedEnum, ParseWorktreeNameError, WorktreeNameRule};
+    use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
@@ -930,6 +963,393 @@ dependencies = ["write_prd", "setup_environment"]
             message,
             format!(
                 "workflow file '{}' is invalid:\n  step #2 'a': duplicate name 'a', already used by step #1",
+                path.display()
+            )
+        );
+    }
+
+    const DEFAULTS: &str = r#"
+[properties]
+model = "claude-opus-4-6"
+effort = "low"
+git_base_branch = "origin/main"
+
+[[steps]]
+name = "prd"
+prompt = "Write the PRD from {{ git_base_branch }}"
+
+[[steps]]
+name = "code"
+prompt = "Implement"
+model = "claude-sonnet-5-5"
+effort = "high"
+"#;
+
+    fn with_properties(properties: &str) -> String {
+        format!("[properties]\n{properties}\n\n{}", step("prd", "Hi"))
+    }
+
+    fn property_violations(properties: &str) -> Vec<Violation> {
+        violations(&with_properties(properties))
+    }
+
+    fn invalid(key: &str, problem: PropertyProblem) -> Violation {
+        Violation::InvalidProperty {
+            key: key.to_owned(),
+            problem,
+        }
+    }
+
+    fn json_object(value: Value) -> Map<String, Value> {
+        match value {
+            Value::Object(map) => map,
+            other => panic!("expected an object, got {other}"),
+        }
+    }
+
+    #[test]
+    fn workflow_without_properties_has_no_defaults() {
+        let workflow = parse(EXAMPLE);
+
+        assert!(workflow.properties().is_empty());
+        assert_eq!(workflow.steps()[1].model(), &model("claude-opus-5-5"));
+        assert_eq!(workflow.steps()[1].effort(), Effort::Xhigh);
+    }
+
+    #[test]
+    fn loads_the_proposal_example() {
+        let workflow = parse(DEFAULTS);
+
+        assert_eq!(
+            workflow.properties(),
+            &json_object(json!({"git_base_branch": "origin/main"}))
+        );
+    }
+
+    #[test]
+    fn steps_without_model_and_effort_use_the_defaults_from_properties() {
+        let workflow = parse(DEFAULTS);
+
+        let prd = workflow.step("prd").unwrap();
+        assert_eq!(prd.model(), &model("claude-opus-4-6"));
+        assert_eq!(prd.effort(), Effort::Low);
+        let code = workflow.step("code").unwrap();
+        assert_eq!(code.model(), &model("claude-sonnet-5-5"));
+        assert_eq!(code.effort(), Effort::High);
+    }
+
+    #[test]
+    fn default_model_and_effort_apply_independently() {
+        let workflow = parse(&format!(
+            "[properties]\nmodel = \"claude-opus-4-6\"\n\n{}",
+            "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\neffort = \"medium\"\n\n[[steps]]\nname = \"b\"\nprompt = \"Hi\"\nmodel = \"opus\"\n"
+        ));
+
+        assert_eq!(workflow.steps()[0].model(), &model("claude-opus-4-6"));
+        assert_eq!(workflow.steps()[0].effort(), Effort::Medium);
+        assert_eq!(workflow.steps()[1].model(), &model("opus"));
+        assert_eq!(workflow.steps()[1].effort(), Effort::Xhigh);
+    }
+
+    #[test]
+    fn default_model_is_kept_exactly_as_written() {
+        for name in [
+            "claude-opus-6-0",
+            "opus",
+            "CLAUDE-OPUS-4-6",
+            " claude-opus-5-5 ",
+        ] {
+            let workflow = parse(&with_properties(&format!("model = \"{name}\"")));
+
+            assert_eq!(workflow.steps()[0].model().as_str(), name);
+            assert!(workflow.properties().is_empty());
+        }
+    }
+
+    #[test]
+    fn accepts_every_known_effort_in_properties() {
+        for &effort in Effort::ALL {
+            let workflow = parse(&with_properties(&format!("effort = \"{effort}\"")));
+
+            assert_eq!(workflow.steps()[0].effort(), effort);
+        }
+    }
+
+    #[test]
+    fn converts_every_json_compatible_toml_value() {
+        let workflow = parse(&format!(
+            "{}\n[properties]\n{}\n\n[properties.git]\nremote = \"origin\"\n\n[properties.git.ci]\nretries = 3\n",
+            step("prd", "Hi"),
+            "text = \"x\"\ncount = 3\nratio = 1.5\ndone = true\ntags = [\"a\", 2, [false]]\ninline = { a = { b = \"c\" } }\nlist = [{ name = \"x\" }]",
+        ));
+
+        assert_eq!(
+            workflow.properties(),
+            &json_object(json!({
+                "text": "x",
+                "count": 3,
+                "ratio": 1.5,
+                "done": true,
+                "tags": ["a", 2, [false]],
+                "inline": {"a": {"b": "c"}},
+                "list": [{"name": "x"}],
+                "git": {"remote": "origin", "ci": {"retries": 3}},
+            }))
+        );
+    }
+
+    #[test]
+    fn keeps_default_git_worktree_as_a_property() {
+        let workflow = parse(&with_properties("git_worktree = \"shared\""));
+
+        assert_eq!(
+            workflow.properties(),
+            &json_object(json!({"git_worktree": "shared"}))
+        );
+    }
+
+    #[test]
+    fn nested_model_effort_and_garage_keys_are_ordinary_properties() {
+        let workflow = parse(&with_properties(
+            "[properties.review]\nmodel = 4\neffort = \"extreme\"\ngarage = 1\ngit_worktree = 1",
+        ));
+
+        assert_eq!(
+            workflow.properties(),
+            &json_object(json!({
+                "review": {"model": 4, "effort": "extreme", "garage": 1, "git_worktree": 1}
+            }))
+        );
+        assert_eq!(workflow.steps()[0].model(), &model("claude-opus-5-5"));
+    }
+
+    #[test]
+    fn rejects_blank_default_models() {
+        for value in ["\"\"", "\"  \""] {
+            let violations = property_violations(&format!("model = {value}"));
+
+            assert_eq!(
+                violations,
+                [invalid(
+                    "model",
+                    PropertyProblem::Model(ParseModelError::Blank)
+                )],
+                "{value}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                "properties.model: model must contain a non-whitespace character"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_default_models() {
+        for (value, shown) in [("4", "4"), ("true", "true"), ("[\"opus\"]", "[\"opus\"]")] {
+            let violations = property_violations(&format!("model = {value}"));
+
+            assert_eq!(
+                violations,
+                [invalid(
+                    "model",
+                    PropertyProblem::NotString(shown.to_owned())
+                )],
+                "{value}"
+            );
+        }
+        assert_eq!(
+            property_violations("model = 4")[0].to_string(),
+            "properties.model: expected a string, got 4"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_default_efforts() {
+        for (value, shown) in [("\"extreme\"", "extreme"), ("\"HIGH\"", "HIGH"), ("2", "2")] {
+            let violations = property_violations(&format!("effort = {value}"));
+
+            assert_eq!(
+                violations,
+                [invalid(
+                    "effort",
+                    PropertyProblem::Effort(ParseEffortError::new(shown.to_owned()))
+                )],
+                "{value}"
+            );
+        }
+        assert_eq!(
+            property_violations("effort = \"extreme\"")[0].to_string(),
+            "properties.effort: invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+        );
+    }
+
+    #[test]
+    fn rejects_reserved_garage_key() {
+        for properties in ["garage = \"x\"", "[properties.garage]\ntask_id = 1"] {
+            let violations = property_violations(properties);
+
+            assert_eq!(
+                violations,
+                [invalid("garage", PropertyProblem::Reserved)],
+                "{properties}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                "properties.garage: the 'garage' key is reserved for Garage"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_keys_equal_to_step_names() {
+        let source = format!(
+            "{}{}[properties.prd]\nmodel = \"claude-fable-5-1\"\n\n[properties]\nPRD = 1\n",
+            step("code", "Hi"),
+            step("prd", "Hi"),
+        );
+
+        let violations = violations(&source);
+
+        assert_eq!(violations, [invalid("prd", PropertyProblem::StepName(2))]);
+        assert_eq!(
+            violations[0].to_string(),
+            "properties.prd: key is the name of step #2; set the settings of a step in the step itself"
+        );
+        assert_eq!(
+            property_violations("prd = \"draft\""),
+            [invalid("prd", PropertyProblem::StepName(1))]
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_default_git_worktrees() {
+        assert_eq!(
+            property_violations("git_worktree = 1"),
+            [invalid(
+                "git_worktree",
+                PropertyProblem::NotString("1".to_owned())
+            )]
+        );
+        for (name, rule) in [
+            ("", WorktreeNameRule::NonEmpty),
+            ("-x", WorktreeNameRule::NoLeadingDash),
+            ("../escape", WorktreeNameRule::NoDotSegments),
+            ("feat x", WorktreeNameRule::SegmentCharacters),
+        ] {
+            assert_eq!(
+                property_violations(&format!("git_worktree = \"{name}\"")),
+                [invalid(
+                    "git_worktree",
+                    PropertyProblem::Worktree(ParseWorktreeNameError {
+                        name: name.to_owned(),
+                        rule,
+                    })
+                )],
+                "{name}"
+            );
+        }
+        assert_eq!(
+            property_violations("git_worktree = \"-x\"")[0].to_string(),
+            "properties.git_worktree: invalid worktree name '-x': must not start with '-'"
+        );
+        assert_eq!(
+            property_violations("git_worktree = { name = \"x\" }")[0].to_string(),
+            "properties.git_worktree: expected a string, got {\"name\":\"x\"}"
+        );
+    }
+
+    #[test]
+    fn rejects_date_and_time_values_naming_their_path() {
+        let cases = [
+            ("released = 2026-01-01", "released"),
+            ("at = 07:32:00", "at"),
+            ("at = 1979-05-27T07:32:00Z", "at"),
+            ("model = 2026-01-01", "model"),
+            ("dates = [1, 2026-01-01]", "dates[1]"),
+            ("[properties.git]\nreleased = 2026-01-01", "git.released"),
+            ("list = [{ a = [2026-01-01] }]", "list[0].a[0]"),
+        ];
+
+        for (properties, key) in cases {
+            assert_eq!(
+                property_violations(properties),
+                [invalid(key, PropertyProblem::Datetime)],
+                "{properties}"
+            );
+        }
+        assert_eq!(
+            property_violations("released = 2026-01-01")[0].to_string(),
+            "properties.released: date and time values have no JSON equivalent"
+        );
+    }
+
+    #[test]
+    fn rejects_non_finite_floats() {
+        for value in ["nan", "inf", "-inf"] {
+            assert_eq!(
+                property_violations(&format!("ratio = {value}")),
+                [invalid("ratio", PropertyProblem::NonFiniteFloat)],
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_properties_that_are_not_a_table() {
+        let message = parse_error(&format!("properties = 1\n{}", step("a", "Hi")));
+
+        assert!(message.contains("invalid type"), "{message}");
+    }
+
+    #[test]
+    fn reports_property_violations_together_with_step_violations() {
+        let source = format!(
+            "[properties]\nmodel = \"\"\neffort = \"extreme\"\ngarage = 1\nreleased = 2026-01-01\n\n{}{}",
+            step("greeting", "Hi"),
+            step("greeting", "Hi again"),
+        );
+
+        assert_eq!(
+            violations(&source),
+            [
+                invalid(
+                    "effort",
+                    PropertyProblem::Effort(ParseEffortError::new("extreme".to_owned()))
+                ),
+                invalid("garage", PropertyProblem::Reserved),
+                invalid("model", PropertyProblem::Model(ParseModelError::Blank)),
+                invalid("released", PropertyProblem::Datetime),
+                Violation::DuplicateName {
+                    step: at(2, "greeting"),
+                    first: 1,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn reports_property_violations_of_a_workflow_without_steps() {
+        assert_eq!(
+            violations("[properties]\ngarage = 1\n"),
+            [
+                invalid("garage", PropertyProblem::Reserved),
+                Violation::NoSteps
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_properties_error_names_the_key_in_the_file_error() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("bad.toml");
+        fs::write(&path, with_properties("model = 4")).unwrap();
+
+        let message = Workflow::load(&path).unwrap_err().to_string();
+
+        assert_eq!(
+            message,
+            format!(
+                "workflow file '{}' is invalid:\n  properties.model: expected a string, got 4",
                 path.display()
             )
         );

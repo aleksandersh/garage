@@ -516,8 +516,16 @@ mod tests {
     use super::*;
 
     fn render(template: &str, properties: Option<Value>) -> Result<String, minijinja::Error> {
-        let toml = "[[steps]]\nname = \"greeting\"\nprompt = \"Hi\"\n";
-        let workflow = Workflow::from_toml_str(toml).unwrap();
+        render_with_defaults(template, properties, "")
+    }
+
+    fn render_with_defaults(
+        template: &str,
+        properties: Option<Value>,
+        defaults: &str,
+    ) -> Result<String, minijinja::Error> {
+        let toml = format!("{defaults}\n[[steps]]\nname = \"greeting\"\nprompt = \"Hi\"\n");
+        let workflow = Workflow::from_toml_str(&toml).unwrap();
         let task = Task {
             id: 42,
             project_id: 7,
@@ -705,6 +713,72 @@ mod tests {
         );
         let err = render("{{ garage.extra }}", properties).unwrap_err();
         assert_eq!(err.kind(), minijinja::ErrorKind::UndefinedError);
+    }
+
+    const DEFAULTS: &str = "[properties]\nmodel = \"claude-opus-4-6\"\neffort = \"low\"\ngit_base_branch = \"origin/main\"\n\n[properties.git]\nremote = \"origin\"\nbase_branch = \"origin/main\"\n";
+
+    #[test]
+    fn renders_default_properties_missing_from_the_task() {
+        for properties in [None, Some(json!({})), Some(json!({"user_name": "Alex"}))] {
+            assert_eq!(
+                render_with_defaults("{{ git_base_branch }}", properties.clone(), DEFAULTS)
+                    .unwrap(),
+                "origin/main",
+                "{properties:?}"
+            );
+        }
+        assert_eq!(
+            render_with_defaults(
+                "{{ git_base_branch }}",
+                Some(json!({"git_base_branch": "origin/dev"})),
+                DEFAULTS
+            )
+            .unwrap(),
+            "origin/dev"
+        );
+    }
+
+    #[test]
+    fn renders_nested_defaults_merged_with_the_task_object() {
+        let rendered = render_with_defaults(
+            "{{ git.base_branch }} {{ git.remote }} {{ git.branch }}",
+            Some(json!({"git": {"base_branch": "origin/dev", "branch": "feature"}})),
+            DEFAULTS,
+        );
+
+        assert_eq!(rendered.unwrap(), "origin/dev origin feature");
+    }
+
+    #[test]
+    fn task_value_that_is_not_an_object_hides_nested_defaults() {
+        let err = render_with_defaults("{{ git.remote }}", Some(json!({"git": "none"})), DEFAULTS)
+            .unwrap_err();
+
+        assert_eq!(err.kind(), minijinja::ErrorKind::UndefinedError);
+    }
+
+    #[test]
+    fn default_model_and_effort_are_not_template_variables() {
+        for template in ["{{ model }}", "{{ effort }}"] {
+            let err = render_with_defaults(template, Some(json!({})), DEFAULTS).unwrap_err();
+
+            assert_eq!(
+                err.kind(),
+                minijinja::ErrorKind::UndefinedError,
+                "{template}"
+            );
+        }
+    }
+
+    #[test]
+    fn garage_object_is_not_affected_by_defaults() {
+        let rendered = render_with_defaults(
+            "{{ garage.task_id }}/{{ garage.project_id }} {{ git_base_branch }}",
+            Some(json!({"garage": {"task_id": 99}})),
+            DEFAULTS,
+        );
+
+        assert_eq!(rendered.unwrap(), "42/7 origin/main");
     }
 
     #[test]
