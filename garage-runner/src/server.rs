@@ -19,7 +19,7 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::metadata::TaskMetadata;
-use crate::pool::{Shutdown, Worker};
+use crate::pool::{Shutdown, StopRequester, Worker};
 
 const TASK_ID: &str = "garage_task_id";
 const PROJECT_ID: &str = "garage_project_id";
@@ -209,7 +209,13 @@ impl Server {
         stderr.flush().await
     }
 
-    async fn save_with_retry(&self, task: &Task, step: &StepSpec, outcome: &Outcome) -> bool {
+    async fn save_with_retry(
+        &self,
+        task: &Task,
+        step: &StepSpec,
+        outcome: &Outcome,
+        stopper: &StopRequester,
+    ) -> bool {
         let fallback_label = task_label(task.id, task.name.as_deref());
         let mut delay = Duration::from_millis(100);
         for attempt in 0..=MAX_RETRIES {
@@ -274,6 +280,12 @@ impl Server {
                             MAX_RETRIES + 1,
                             format_error(&err)
                         );
+                        error!(
+                            "server stopping: failed to save the result of {}: {}",
+                            fallback_label,
+                            format_error(&err)
+                        );
+                        stopper.request_stop();
                     }
                 }
             }
@@ -281,7 +293,7 @@ impl Server {
         false
     }
 
-    async fn draft_crashed(&self, id: i64) {
+    async fn draft_crashed(&self, id: i64, stopper: &StopRequester) {
         let step_name = self.running_steps.lock().unwrap().remove(&id);
         self.open_runs.lock().unwrap().remove(&id);
         match self
@@ -320,6 +332,12 @@ impl Server {
                     "task {id}: crashed, failed to read the task: {}",
                     format_error(&err)
                 );
+                error!(
+                    "server stopping: failed to save the result of {}: {}",
+                    task_label(id, None),
+                    format_error(&err)
+                );
+                stopper.request_stop();
             }
         }
     }
@@ -358,19 +376,20 @@ impl Worker for Server {
             info!("{label}: started, target step '{}'", target.name);
         }
         info!("{label}: step '{}' started", step.name);
+        let stop = shutdown.stop_requester();
         let outcome = match self.request(&task, &step, dir, &workflow) {
             Ok(request) => self.execute(&label, &step.name, request, shutdown).await,
             Err(err) => Outcome::Failed(err),
         };
-        let run_ended = self.save_with_retry(&task, &step, &outcome).await;
+        let run_ended = self.save_with_retry(&task, &step, &outcome, &stop).await;
         if run_ended {
             self.open_runs.lock().unwrap().remove(&task.id);
         }
         self.running_steps.lock().unwrap().remove(&task.id);
     }
 
-    async fn job_crashed(&self, id: i64) {
-        self.draft_crashed(id).await;
+    async fn job_crashed(&self, id: i64, stop: StopRequester) {
+        self.draft_crashed(id, &stop).await;
     }
 
     fn reload(&self) -> bool {

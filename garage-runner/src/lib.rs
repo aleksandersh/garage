@@ -31,7 +31,10 @@ pub async fn run(
     let server = Arc::new(server::Server::new(workflow, config.workflow, storage));
     let pool = pool::Pool::new(config.concurrency, config.interval);
     info!("server started");
-    pool.run(Arc::clone(&server), events).await;
+    let save_failed = pool.run(Arc::clone(&server), events).await;
     server.close().await;
+    if save_failed {
+        anyhow::bail!("server stopped: database error");
+    }
     Ok(())
 }

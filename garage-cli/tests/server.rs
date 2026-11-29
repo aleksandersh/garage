@@ -2280,3 +2280,132 @@ async fn log_lines_reflect_post_save_target_step() {
         "{stderr}"
     );
 }
+
+#[tokio::test]
+async fn save_failure_stops_server_with_non_zero_exit() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f
+        .add_task(NewTask {
+            project_id: f.project_id,
+            name: Some("deploy-api".to_owned()),
+            target_step: Some("farewell".to_owned()),
+            status: Some(TaskStatus::Active),
+            ..NewTask::default()
+        })
+        .await;
+    let aps = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    let db_path = f.path("autopilot.db");
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("CREATE TRIGGER prevent_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'save blocked by test'); END;")
+        .output()
+        .unwrap();
+    f.write("bin/release", "");
+    let output = aps.finish().await;
+
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("DROP TRIGGER IF EXISTS prevent_task_update;")
+        .output()
+        .unwrap();
+    let exit_code = output.status.code().unwrap();
+    assert_ne!(exit_code, 0, "expected non-zero exit code");
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains(&format!(
+            "server stopping: failed to save the result of task {} 'deploy-api'",
+            task.id
+        )),
+        "{stderr}"
+    );
+    let kept = f.get(task.id).await;
+    assert_eq!(kept.status, TaskStatus::Active);
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
+}
+
+#[tokio::test]
+async fn save_failure_lets_running_steps_finish() {
+    let f = Fixture::new(
+        r#"touch "$dir/started_${prompt}"; while [ ! -e "$dir/release_${prompt}" ]; do sleep 0.05; done"#,
+    )
+    .await;
+    f.workflow(&step("run", "{{ name }}"));
+    let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
+    let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
+    let queued = f.task(Some("run"), Some(json!({"name": "c"}))).await;
+    let aps = f.spawn_with_concurrency(1, 2, &[]);
+    wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
+
+    let db_path = f.path("autopilot.db");
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("CREATE TRIGGER prevent_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'save blocked by test'); END;")
+        .output()
+        .unwrap();
+    f.write("bin/release_a", "");
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !f.stub_has("started_c"),
+        "queued task should not start after save failure"
+    );
+    f.write("bin/release_b", "");
+    let output = aps.finish().await;
+
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("DROP TRIGGER IF EXISTS prevent_task_update;")
+        .output()
+        .unwrap();
+    let exit_code = output.status.code().unwrap();
+    assert_ne!(exit_code, 0, "expected non-zero exit code");
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("server stopping:"),
+        "missing stop log: {stderr}"
+    );
+    let a_kept = f.get(a.id).await;
+    let b_kept = f.get(b.id).await;
+    assert_eq!(a_kept.status, TaskStatus::Active);
+    assert_eq!(b_kept.status, TaskStatus::Active);
+    assert!(a_kept.passed_steps.is_empty(), "{:?}", a_kept.passed_steps);
+    assert!(b_kept.passed_steps.is_empty(), "{:?}", b_kept.passed_steps);
+    assert!(f.stub_has("started_a"));
+    assert!(f.stub_has("started_b"));
+    assert!(!f.stub_has("started_c"));
+    assert_eq!(f.get(queued.id).await.status, TaskStatus::Active);
+}
+
+#[tokio::test]
+async fn lost_task_stays_active_after_restart() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    let task = f.task(Some("farewell"), None).await;
+    let aps = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    let db_path = f.path("autopilot.db");
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("CREATE TRIGGER prevent_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'save blocked by test'); END;")
+        .output()
+        .unwrap();
+    f.write("bin/release", "");
+    let output = aps.finish().await;
+    assert_ne!(output.status.code().unwrap(), 0);
+
+    std::process::Command::new("sqlite3")
+        .arg(&db_path)
+        .arg("DROP TRIGGER IF EXISTS prevent_task_update;")
+        .output()
+        .unwrap();
+    let kept = f.get(task.id).await;
+    assert_eq!(kept.status, TaskStatus::Active);
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
+
+    let aps2 = f.spawn_with_interval(1, &[]);
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+    aps2.stop().await;
+
+    assert_eq!(finished.passed_steps, ["farewell"]);
+}
