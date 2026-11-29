@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use garage_common::{NewTask, StorageConfig, TaskStatus, TaskUpdate};
 use serde_json::{Value, json};
 use support::{
-    Aps, ESC, EXAMPLE, Fixture, fails, is_running, sqlite_url, stderr, stdout, strip_ansi,
+    ESC, EXAMPLE, Fixture, Server, fails, is_running, sqlite_url, stderr, stdout, strip_ansi,
     strip_timestamps, wait_until,
 };
 use tempfile::TempDir;
@@ -126,7 +126,7 @@ async fn invalid_runner_env_exits_with_1_without_running_tasks() {
     ];
 
     for (var, value, expected) in cases {
-        let output = Aps::start(f.command().arg("run").env(var, value))
+        let output = Server::start(f.command().arg("run").env(var, value))
             .finish()
             .await;
 
@@ -162,7 +162,7 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
 
     for (workflow, expected) in cases {
         let default_db = f.run(&["--workflow", workflow]).await;
-        let other_db = Aps::start(
+        let other_db = Server::start(
             f.command()
                 .arg("run")
                 .args(["--workflow", workflow])
@@ -187,7 +187,7 @@ async fn invalid_max_connections_exits_with_1() {
     let task = f.task(Some("farewell"), None).await;
 
     for value in ["0", "-1", "abc", ""] {
-        let output = Aps::start(
+        let output = Server::start(
             f.command()
                 .arg("run")
                 .env("GARAGE_RUNNER_INTERVAL", "1")
@@ -211,7 +211,7 @@ async fn unopenable_database_exits_with_1() {
     let f = Fixture::new("").await;
     let url = sqlite_url(&f.path("missing").join("x.db"));
 
-    let output = Aps::start(
+    let output = Server::start(
         f.command()
             .arg("run")
             .env("GARAGE_RUNNER_INTERVAL", "1")
@@ -228,11 +228,11 @@ async fn unopenable_database_exits_with_1() {
 async fn runs_with_default_workflow_and_database_in_working_directory() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&[]);
+    let server = f.spawn(&[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.prompts(), [FAREWELL]);
 }
 
@@ -243,18 +243,18 @@ async fn uses_database_url_from_environment() {
     let elsewhere = f.path("elsewhere");
     fs::create_dir(&elsewhere).unwrap();
     fs::write(elsewhere.join("garage_workflow.toml"), EXAMPLE).unwrap();
-    let aps = Aps::start(
+    let server = Server::start(
         f.command()
             .current_dir(&elsewhere)
             .arg("run")
             .env("GARAGE_RUNNER_INTERVAL", "1")
-            .env(StorageConfig::URL_VAR, sqlite_url(&f.path("autopilot.db"))),
+            .env(StorageConfig::URL_VAR, sqlite_url(&f.path("garage.db"))),
     );
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
-    assert!(!elsewhere.join("autopilot.db").exists());
+    server.stop().await;
+    assert!(!elsewhere.join("garage.db").exists());
 }
 
 #[tokio::test]
@@ -269,11 +269,11 @@ async fn accepts_flags_with_and_without_equals_sign() {
 
     for args in cases {
         let task = f.task(Some("custom"), None).await;
-        let aps = f.spawn_with_interval(1, args);
+        let server = f.spawn_with_interval(1, args);
 
         f.wait_for(task.id, TaskStatus::Finished, "custom").await;
 
-        aps.stop().await;
+        server.stop().await;
     }
     assert_eq!(f.prompts(), ["Custom", "Custom"]);
 }
@@ -296,11 +296,11 @@ async fn runs_task_through_every_step_until_finished() {
             metadata: alex(),
         })
         .await;
-    let aps = f.spawn_with_interval(60, &[]);
+    let server = f.spawn_with_interval(60, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.runs(), [DEFAULT_ARGS, DEFAULT_ARGS]);
     assert_eq!(f.prompts(), [GREETING, FAREWELL]);
     assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
@@ -316,11 +316,11 @@ async fn passes_model_and_effort_of_step() {
         "[[steps]]\nname = \"review\"\nprompt = \"Review it\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
     );
     let task = f.task(Some("review"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(
         f.runs(),
         ["-p --model claude-sonnet-5-5 --effort low --permission-mode auto"]
@@ -343,11 +343,11 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
             Some(json!({"user_name": "Alex", "model": "claude-fable-5-1", "effort": "medium"})),
         )
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     let fable_medium = "-p --model claude-fable-5-1 --effort medium --permission-mode auto";
     assert_eq!(f.runs(), [fable_medium, fable_medium]);
     assert_eq!(f.prompts(), [GREETING, FAREWELL]);
@@ -372,12 +372,12 @@ async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
             Some(json!({"model": "claude-sonnet-5-5", "prd": {"model": "claude-fable-5-1"}})),
         )
         .await;
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(step_only.id, TaskStatus::Finished, "code").await;
     f.wait_for(both.id, TaskStatus::Finished, "code").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(
         f.runs(),
         [
@@ -417,14 +417,14 @@ async fn invalid_override_drafts_task_without_starting_claude() {
     for (step, metadata, _) in &cases {
         tasks.push(f.task(Some(step), Some(metadata.clone())).await);
     }
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     for (task, (step, _, _)) in tasks.iter().zip(&cases) {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, step).await;
         assert_eq!(drafted.metadata, task.metadata);
     }
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(!f.started());
     for (task, (step, _, reason)) in tasks.iter().zip(&cases) {
         let expected = format!("task {}: step '{step}' finished: {reason}", task.id);
@@ -451,12 +451,12 @@ async fn override_keys_are_not_template_variables() {
             Some(json!({"model": "claude-fable-5-1", "name": "Alice"})),
         )
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(echo.id, TaskStatus::Draft, "echo").await;
     f.wait_for(hello.id, TaskStatus::Finished, "hello").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains(&format!(
             "task {}: step 'echo' finished: failed to render prompt: ",
@@ -492,14 +492,14 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
             Some(json!({"user_name": "Alex", "git_worktree": null})),
         )
         .await;
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
 
     let finished = f
         .wait_for(worktree.id, TaskStatus::Finished, "farewell")
         .await;
     f.wait_for(null.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(
         f.runs(),
         [
@@ -537,7 +537,7 @@ async fn invalid_git_worktree_drafts_task_without_starting_claude() {
         let metadata = json!({"user_name": "Alex", "git_worktree": worktree});
         tasks.push(f.task(Some("greeting"), Some(metadata)).await);
     }
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
@@ -549,7 +549,7 @@ async fn invalid_git_worktree_drafts_task_without_starting_claude() {
         );
     }
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(!f.started());
     for (task, (_, problem)) in tasks.iter().zip(&cases) {
         let expected = format!(
@@ -574,13 +574,13 @@ async fn runs_dependencies_in_order_before_target_step() {
             })),
         )
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     let finished = f
         .wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     assert_eq!(
         f.prompts(),
         [
@@ -628,7 +628,7 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
     .await;
     f.workflow(PIPELINE);
     let task = f.task(Some("write_code"), feature()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     let drafted = f.wait_for(task.id, TaskStatus::Draft, "write_code").await;
     assert_eq!(drafted.passed_steps, ["create_worktree"]);
@@ -644,7 +644,7 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
         .wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     assert!(
         stripped.contains(concat!(
             "task 1: step 'checkout_branch' started\n",
@@ -707,7 +707,7 @@ async fn skips_dependencies_already_passed() {
             .unwrap();
         tasks.push(task);
     }
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
 
     for (task, (_, expected)) in tasks.iter().zip(cases) {
         let finished = f
@@ -716,7 +716,7 @@ async fn skips_dependencies_already_passed() {
         assert_eq!(finished.passed_steps, expected);
     }
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(
         f.prompts(),
         [
@@ -739,11 +739,11 @@ async fn target_success_finishes_task_without_advancement() {
         "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     assert_eq!(f.prompts(), ["Prepare", "Code"]);
     assert_eq!(finished.passed_steps, ["prepare", "code"]);
     assert!(
@@ -765,7 +765,7 @@ async fn finished_task_reruns_toward_new_target_step() {
         "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
     assert_eq!(finished.passed_steps, ["prepare", "code"]);
@@ -781,7 +781,7 @@ async fn finished_task_reruns_toward_new_target_step() {
         .unwrap();
     let reviewed = f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.prompts(), ["Prepare", "Code", "Review"]);
     assert_eq!(reviewed.passed_steps, ["prepare", "code", "review"]);
 }
@@ -793,11 +793,11 @@ async fn renders_nested_metadata() {
     let task = f
         .task(Some("review"), Some(json!({"git": {"branch": "feat-x"}})))
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.prompts(), ["Review feat-x"]);
 }
 
@@ -814,11 +814,11 @@ async fn renders_task_and_project_ids() {
             Some(json!({"branch": "feat-x", "garage_task_id": "fake"})),
         )
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(
         f.prompts(),
         [format!("feat-x {} {}", task.id, f.project_id)]
@@ -839,12 +839,12 @@ async fn runs_oldest_task_through_its_workflow_first() {
     let two = f
         .task(Some("farewell"), Some(json!({"user_name": "two"})))
         .await;
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
     f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(
         f.prompts(),
         [
@@ -863,11 +863,11 @@ async fn skips_active_tasks_without_a_workflow_step() {
     let unknown = f.task(Some("unknown"), alex()).await;
     let blank = f.task(Some(""), alex()).await;
     let known = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(known.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     for task in [no_step, unknown, blank] {
         assert_eq!(f.get(task.id).await, task);
         assert!(!stderr.contains(&format!("task {}", task.id)), "{stderr}");
@@ -896,12 +896,12 @@ async fn never_runs_inactive_tasks() {
         inactive.push(task);
     }
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
-    aps.stop().await;
+    server.stop().await;
     for task in inactive {
         assert_eq!(f.get(task.id).await, task);
     }
@@ -919,7 +919,7 @@ async fn picks_up_newly_activated_task_within_interval() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn_with_interval(2, &[]);
+    let server = f.spawn_with_interval(2, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -938,7 +938,7 @@ async fn picks_up_newly_activated_task_within_interval() {
         activated.elapsed() < Duration::from_millis(3500),
         "task should run within one poll interval after becoming ACTIVE"
     );
-    aps.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -950,12 +950,12 @@ async fn runs_one_claude_at_a_time_with_concurrency_one() {
     .await;
     let one = f.task(Some("farewell"), None).await;
     let two = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
     f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.prompts().len(), 2);
     assert!(!f.stub_has("overlap"));
 }
@@ -972,14 +972,14 @@ async fn missing_variable_drafts_task_without_starting_claude() {
     ] {
         tasks.push(f.task(Some("greeting"), metadata).await);
     }
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
         assert_eq!(drafted.metadata, task.metadata);
     }
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(!f.started());
     for task in &tasks {
         let expected = format!(
@@ -995,11 +995,11 @@ async fn missing_variable_drafts_task_without_starting_claude() {
 async fn runs_prompt_without_variables_when_metadata_is_missing() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.prompts(), [FAREWELL]);
 }
 
@@ -1007,11 +1007,11 @@ async fn runs_prompt_without_variables_when_metadata_is_missing() {
 async fn non_zero_exit_drafts_task_on_its_step() {
     let f = Fixture::new("exit 3").await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains("task 1: step 'greeting' finished: exit code 3"),
         "{stderr}"
@@ -1036,11 +1036,11 @@ async fn missing_project_directory_drafts_task_without_starting_claude() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(!f.started());
     assert!(stderr.contains(gone.to_str().unwrap()), "{stderr}");
 }
@@ -1051,7 +1051,7 @@ async fn missing_claude_drafts_tasks_and_keeps_running() {
     let empty = TempDir::new().unwrap();
     let one = f.task(Some("farewell"), None).await;
     let two = f.task(Some("greeting"), alex()).await;
-    let mut aps = Aps::start(
+    let mut server = Server::start(
         f.command()
             .arg("run")
             .env("GARAGE_RUNNER_INTERVAL", "1")
@@ -1061,8 +1061,8 @@ async fn missing_claude_drafts_tasks_and_keeps_running() {
     f.wait_for(one.id, TaskStatus::Draft, "farewell").await;
     f.wait_for(two.id, TaskStatus::Draft, "greeting").await;
 
-    assert!(aps.is_running());
-    let stderr = stderr(&aps.stop().await);
+    assert!(server.is_running());
+    let stderr = stderr(&server.stop().await);
     assert!(stderr.contains("failed to start claude"), "{stderr}");
 }
 
@@ -1071,11 +1071,11 @@ async fn empty_rendered_prompt_drafts_task() {
     let f = Fixture::new("").await;
     f.workflow(&step("echo", "{{ user_name }}"));
     let task = f.task(Some("echo"), Some(json!({"user_name": ""}))).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "echo").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(!f.started());
     assert!(stderr.contains("prompt must not be empty"), "{stderr}");
 }
@@ -1084,7 +1084,7 @@ async fn empty_rendered_prompt_drafts_task() {
 async fn reactivated_task_reruns_failed_step() {
     let f = Fixture::new(r#"[ -e "$dir/failed" ] || { touch "$dir/failed"; exit 3; }"#).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
 
     f.storage
@@ -1097,7 +1097,7 @@ async fn reactivated_task_reruns_failed_step() {
         .unwrap();
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(f.prompts(), [FAREWELL, FAREWELL]);
 }
 
@@ -1105,11 +1105,11 @@ async fn reactivated_task_reruns_failed_step() {
 async fn prints_claude_output_between_progress_lines() {
     let f = Fixture::new("echo out; echo err >&2").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let output = aps.stop().await;
+    let output = server.stop().await;
     assert_eq!(stdout(&output), "out\n");
     assert_eq!(
         strip_timestamps(&stderr(&output)),
@@ -1130,12 +1130,12 @@ async fn exits_at_once_on_signal_when_idle() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let f = Fixture::new("").await;
         let task = f.task(Some("farewell"), None).await;
-        let aps = f.spawn_with_interval(60, &[]);
+        let server = f.spawn_with_interval(60, &[]);
         f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
         let signalled = Instant::now();
-        aps.signal(signal);
-        let output = aps.finish().await;
+        server.signal(signal);
+        let output = server.finish().await;
 
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
         assert!(
@@ -1150,11 +1150,11 @@ async fn interrupt_stops_running_claude_and_keeps_task_active() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
-    aps.signal(libc::SIGINT);
-    let output = aps.finish().await;
+    server.signal(libc::SIGINT);
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
@@ -1183,11 +1183,11 @@ async fn claude_handling_termination_keeps_task_active() {
         .await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_concurrency(1, 1, &[]);
+    let server = f.spawn_with_concurrency(1, 1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
-    aps.signal(libc::SIGTERM);
-    let output = aps.finish().await;
+    server.signal(libc::SIGTERM);
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let kept = f.get(running.id).await;
@@ -1205,15 +1205,15 @@ async fn claude_handling_termination_keeps_task_active() {
 async fn single_esc_prints_hint_and_keeps_running() {
     let f = Fixture::new("").await;
     let first = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
     f.wait_for(first.id, TaskStatus::Finished, "farewell").await;
 
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
     let second = f.task(Some("farewell"), None).await;
     f.wait_for(second.id, TaskStatus::Finished, "farewell")
         .await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert_eq!(stderr.matches(HINT).count(), 1, "{stderr}");
     assert!(!stderr.contains(WAITING), "{stderr}");
     assert_eq!(f.prompts(), [FAREWELL, FAREWELL]);
@@ -1223,13 +1223,13 @@ async fn single_esc_prints_hint_and_keeps_running() {
 async fn double_esc_exits_at_once_when_idle() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_interval(60, &[]);
+    let mut server = f.spawn_with_interval(60, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     let pressed = Instant::now();
-    aps.type_keys(ESC);
-    aps.type_keys(ESC);
-    let output = aps.finish().await;
+    server.type_keys(ESC);
+    server.type_keys(ESC);
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     assert!(
@@ -1263,15 +1263,15 @@ async fn double_esc_saves_result_of_running_step_then_exits() {
     ));
     let running = f.task(Some("farewell"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_concurrency(1, 1, &[]);
+    let mut server = f.spawn_with_concurrency(1, 1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
-    aps.type_keys(ESC);
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
+    server.type_keys(ESC);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(aps.is_running());
+    assert!(server.is_running());
     f.write("bin/release", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
@@ -1303,13 +1303,13 @@ async fn double_esc_saves_failure_of_running_step_then_exits() {
     )
     .await;
     let running = f.task(Some("greeting"), alex()).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
-    aps.type_keys(ESC);
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
+    server.type_keys(ESC);
     f.write("bin/release", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
@@ -1333,14 +1333,14 @@ async fn double_esc_saves_failure_of_running_step_then_exits() {
 async fn signal_while_waiting_for_running_task_still_stops_claude() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let running = f.task(Some("greeting"), alex()).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
-    aps.type_keys(ESC);
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
+    server.type_keys(ESC);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    aps.signal(libc::SIGINT);
-    let output = aps.finish().await;
+    server.signal(libc::SIGINT);
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
@@ -1366,16 +1366,16 @@ async fn signal_while_waiting_for_running_task_still_stops_claude() {
 async fn esc_presses_further_apart_than_window_do_not_exit() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
     tokio::time::sleep(Duration::from_millis(1600)).await;
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    assert!(aps.is_running());
-    let stderr = stderr(&aps.stop().await);
+    assert!(server.is_running());
+    let stderr = stderr(&server.stop().await);
     assert_eq!(stderr.matches(HINT).count(), 2, "{stderr}");
 }
 
@@ -1383,14 +1383,14 @@ async fn esc_presses_further_apart_than_window_do_not_exit() {
 async fn escape_sequences_are_not_esc_presses() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.type_keys(b"\x1b[A\x1b[A\x1bOB");
+    server.type_keys(b"\x1b[A\x1b[A\x1bOB");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    assert!(aps.is_running());
-    let stderr = stderr(&aps.stop().await);
+    assert!(server.is_running());
+    let stderr = stderr(&server.stop().await);
     assert!(!stderr.contains(HINT), "{stderr}");
 }
 
@@ -1398,7 +1398,7 @@ async fn escape_sequences_are_not_esc_presses() {
 async fn cancelled_task_during_run_is_not_overwritten() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -1411,7 +1411,7 @@ async fn cancelled_task_during_run_is_not_overwritten() {
         .unwrap();
     f.write("bin/release", "");
 
-    let output = aps.stop().await;
+    let output = server.stop().await;
 
     let cancelled = f.get(task.id).await;
     assert_eq!(cancelled.status, TaskStatus::Cancelled);
@@ -1431,7 +1431,7 @@ async fn cancelled_task_during_run_is_not_overwritten() {
 async fn step_self_drafts_during_execution() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -1444,7 +1444,7 @@ async fn step_self_drafts_during_execution() {
         .unwrap();
     f.write("bin/release", "");
 
-    let output = aps.stop().await;
+    let output = server.stop().await;
 
     let drafted = f.get(task.id).await;
     assert_eq!(drafted.status, TaskStatus::Draft);
@@ -1464,7 +1464,7 @@ async fn step_self_drafts_during_execution() {
 async fn step_updates_metadata_during_execution() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -1479,7 +1479,7 @@ async fn step_updates_metadata_during_execution() {
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(finished.metadata, Some(json!({"enriched": true})));
     assert_eq!(finished.passed_steps, ["farewell"]);
 }
@@ -1487,7 +1487,7 @@ async fn step_updates_metadata_during_execution() {
 #[tokio::test]
 async fn undecodable_task_row_does_not_block_other_tasks() {
     let f = Fixture::new("").await;
-    let db_path = f.path("autopilot.db");
+    let db_path = f.path("garage.db");
     let sql = format!(
         "INSERT INTO tasks (project_id, name, status, target_step, passed_steps, metadata, created_at, updated_at) \
          VALUES ({}, 'bad', 'ACTIVE', 'greeting', '\"not-an-array\"', NULL, 0, 0)",
@@ -1499,10 +1499,10 @@ async fn undecodable_task_row_does_not_block_other_tasks() {
         .output()
         .unwrap();
     let good = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(good.id, TaskStatus::Finished, "farewell").await;
-    aps.stop().await;
+    server.stop().await;
 
     assert_eq!(f.prompts(), [FAREWELL]);
 }
@@ -1514,10 +1514,10 @@ async fn large_prompt_is_passed_via_stdin() {
     let metadata = json!({"user_name": big_value});
     f.workflow("[[steps]]\nname = \"greeting\"\nprompt = \"{{ user_name }}\"\n");
     let task = f.task(Some("greeting"), Some(metadata)).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "greeting").await;
-    aps.stop().await;
+    server.stop().await;
 
     let prompts = f.prompts();
     assert_eq!(prompts.len(), 1);
@@ -1538,7 +1538,7 @@ async fn runs_tasks_concurrently() {
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
     let c = f.task(Some("run"), Some(json!({"name": "c"}))).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b") && f.stub_has("started_c"))
         .await;
@@ -1547,7 +1547,7 @@ async fn runs_tasks_concurrently() {
     f.wait_for(a.id, TaskStatus::Finished, "run").await;
     f.wait_for(b.id, TaskStatus::Finished, "run").await;
     f.wait_for(c.id, TaskStatus::Finished, "run").await;
-    aps.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1566,12 +1566,12 @@ async fn concurrency_limits_parallel_tasks() {
         f.task(Some("run"), Some(json!({"name": "c"}))).await,
         f.task(Some("run"), Some(json!({"name": "d"}))).await,
     ];
-    let aps = f.spawn_with_concurrency(1, 2, &[]);
+    let server = f.spawn_with_concurrency(1, 2, &[]);
 
     for task in &tasks {
         f.wait_for(task.id, TaskStatus::Finished, "run").await;
     }
-    aps.stop().await;
+    server.stop().await;
 
     assert!(!f.stub_has("overflow"), "more than 2 tasks ran at once");
     for name in ["a", "b", "c", "d"] {
@@ -1587,12 +1587,12 @@ async fn does_not_run_same_task_twice_concurrently() {
     .await;
     f.workflow(&step("run", "{{ name }}"));
     let task = f.task(Some("run"), Some(json!({"name": "solo"}))).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     tokio::time::sleep(Duration::from_millis(2500)).await;
     f.write("bin/release", "");
     f.wait_for(task.id, TaskStatus::Finished, "run").await;
-    aps.stop().await;
+    server.stop().await;
 
     let log = fs::read_to_string(f.path("bin/dispatch_log")).unwrap();
     assert_eq!(
@@ -1608,11 +1608,11 @@ async fn signal_stops_all_concurrent_tasks() {
     f.workflow(&step("run", "{{ name }}"));
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
-    aps.signal(libc::SIGINT);
-    let output = aps.finish().await;
+    server.signal(libc::SIGINT);
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let a = f.get(a.id).await;
@@ -1632,16 +1632,16 @@ async fn double_esc_saves_results_of_all_concurrent_tasks() {
     f.workflow(&step("run", "{{ name }}"));
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
 
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
-    aps.type_keys(ESC);
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
+    server.type_keys(ESC);
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert!(aps.is_running());
+    assert!(server.is_running());
 
     f.write("bin/release", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
@@ -1664,19 +1664,19 @@ async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
     let queued = f.task(Some("run"), Some(json!({"name": "c"}))).await;
-    let mut aps = f.spawn_with_concurrency(1, 2, &[]);
+    let mut server = f.spawn_with_concurrency(1, 2, &[]);
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
 
-    aps.type_keys(ESC);
-    aps.type_keys(ESC);
+    server.type_keys(ESC);
+    server.type_keys(ESC);
     tokio::time::sleep(Duration::from_millis(300)).await;
     f.write("bin/release_a", "");
     tokio::time::sleep(Duration::from_millis(1500)).await;
 
-    assert!(aps.is_running());
+    assert!(server.is_running());
     assert!(!f.stub_has("started_c"), "queued task started after Esc");
     f.write("bin/release_b", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stderr = stderr(&output);
@@ -1707,11 +1707,11 @@ async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
 async fn every_log_line_starts_with_a_timestamp() {
     let f = Fixture::new("echo err >&2").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let plain = strip_ansi(&stderr(&aps.stop().await));
+    let plain = strip_ansi(&stderr(&server.stop().await));
     for line in plain.lines() {
         let is_server_log =
             line.contains("task ") || line.contains("server started") || line.contains("Waiting");
@@ -1725,11 +1725,11 @@ async fn every_log_line_starts_with_a_timestamp() {
 async fn emits_start_message_before_checking_tasks() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     let start_pos = stripped.find("server started").expect("no start message");
     let task_pos = stripped.find("task ").expect("no task message");
     assert!(
@@ -1750,11 +1750,11 @@ async fn named_task_includes_name_in_log_lines() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     let label = format!("task {} 'deploy-api'", task.id);
     assert!(
         stderr.contains(&format!("{label}: step 'farewell' started")),
@@ -1776,11 +1776,11 @@ async fn named_task_includes_name_in_log_lines() {
 async fn unnamed_task_shows_only_id_in_log_lines() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains(&format!("task {}: step 'farewell' started", task.id)),
         "{stderr}"
@@ -1795,21 +1795,21 @@ async fn unnamed_task_shows_only_id_in_log_lines() {
 async fn sigusr1_reloads_workflow_and_wakes_idle_server() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(60, &[]);
+    let server = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
     f.workflow(&step("custom", "Custom prompt"));
     let task = f.task(Some("custom"), None).await;
     let reloaded = Instant::now();
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     f.wait_for(task.id, TaskStatus::Finished, "custom").await;
 
     assert!(
         reloaded.elapsed() < Duration::from_secs(5),
         "successful reload while idle should wake the poll loop and run the new task promptly"
     );
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains("workflow 'garage_workflow.toml' loaded"),
         "{stderr}"
@@ -1827,7 +1827,7 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.workflow(concat!(
@@ -1835,14 +1835,14 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
         "[[steps]]\nname = \"farewell\"\nprompt = \"Reloaded!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(is_running(f.stub_pid()));
 
     f.write("bin/release", "");
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains("workflow 'garage_workflow.toml' loaded"),
         "{stderr}"
@@ -1855,20 +1855,20 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
 async fn sigusr1_with_missing_file_keeps_current_workflow() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(60, &[]);
+    let server = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
     fs::remove_file(f.path("garage_workflow.toml")).unwrap();
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     f.workflow(EXAMPLE);
     let task = f.task(Some("farewell"), None).await;
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(stderr.contains("cannot read workflow file"), "{stderr}");
     assert!(
         stderr.contains("workflow 'garage_workflow.toml' loaded"),
@@ -1881,7 +1881,7 @@ async fn sigusr1_with_missing_file_keeps_current_workflow() {
 async fn sigusr1_with_invalid_content_keeps_current_workflow() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(60, &[]);
+    let server = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1889,15 +1889,15 @@ async fn sigusr1_with_invalid_content_keeps_current_workflow() {
         "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = [\"b\"]\n\n\
          [[steps]]\nname = \"b\"\nprompt = \"Bye\"\ndependencies = [\"a\"]\n",
     );
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     f.workflow(EXAMPLE);
     let task = f.task(Some("farewell"), None).await;
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(stderr.contains("dependencies form a cycle"), "{stderr}");
     assert!(
         stderr.contains("workflow 'garage_workflow.toml' loaded"),
@@ -1910,16 +1910,16 @@ async fn sigusr1_with_invalid_content_keeps_current_workflow() {
 async fn r_key_reloads_workflow() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_interval(60, &[]);
+    let mut server = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
     f.workflow(&step("custom", "Custom prompt"));
     let task = f.task(Some("custom"), None).await;
-    aps.type_keys(b"r");
+    server.type_keys(b"r");
     f.wait_for(task.id, TaskStatus::Finished, "custom").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains("workflow 'garage_workflow.toml' loaded"),
         "{stderr}"
@@ -1931,15 +1931,15 @@ async fn r_key_reloads_workflow() {
 async fn alt_r_does_not_trigger_reload() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn_with_interval(1, &[]);
+    let mut server = f.spawn_with_interval(1, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
-    aps.type_keys(b"\x1br");
+    server.type_keys(b"\x1br");
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    assert!(aps.is_running());
-    let stderr = stderr(&aps.stop().await);
+    assert!(server.is_running());
+    let stderr = stderr(&server.stop().await);
     assert!(
         !stderr.contains("workflow 'garage_workflow.toml' loaded"),
         "Alt+r should not trigger reload: {stderr}"
@@ -1950,18 +1950,18 @@ async fn alt_r_does_not_trigger_reload() {
 async fn failed_reload_while_idle_does_not_wake_server() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(60, &[]);
+    let server = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
     let task = f.task(Some("farewell"), None).await;
     fs::remove_file(f.path("garage_workflow.toml")).unwrap();
-    aps.signal(libc::SIGUSR1);
+    server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(500)).await;
 
     assert_eq!(f.get(task.id).await.status, TaskStatus::Active);
     assert_eq!(f.prompts().len(), 1);
-    aps.stop().await;
+    server.stop().await;
 }
 
 #[tokio::test]
@@ -1969,12 +1969,12 @@ async fn task_start_line_before_first_step_only() {
     let f = Fixture::new("").await;
     f.workflow(PIPELINE);
     let task = f.task(Some("write_code"), feature()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     let start_count = stripped
         .matches("task 1: started, target step 'write_code'")
         .count();
@@ -2000,12 +2000,12 @@ async fn step_lines_never_contain_target_step_text() {
     let f = Fixture::new("").await;
     f.workflow(PIPELINE);
     let task = f.task(Some("write_code"), feature()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     for line in stripped.lines() {
         let is_step_line = line.contains("step '")
             && !line.contains("finished, now")
@@ -2030,11 +2030,11 @@ async fn claude_output_header_names_the_step() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains("task 1: step 'greeting' claude output"),
         "{stderr}"
@@ -2049,9 +2049,9 @@ async fn claude_output_header_names_the_step() {
 async fn restart_begins_new_task_run() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
-    aps.stop().await;
+    server.stop().await;
 
     f.storage
         .update_task(TaskUpdate {
@@ -2062,10 +2062,10 @@ async fn restart_begins_new_task_run() {
         })
         .await
         .unwrap();
-    let aps2 = f.spawn_with_interval(1, &[]);
+    let server2 = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps2.stop().await);
+    let stderr = stderr(&server2.stop().await);
     assert!(
         stderr.contains("task 1: started, target step 'farewell'"),
         "restart should begin a new task run: {stderr}"
@@ -2086,11 +2086,11 @@ async fn dependency_success_does_not_end_task_run() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     assert!(
         stripped.contains(concat!(
             "task 1: step 'greeting' finished: success\n",
@@ -2114,11 +2114,11 @@ async fn task_finish_line_on_failed_dependency() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
 
-    let stripped = strip_timestamps(&stderr(&aps.stop().await));
+    let stripped = strip_timestamps(&stderr(&server.stop().await));
     assert!(
         stripped.contains(concat!(
             "task 1: started, target step 'farewell'\n",
@@ -2138,7 +2138,7 @@ async fn task_finish_line_on_failed_dependency() {
 async fn null_passed_steps_task_completes_without_rerun() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let db_path = f.path("autopilot.db");
+    let db_path = f.path("garage.db");
     std::process::Command::new("sqlite3")
         .arg(&db_path)
         .arg(format!(
@@ -2147,11 +2147,11 @@ async fn null_passed_steps_task_completes_without_rerun() {
         ))
         .output()
         .unwrap();
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(finished.passed_steps, ["farewell"]);
     assert_eq!(f.prompts(), [FAREWELL]);
 }
@@ -2168,7 +2168,7 @@ async fn target_step_change_during_run_is_preserved() {
         "dependencies = [\"greeting\", \"farewell\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -2183,7 +2183,7 @@ async fn target_step_change_during_run_is_preserved() {
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(finished.target_step.as_deref(), Some("review"));
     assert_eq!(f.prompts(), [GREETING, FAREWELL, "Review"]);
 }
@@ -2192,7 +2192,7 @@ async fn target_step_change_during_run_is_preserved() {
 async fn name_change_during_run_is_preserved() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -2207,7 +2207,7 @@ async fn name_change_during_run_is_preserved() {
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(finished.name.as_deref(), Some("renamed"));
     assert_eq!(finished.passed_steps, ["farewell"]);
 }
@@ -2219,7 +2219,7 @@ async fn project_change_during_run_is_preserved() {
     std::fs::create_dir(&other_work).unwrap();
     let other_project = f.add_project(other_work.to_str().unwrap()).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -2234,7 +2234,7 @@ async fn project_change_during_run_is_preserved() {
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    aps.stop().await;
+    server.stop().await;
     assert_eq!(finished.project_id, other_project);
     assert_eq!(finished.passed_steps, ["farewell"]);
 }
@@ -2243,7 +2243,7 @@ async fn project_change_during_run_is_preserved() {
 async fn crash_recovery_respects_status_change() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -2254,8 +2254,8 @@ async fn crash_recovery_respects_status_change() {
         })
         .await
         .unwrap();
-    aps.signal(libc::SIGINT);
-    let output = aps.finish().await;
+    server.signal(libc::SIGINT);
+    let output = server.finish().await;
 
     let kept = f.get(task.id).await;
     assert_eq!(kept.status, TaskStatus::Cancelled);
@@ -2270,11 +2270,11 @@ async fn crash_recovery_respects_status_change() {
 async fn log_lines_reflect_post_save_target_step() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
-    let stderr = stderr(&aps.stop().await);
+    let stderr = stderr(&server.stop().await);
     assert!(
         stderr.contains("finished, now FINISHED: target step 'farewell' passed"),
         "{stderr}"
@@ -2293,17 +2293,17 @@ async fn save_failure_stops_server_with_non_zero_exit() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
-    let db_path = f.path("autopilot.db");
+    let db_path = f.path("garage.db");
     std::process::Command::new("sqlite3")
         .arg(&db_path)
         .arg("CREATE TRIGGER prevent_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'save blocked by test'); END;")
         .output()
         .unwrap();
     f.write("bin/release", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
 
     std::process::Command::new("sqlite3")
         .arg(&db_path)
@@ -2335,10 +2335,10 @@ async fn save_failure_lets_running_steps_finish() {
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
     let queued = f.task(Some("run"), Some(json!({"name": "c"}))).await;
-    let aps = f.spawn_with_concurrency(1, 2, &[]);
+    let server = f.spawn_with_concurrency(1, 2, &[]);
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
 
-    let db_path = f.path("autopilot.db");
+    let db_path = f.path("garage.db");
     std::process::Command::new("sqlite3")
         .arg(&db_path)
         .arg("CREATE TRIGGER prevent_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'save blocked by test'); END;")
@@ -2351,7 +2351,7 @@ async fn save_failure_lets_running_steps_finish() {
         "queued task should not start after save failure"
     );
     f.write("bin/release_b", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
 
     std::process::Command::new("sqlite3")
         .arg(&db_path)
@@ -2381,17 +2381,17 @@ async fn save_failure_lets_running_steps_finish() {
 async fn lost_task_stays_active_after_restart() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn_with_interval(1, &[]);
+    let server = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
-    let db_path = f.path("autopilot.db");
+    let db_path = f.path("garage.db");
     std::process::Command::new("sqlite3")
         .arg(&db_path)
         .arg("CREATE TRIGGER prevent_task_update BEFORE UPDATE ON tasks BEGIN SELECT RAISE(ABORT, 'save blocked by test'); END;")
         .output()
         .unwrap();
     f.write("bin/release", "");
-    let output = aps.finish().await;
+    let output = server.finish().await;
     assert_ne!(output.status.code().unwrap(), 0);
 
     std::process::Command::new("sqlite3")
@@ -2403,9 +2403,9 @@ async fn lost_task_stays_active_after_restart() {
     assert_eq!(kept.status, TaskStatus::Active);
     assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
 
-    let aps2 = f.spawn_with_interval(1, &[]);
+    let server2 = f.spawn_with_interval(1, &[]);
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
-    aps2.stop().await;
+    server2.stop().await;
 
     assert_eq!(finished.passed_steps, ["farewell"]);
 }

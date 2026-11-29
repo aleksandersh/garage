@@ -174,7 +174,7 @@ using the step's model and effort (or the task overrides if present).
 
 All environment variables are read by `garage-cli` and passed to libraries as configuration structs.
 
-- `GARAGE_DB_URL` - sqlite db url.
+- `GARAGE_DB_URL` - (default `sqlite://garage.db`) sqlite db url.
 - `GARAGE_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
 - `GARAGE_RUNNER_INTERVAL` - (default `10`) interval of polling tasks in seconds.
 - `GARAGE_RUNNER_CONCURRENCY` - (default `5`) maximum number of tasks to run simultaneously.

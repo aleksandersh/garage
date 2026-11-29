@@ -31,7 +31,7 @@ async fn creates_default_database_in_working_directory() {
     let output = run_cli(dir.path(), &[], &GET_PROJECTS);
 
     assert_eq!(succeeds(&output), json!([]));
-    let db = dir.path().join("autopilot.db");
+    let db = dir.path().join("garage.db");
     assert!(db.exists());
     assert_eq!(table_names(&db).await, ["projects", "tasks"]);
 }
@@ -49,14 +49,14 @@ async fn uses_database_url_from_environment() {
 
     assert_eq!(succeeds(&output), json!([]));
     assert_eq!(table_names(&db).await, ["projects", "tasks"]);
-    assert!(!dir.path().join("autopilot.db").exists());
+    assert!(!dir.path().join("garage.db").exists());
 }
 
 #[tokio::test]
 async fn rerun_keeps_existing_rows() {
     let dir = TempDir::new().unwrap();
     let config = StorageConfig {
-        url: sqlite_url(&dir.path().join("autopilot.db")),
+        url: sqlite_url(&dir.path().join("garage.db")),
         ..StorageConfig::default()
     };
     let storage = Storage::connect(&config).await.unwrap();
@@ -106,7 +106,7 @@ fn rejects_invalid_max_connections() {
             );
         }
     }
-    assert!(!dir.path().join("autopilot.db").exists());
+    assert!(!dir.path().join("garage.db").exists());
 }
 
 #[test]
@@ -131,5 +131,5 @@ fn missing_command_prints_usage_without_touching_database() {
         let stderr = fails(&output, 2);
         assert!(stderr.contains("Usage: garage"), "{command:?}: {stderr}");
     }
-    assert!(!dir.path().join("autopilot.db").exists());
+    assert!(!dir.path().join("garage.db").exists());
 }

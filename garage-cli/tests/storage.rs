@@ -244,7 +244,7 @@ fn unknown_flags_and_commands_are_usage_errors() {
     for command in commands {
         db.fails(2, command);
     }
-    assert!(!db.dir.path().join("autopilot.db").exists());
+    assert!(!db.dir.path().join("garage.db").exists());
 }
 
 #[test]
@@ -274,7 +274,7 @@ fn add_project_without_directory_is_usage_error() {
     let stderr = db.fails(2, &["projects", "add", "--name", "Alpha"]);
 
     assert!(stderr.contains("--directory"), "{stderr}");
-    assert!(!db.dir.path().join("autopilot.db").exists());
+    assert!(!db.dir.path().join("garage.db").exists());
 }
 
 #[test]
@@ -300,7 +300,7 @@ fn add_project_with_invalid_directory_is_usage_error() {
 
         assert!(stderr.contains("--directory"), "{directory:?}: {stderr}");
     }
-    assert!(!db.dir.path().join("autopilot.db").exists());
+    assert!(!db.dir.path().join("garage.db").exists());
 }
 
 #[test]

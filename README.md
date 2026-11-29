@@ -88,7 +88,7 @@ prompt = "Summarize task {{ garage_task_id }} of project {{ garage_project_id }}
 
 Set these environment variables:
 
-- `GARAGE_DB_URL` — SQLite database URL
+- `GARAGE_DB_URL` — SQLite database URL (default `sqlite://garage.db`)
 - `GARAGE_DB_MAX_CONNECTIONS` — max connections for reading SQLite database
 - `GARAGE_RUNNER_INTERVAL` — polling interval in seconds (default `10`)
 - `GARAGE_RUNNER_CONCURRENCY` — maximum number of concurrent tasks (default `5`)

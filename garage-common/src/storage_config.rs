@@ -7,7 +7,7 @@ pub struct StorageConfig {
 }
 
 impl StorageConfig {
-    pub const DEFAULT_URL: &str = "sqlite://autopilot.db";
+    pub const DEFAULT_URL: &str = "sqlite://garage.db";
     pub const DEFAULT_MAX_CONNECTIONS: NonZeroU32 = NonZeroU32::new(5).unwrap();
     pub const URL_VAR: &str = "GARAGE_DB_URL";
     pub const MAX_CONNECTIONS_VAR: &str = "GARAGE_DB_MAX_CONNECTIONS";

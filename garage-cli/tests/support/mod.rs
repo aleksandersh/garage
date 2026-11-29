@@ -62,7 +62,7 @@ impl Fixture {
         let work = dir.path().join("work");
         fs::create_dir(&work).unwrap();
         let config = StorageConfig {
-            url: sqlite_url(&dir.path().join("autopilot.db")),
+            url: sqlite_url(&dir.path().join("garage.db")),
             ..StorageConfig::default()
         };
         let storage = Storage::connect(&config).await.unwrap();
@@ -148,12 +148,12 @@ impl Fixture {
         command
     }
 
-    pub fn spawn(&self, args: &[&str]) -> Aps {
-        Aps::start(self.command().arg("run").args(args))
+    pub fn spawn(&self, args: &[&str]) -> Server {
+        Server::start(self.command().arg("run").args(args))
     }
 
-    pub fn spawn_with_interval(&self, interval: u64, args: &[&str]) -> Aps {
-        Aps::start(
+    pub fn spawn_with_interval(&self, interval: u64, args: &[&str]) -> Server {
+        Server::start(
             self.command()
                 .arg("run")
                 .args(args)
@@ -161,8 +161,13 @@ impl Fixture {
         )
     }
 
-    pub fn spawn_with_concurrency(&self, interval: u64, concurrency: usize, args: &[&str]) -> Aps {
-        Aps::start(
+    pub fn spawn_with_concurrency(
+        &self,
+        interval: u64,
+        concurrency: usize,
+        args: &[&str],
+    ) -> Server {
+        Server::start(
             self.command()
                 .arg("run")
                 .args(args)
@@ -224,11 +229,11 @@ impl Fixture {
     }
 }
 
-pub struct Aps {
+pub struct Server {
     child: Option<Child>,
 }
 
-impl Aps {
+impl Server {
     pub fn start(command: &mut Command) -> Self {
         let child = command
             .stdin(Stdio::piped())
@@ -261,7 +266,7 @@ impl Aps {
     pub async fn finish(mut self) -> Output {
         let deadline = Instant::now() + TIMEOUT;
         while self.is_running() {
-            assert!(Instant::now() < deadline, "aps did not exit in time");
+            assert!(Instant::now() < deadline, "server did not exit in time");
             tokio::time::sleep(POLL_INTERVAL).await;
         }
         self.child.take().unwrap().wait_with_output().unwrap()
@@ -275,7 +280,7 @@ impl Aps {
     }
 }
 
-impl Drop for Aps {
+impl Drop for Server {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
