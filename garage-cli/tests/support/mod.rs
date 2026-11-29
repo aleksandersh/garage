@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::env;
 use std::ffi::OsString;
 use std::fs;
@@ -35,6 +37,7 @@ printf '%s\n' "$prompt" >> "$dir/prompts"
 pwd -P >> "$dir/cwds"
 "#;
 const DB_VARS: [&str; 2] = [StorageConfig::URL_VAR, StorageConfig::MAX_CONNECTIONS_VAR];
+const RUNNER_VARS: [&str; 2] = ["GARAGE_RUNNER_INTERVAL", "GARAGE_RUNNER_CONCURRENCY"];
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 
@@ -136,11 +139,33 @@ impl Fixture {
         for var in DB_VARS {
             command.env_remove(var);
         }
+        for var in RUNNER_VARS {
+            command.env_remove(var);
+        }
         command
     }
 
     pub fn spawn(&self, args: &[&str]) -> Aps {
-        Aps::start(self.command().args(args))
+        Aps::start(self.command().arg("run").args(args))
+    }
+
+    pub fn spawn_with_interval(&self, interval: u64, args: &[&str]) -> Aps {
+        Aps::start(
+            self.command()
+                .arg("run")
+                .args(args)
+                .env("GARAGE_RUNNER_INTERVAL", interval.to_string()),
+        )
+    }
+
+    pub fn spawn_with_concurrency(&self, interval: u64, concurrency: usize, args: &[&str]) -> Aps {
+        Aps::start(
+            self.command()
+                .arg("run")
+                .args(args)
+                .env("GARAGE_RUNNER_INTERVAL", interval.to_string())
+                .env("GARAGE_RUNNER_CONCURRENCY", concurrency.to_string()),
+        )
     }
 
     pub async fn run(&self, args: &[&str]) -> Output {
@@ -331,4 +356,27 @@ pub fn strip_timestamps(text: &str) -> String {
         result.push('\n');
     }
     result
+}
+
+pub fn run_cli(dir: &Path, vars: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_garage"));
+    command.current_dir(dir).args(args);
+    for var in DB_VARS {
+        command.env_remove(var);
+    }
+    for var in RUNNER_VARS {
+        command.env_remove(var);
+    }
+    command.envs(vars.iter().copied());
+    command.output().unwrap()
+}
+
+pub fn succeeds(output: &Output) -> Value {
+    let stdout_text = stdout(output);
+    let stderr_text = stderr(output);
+    assert_eq!(output.status.code(), Some(0), "{stderr_text}");
+    assert!(stderr_text.is_empty(), "{stderr_text}");
+    assert!(stdout_text.ends_with('\n'), "{stdout_text:?}");
+    assert_eq!(stdout_text.lines().count(), 1, "{stdout_text:?}");
+    serde_json::from_str(&stdout_text).unwrap()
 }

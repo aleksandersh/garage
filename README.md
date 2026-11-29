@@ -7,27 +7,27 @@ SQLite.
 
 ## Usage
 
-### Server (`garage`)
+### Server (`garage run`)
 
-The server polls the database for active tasks and runs them concurrently.
+The `run` subcommand polls the database for active tasks and runs them concurrently.
 
 ```
-garage --workflow garage_workflow.toml
+garage run --workflow garage_workflow.toml
 ```
 
 - `--workflow` — path to the workflow TOML file (default `garage_workflow.toml`)
 
 Press `Esc` twice to gracefully stop. Press `r` or send `SIGUSR1` to reload the workflow file.
 
-### Storage CLI (`garage-storage`)
+### Storage commands
 
 Manages projects and tasks directly. All output is JSON.
 
 ```
-garage-storage projects add --name "my project" --directory /path/to/repo
-garage-storage tasks add --project_id 1 --name "my task" --target_step prd --status ACTIVE
-garage-storage tasks get --project_id 1
-garage-storage tasks update --id 1 --status FINISHED
+garage projects add --name "my project" --directory /path/to/repo
+garage tasks add --project_id 1 --name "my task" --target_step prd --status ACTIVE
+garage tasks get --project_id 1
+garage tasks update --id 1 --status FINISHED
 ```
 
 ### Workflow configuration
@@ -74,3 +74,6 @@ prompt = "Summarize task {{ garage_task_id }} of project {{ garage_project_id }}
 Set these environment variables:
 
 - `GARAGE_DB_URL` — SQLite database URL
+- `GARAGE_DB_MAX_CONNECTIONS` — max connections for reading SQLite database
+- `GARAGE_RUNNER_INTERVAL` — polling interval in seconds (default `10`)
+- `GARAGE_RUNNER_CONCURRENCY` — maximum number of concurrent tasks (default `5`)

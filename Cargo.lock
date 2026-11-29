@@ -405,17 +405,14 @@ dependencies = [
  "chrono",
  "clap",
  "garage-common",
- "garage-executor",
+ "garage-runner",
  "garage-storage",
- "garage-workflow",
  "libc",
- "minijinja",
- "rustix",
+ "serde",
  "serde_json",
+ "sqlx",
  "tempfile",
- "thiserror",
  "tokio",
- "tracing",
  "tracing-subscriber",
 ]
 
@@ -433,13 +430,32 @@ name = "garage-executor"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
  "garage-common",
  "libc",
  "rustix",
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "garage-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "garage-common",
+ "garage-executor",
+ "garage-storage",
+ "garage-workflow",
+ "libc",
+ "minijinja",
+ "rustix",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -457,27 +473,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "garage-storage-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "garage-common",
- "garage-storage",
- "serde",
- "serde_json",
- "sqlx",
- "tempfile",
- "tokio",
-]
-
-[[package]]
 name = "garage-workflow"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "clap",
  "garage-common",
  "minijinja",
  "serde",

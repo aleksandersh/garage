@@ -11,7 +11,6 @@ use support::{
 };
 use tempfile::TempDir;
 
-const INTERVAL: [&str; 2] = ["--interval", "1"];
 const WAIT_FOR_SIGNAL: &str = r#"touch "$dir/ready"; exec sleep 30"#;
 const WAIT_FOR_RELEASE: &str =
     r#"touch "$dir/ready"; while [ ! -e "$dir/release" ]; do sleep 0.05; done"#;
@@ -79,13 +78,9 @@ async fn prints_usage() {
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let stdout = stdout(&output);
     for expected in [
-        "Usage: garage",
-        "--interval",
-        "[default: 10]",
+        "Usage: garage run",
         "--workflow",
         "[default: garage_workflow.toml]",
-        "--concurrency",
-        "[default: 5]",
     ] {
         assert!(stdout.contains(expected), "{expected}: {stdout}");
     }
@@ -95,22 +90,45 @@ async fn prints_usage() {
 async fn usage_errors_exit_with_2_without_running_tasks() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let cases: [(&[&str], &str); 9] = [
-        (&["--interval", "0"], "--interval"),
-        (&["--interval=0"], "--interval"),
-        (&["--interval", "-5"], "-5"),
-        (&["--interval", "abc"], "--interval"),
-        (&["--interval", "1.5"], "--interval"),
-        (&["--interval"], "--interval"),
-        (&["--unknown"], "--unknown"),
-        (&["--concurrency", "0"], "--concurrency"),
-        (&["--concurrency=0"], "--concurrency"),
+
+    let stderr_text = fails(&f.run(&["--unknown"]).await, 2);
+    assert!(stderr_text.contains("--unknown"), "{stderr_text}");
+
+    assert!(!f.started());
+    assert_eq!(f.get(task.id).await, task);
+}
+
+#[tokio::test]
+async fn invalid_runner_env_exits_with_1_without_running_tasks() {
+    let f = Fixture::new("").await;
+    let task = f.task(Some("farewell"), None).await;
+    let cases: [(&str, &str, &str); 6] = [
+        ("GARAGE_RUNNER_INTERVAL", "0", "GARAGE_RUNNER_INTERVAL"),
+        ("GARAGE_RUNNER_INTERVAL", "-5", "GARAGE_RUNNER_INTERVAL"),
+        ("GARAGE_RUNNER_INTERVAL", "abc", "GARAGE_RUNNER_INTERVAL"),
+        ("GARAGE_RUNNER_INTERVAL", "1.5", "GARAGE_RUNNER_INTERVAL"),
+        (
+            "GARAGE_RUNNER_CONCURRENCY",
+            "0",
+            "GARAGE_RUNNER_CONCURRENCY",
+        ),
+        (
+            "GARAGE_RUNNER_CONCURRENCY",
+            "abc",
+            "GARAGE_RUNNER_CONCURRENCY",
+        ),
     ];
 
-    for (args, expected) in cases {
-        let stderr = fails(&f.run(args).await, 2);
+    for (var, value, expected) in cases {
+        let output = Aps::start(f.command().arg("run").env(var, value))
+            .finish()
+            .await;
 
-        assert!(stderr.contains(expected), "{args:?}: {stderr}");
+        let stderr_text = fails(&output, 1);
+        assert!(
+            stderr_text.contains(expected),
+            "{var}={value}: {stderr_text}"
+        );
     }
     assert!(!f.started());
     assert_eq!(f.get(task.id).await, task);
@@ -140,6 +158,7 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         let default_db = f.run(&["--workflow", workflow]).await;
         let other_db = Aps::start(
             f.command()
+                .arg("run")
                 .args(["--workflow", workflow])
                 .env(StorageConfig::URL_VAR, sqlite_url(&unopened)),
         )
@@ -164,7 +183,8 @@ async fn invalid_max_connections_exits_with_1() {
     for value in ["0", "-1", "abc", ""] {
         let output = Aps::start(
             f.command()
-                .args(INTERVAL)
+                .arg("run")
+                .env("GARAGE_RUNNER_INTERVAL", "1")
                 .env(StorageConfig::MAX_CONNECTIONS_VAR, value),
         )
         .finish()
@@ -185,9 +205,14 @@ async fn unopenable_database_exits_with_1() {
     let f = Fixture::new("").await;
     let url = sqlite_url(&f.path("missing").join("x.db"));
 
-    let output = Aps::start(f.command().args(INTERVAL).env(StorageConfig::URL_VAR, &url))
-        .finish()
-        .await;
+    let output = Aps::start(
+        f.command()
+            .arg("run")
+            .env("GARAGE_RUNNER_INTERVAL", "1")
+            .env(StorageConfig::URL_VAR, &url),
+    )
+    .finish()
+    .await;
 
     let stderr = fails(&output, 1);
     assert!(stderr.contains(&url), "{stderr}");
@@ -215,7 +240,8 @@ async fn uses_database_url_from_environment() {
     let aps = Aps::start(
         f.command()
             .current_dir(&elsewhere)
-            .args(INTERVAL)
+            .arg("run")
+            .env("GARAGE_RUNNER_INTERVAL", "1")
             .env(StorageConfig::URL_VAR, sqlite_url(&f.path("autopilot.db"))),
     );
 
@@ -231,13 +257,13 @@ async fn accepts_flags_with_and_without_equals_sign() {
     let workflow = f.write("flows/custom.toml", &step("custom", "Custom"));
     let absolute = workflow.to_str().unwrap();
     let cases: [&[&str]; 2] = [
-        &["--interval", "1", "--workflow", "flows/custom.toml"],
-        &["--interval=1", &format!("--workflow={absolute}")],
+        &["--workflow", "flows/custom.toml"],
+        &[&format!("--workflow={absolute}")],
     ];
 
     for args in cases {
         let task = f.task(Some("custom"), None).await;
-        let aps = f.spawn(args);
+        let aps = f.spawn_with_interval(1, args);
 
         f.wait_for(task.id, TaskStatus::Finished, "custom").await;
 
@@ -264,7 +290,7 @@ async fn runs_task_through_every_step_until_finished() {
             metadata: alex(),
         })
         .await;
-    let aps = f.spawn(&["--interval", "60"]);
+    let aps = f.spawn_with_interval(60, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -284,7 +310,7 @@ async fn passes_model_and_effort_of_step() {
         "[[steps]]\nname = \"review\"\nprompt = \"Review it\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
     );
     let task = f.task(Some("review"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
@@ -311,7 +337,7 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
             Some(json!({"user_name": "Alex", "model": "claude-fable-5-1", "effort": "medium"})),
         )
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -340,7 +366,7 @@ async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
             Some(json!({"model": "claude-sonnet-5-5", "prd": {"model": "claude-fable-5-1"}})),
         )
         .await;
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(step_only.id, TaskStatus::Finished, "code").await;
     f.wait_for(both.id, TaskStatus::Finished, "code").await;
@@ -385,7 +411,7 @@ async fn invalid_override_drafts_task_without_starting_claude() {
     for (step, metadata, _) in &cases {
         tasks.push(f.task(Some(step), Some(metadata.clone())).await);
     }
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     for (task, (step, _, _)) in tasks.iter().zip(&cases) {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, step).await;
@@ -419,7 +445,7 @@ async fn override_keys_are_not_template_variables() {
             Some(json!({"model": "claude-fable-5-1", "name": "Alice"})),
         )
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(echo.id, TaskStatus::Draft, "echo").await;
     f.wait_for(hello.id, TaskStatus::Finished, "hello").await;
@@ -460,7 +486,7 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
             Some(json!({"user_name": "Alex", "git_worktree": null})),
         )
         .await;
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
 
     let finished = f
         .wait_for(worktree.id, TaskStatus::Finished, "farewell")
@@ -505,7 +531,7 @@ async fn invalid_git_worktree_drafts_task_without_starting_claude() {
         let metadata = json!({"user_name": "Alex", "git_worktree": worktree});
         tasks.push(f.task(Some("greeting"), Some(metadata)).await);
     }
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
@@ -542,7 +568,7 @@ async fn runs_dependencies_in_order_before_target_step() {
             })),
         )
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     let finished = f
         .wait_for(task.id, TaskStatus::Finished, "write_code")
@@ -596,7 +622,7 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
     .await;
     f.workflow(PIPELINE);
     let task = f.task(Some("write_code"), feature()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     let drafted = f.wait_for(task.id, TaskStatus::Draft, "write_code").await;
     assert_eq!(drafted.passed_steps, ["create_worktree"]);
@@ -675,7 +701,7 @@ async fn skips_dependencies_already_passed() {
             .unwrap();
         tasks.push(task);
     }
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
 
     for (task, (_, expected)) in tasks.iter().zip(cases) {
         let finished = f
@@ -707,7 +733,7 @@ async fn target_success_finishes_task_without_advancement() {
         "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
 
@@ -733,7 +759,7 @@ async fn finished_task_reruns_toward_new_target_step() {
         "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
     assert_eq!(finished.passed_steps, ["prepare", "code"]);
@@ -766,7 +792,7 @@ async fn runs_in_server_directory_when_project_has_no_directory() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -781,7 +807,7 @@ async fn renders_nested_metadata() {
     let task = f
         .task(Some("review"), Some(json!({"git": {"branch": "feat-x"}})))
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
@@ -802,7 +828,7 @@ async fn renders_task_and_project_ids() {
             Some(json!({"branch": "feat-x", "garage_task_id": "fake"})),
         )
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
@@ -827,7 +853,7 @@ async fn runs_oldest_task_through_its_workflow_first() {
     let two = f
         .task(Some("farewell"), Some(json!({"user_name": "two"})))
         .await;
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
     f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
@@ -851,7 +877,7 @@ async fn skips_active_tasks_without_a_workflow_step() {
     let unknown = f.task(Some("unknown"), alex()).await;
     let blank = f.task(Some(""), alex()).await;
     let known = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(known.id, TaskStatus::Finished, "farewell").await;
 
@@ -884,7 +910,7 @@ async fn never_runs_inactive_tasks() {
         inactive.push(task);
     }
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
@@ -907,7 +933,7 @@ async fn picks_up_newly_activated_task_within_interval() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn(&["--interval", "2"]);
+    let aps = f.spawn_with_interval(2, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -935,7 +961,7 @@ async fn runs_one_claude_at_a_time_with_concurrency_one() {
     .await;
     let one = f.task(Some("farewell"), None).await;
     let two = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(one.id, TaskStatus::Finished, "farewell").await;
     f.wait_for(two.id, TaskStatus::Finished, "farewell").await;
@@ -957,7 +983,7 @@ async fn missing_variable_drafts_task_without_starting_claude() {
     ] {
         tasks.push(f.task(Some("greeting"), metadata).await);
     }
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
@@ -980,7 +1006,7 @@ async fn missing_variable_drafts_task_without_starting_claude() {
 async fn runs_prompt_without_variables_when_metadata_is_missing() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -992,7 +1018,7 @@ async fn runs_prompt_without_variables_when_metadata_is_missing() {
 async fn non_zero_exit_drafts_task_on_its_step() {
     let f = Fixture::new("exit 3").await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
 
@@ -1021,7 +1047,7 @@ async fn missing_project_directory_drafts_task_without_starting_claude() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
 
@@ -1036,7 +1062,12 @@ async fn missing_claude_drafts_tasks_and_keeps_running() {
     let empty = TempDir::new().unwrap();
     let one = f.task(Some("farewell"), None).await;
     let two = f.task(Some("greeting"), alex()).await;
-    let mut aps = Aps::start(f.command().args(INTERVAL).env("PATH", empty.path()));
+    let mut aps = Aps::start(
+        f.command()
+            .arg("run")
+            .env("GARAGE_RUNNER_INTERVAL", "1")
+            .env("PATH", empty.path()),
+    );
 
     f.wait_for(one.id, TaskStatus::Draft, "farewell").await;
     f.wait_for(two.id, TaskStatus::Draft, "greeting").await;
@@ -1051,7 +1082,7 @@ async fn empty_rendered_prompt_drafts_task() {
     let f = Fixture::new("").await;
     f.workflow(&step("echo", "{{ user_name }}"));
     let task = f.task(Some("echo"), Some(json!({"user_name": ""}))).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "echo").await;
 
@@ -1064,7 +1095,7 @@ async fn empty_rendered_prompt_drafts_task() {
 async fn reactivated_task_reruns_failed_step() {
     let f = Fixture::new(r#"[ -e "$dir/failed" ] || { touch "$dir/failed"; exit 3; }"#).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
 
     f.storage
@@ -1085,7 +1116,7 @@ async fn reactivated_task_reruns_failed_step() {
 async fn prints_claude_output_between_progress_lines() {
     let f = Fixture::new("echo out; echo err >&2").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -1110,7 +1141,7 @@ async fn exits_at_once_on_signal_when_idle() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let f = Fixture::new("").await;
         let task = f.task(Some("farewell"), None).await;
-        let aps = f.spawn(&["--interval", "60"]);
+        let aps = f.spawn_with_interval(60, &[]);
         f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
         let signalled = Instant::now();
@@ -1127,7 +1158,7 @@ async fn interrupt_stops_running_claude_and_keeps_task_active() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.signal(libc::SIGINT);
@@ -1160,7 +1191,7 @@ async fn claude_handling_termination_keeps_task_active() {
         .await;
     let running = f.task(Some("greeting"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let aps = f.spawn_with_concurrency(1, 1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.signal(libc::SIGTERM);
@@ -1182,7 +1213,7 @@ async fn claude_handling_termination_keeps_task_active() {
 async fn single_esc_prints_hint_and_keeps_running() {
     let f = Fixture::new("").await;
     let first = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
     f.wait_for(first.id, TaskStatus::Finished, "farewell").await;
 
     aps.type_keys(ESC);
@@ -1200,7 +1231,7 @@ async fn single_esc_prints_hint_and_keeps_running() {
 async fn double_esc_exits_at_once_when_idle() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&["--interval", "60"]);
+    let mut aps = f.spawn_with_interval(60, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     let pressed = Instant::now();
@@ -1237,7 +1268,7 @@ async fn double_esc_saves_result_of_running_step_then_exits() {
     ));
     let running = f.task(Some("farewell"), alex()).await;
     let next = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&["--interval", "1", "--concurrency", "1"]);
+    let mut aps = f.spawn_with_concurrency(1, 1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.type_keys(ESC);
@@ -1277,7 +1308,7 @@ async fn double_esc_saves_failure_of_running_step_then_exits() {
     )
     .await;
     let running = f.task(Some("greeting"), alex()).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     aps.type_keys(ESC);
@@ -1307,7 +1338,7 @@ async fn double_esc_saves_failure_of_running_step_then_exits() {
 async fn signal_while_waiting_for_running_task_still_stops_claude() {
     let f = Fixture::new(WAIT_FOR_SIGNAL).await;
     let running = f.task(Some("greeting"), alex()).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
     aps.type_keys(ESC);
     aps.type_keys(ESC);
@@ -1340,7 +1371,7 @@ async fn signal_while_waiting_for_running_task_still_stops_claude() {
 async fn esc_presses_further_apart_than_window_do_not_exit() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     aps.type_keys(ESC);
@@ -1357,7 +1388,7 @@ async fn esc_presses_further_apart_than_window_do_not_exit() {
 async fn escape_sequences_are_not_esc_presses() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     aps.type_keys(b"\x1b[A\x1b[A\x1bOB");
@@ -1372,7 +1403,7 @@ async fn escape_sequences_are_not_esc_presses() {
 async fn cancelled_task_during_run_is_not_overwritten() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -1405,7 +1436,7 @@ async fn cancelled_task_during_run_is_not_overwritten() {
 async fn step_self_drafts_during_execution() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("greeting"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -1438,7 +1469,7 @@ async fn step_self_drafts_during_execution() {
 async fn step_updates_metadata_during_execution() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.storage
@@ -1473,7 +1504,7 @@ async fn undecodable_task_row_does_not_block_other_tasks() {
         .output()
         .unwrap();
     let good = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(good.id, TaskStatus::Finished, "farewell").await;
     aps.stop().await;
@@ -1488,7 +1519,7 @@ async fn large_prompt_is_passed_via_stdin() {
     let metadata = json!({"user_name": big_value});
     f.workflow("[[steps]]\nname = \"greeting\"\nprompt = \"{{ user_name }}\"\n");
     let task = f.task(Some("greeting"), Some(metadata)).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "greeting").await;
     aps.stop().await;
@@ -1512,7 +1543,7 @@ async fn runs_tasks_concurrently() {
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
     let c = f.task(Some("run"), Some(json!({"name": "c"}))).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b") && f.stub_has("started_c"))
         .await;
@@ -1540,7 +1571,7 @@ async fn concurrency_limits_parallel_tasks() {
         f.task(Some("run"), Some(json!({"name": "c"}))).await,
         f.task(Some("run"), Some(json!({"name": "d"}))).await,
     ];
-    let aps = f.spawn(&["--interval", "1", "--concurrency", "2"]);
+    let aps = f.spawn_with_concurrency(1, 2, &[]);
 
     for task in &tasks {
         f.wait_for(task.id, TaskStatus::Finished, "run").await;
@@ -1561,7 +1592,7 @@ async fn does_not_run_same_task_twice_concurrently() {
     .await;
     f.workflow(&step("run", "{{ name }}"));
     let task = f.task(Some("run"), Some(json!({"name": "solo"}))).await;
-    let aps = f.spawn(&["--interval", "1"]);
+    let aps = f.spawn_with_interval(1, &[]);
 
     tokio::time::sleep(Duration::from_millis(2500)).await;
     f.write("bin/release", "");
@@ -1582,7 +1613,7 @@ async fn signal_stops_all_concurrent_tasks() {
     f.workflow(&step("run", "{{ name }}"));
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
     aps.signal(libc::SIGINT);
@@ -1606,7 +1637,7 @@ async fn double_esc_saves_results_of_all_concurrent_tasks() {
     f.workflow(&step("run", "{{ name }}"));
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
 
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
     aps.type_keys(ESC);
@@ -1638,7 +1669,7 @@ async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
     let queued = f.task(Some("run"), Some(json!({"name": "c"}))).await;
-    let mut aps = f.spawn(&["--interval", "1", "--concurrency", "2"]);
+    let mut aps = f.spawn_with_concurrency(1, 2, &[]);
     wait_until(|| f.stub_has("started_a") && f.stub_has("started_b")).await;
 
     aps.type_keys(ESC);
@@ -1681,7 +1712,7 @@ async fn double_esc_starts_no_queued_task_when_a_slot_frees_up() {
 async fn every_log_line_starts_with_a_timestamp() {
     let f = Fixture::new("echo err >&2").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -1699,7 +1730,7 @@ async fn every_log_line_starts_with_a_timestamp() {
 async fn emits_start_message_before_checking_tasks() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -1724,7 +1755,7 @@ async fn named_task_includes_name_in_log_lines() {
             ..NewTask::default()
         })
         .await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -1750,7 +1781,7 @@ async fn named_task_includes_name_in_log_lines() {
 async fn unnamed_task_shows_only_id_in_log_lines() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -1769,7 +1800,7 @@ async fn unnamed_task_shows_only_id_in_log_lines() {
 async fn sigusr1_reloads_workflow_and_wakes_idle_server() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "60"]);
+    let aps = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1798,7 +1829,7 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;
 
     f.workflow(concat!(
@@ -1826,7 +1857,7 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
 async fn sigusr1_with_missing_file_keeps_current_workflow() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "60"]);
+    let aps = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1852,7 +1883,7 @@ async fn sigusr1_with_missing_file_keeps_current_workflow() {
 async fn sigusr1_with_invalid_content_keeps_current_workflow() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "60"]);
+    let aps = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1881,7 +1912,7 @@ async fn sigusr1_with_invalid_content_keeps_current_workflow() {
 async fn r_key_reloads_workflow() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&["--interval", "60"]);
+    let mut aps = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1902,7 +1933,7 @@ async fn r_key_reloads_workflow() {
 async fn alt_r_does_not_trigger_reload() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let mut aps = f.spawn(&INTERVAL);
+    let mut aps = f.spawn_with_interval(1, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1921,7 +1952,7 @@ async fn alt_r_does_not_trigger_reload() {
 async fn failed_reload_while_idle_does_not_wake_server() {
     let f = Fixture::new("").await;
     let sentinel = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&["--interval", "60"]);
+    let aps = f.spawn_with_interval(60, &[]);
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
@@ -1940,7 +1971,7 @@ async fn task_start_line_before_first_step_only() {
     let f = Fixture::new("").await;
     f.workflow(PIPELINE);
     let task = f.task(Some("write_code"), feature()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
@@ -1971,7 +2002,7 @@ async fn step_lines_never_contain_target_step_text() {
     let f = Fixture::new("").await;
     f.workflow(PIPELINE);
     let task = f.task(Some("write_code"), feature()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "write_code")
         .await;
@@ -2001,7 +2032,7 @@ async fn claude_output_header_names_the_step() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -2020,7 +2051,7 @@ async fn claude_output_header_names_the_step() {
 async fn restart_begins_new_task_run() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
     aps.stop().await;
 
@@ -2033,7 +2064,7 @@ async fn restart_begins_new_task_run() {
         })
         .await
         .unwrap();
-    let aps2 = f.spawn(&INTERVAL);
+    let aps2 = f.spawn_with_interval(1, &[]);
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     let stderr = stderr(&aps2.stop().await);
@@ -2057,7 +2088,7 @@ async fn dependency_success_does_not_end_task_run() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
@@ -2085,7 +2116,7 @@ async fn task_finish_line_on_failed_dependency() {
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
-    let aps = f.spawn(&INTERVAL);
+    let aps = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
 

@@ -4,8 +4,8 @@ members = [
     "garage-common",
     "garage-executor",
     "garage-cli",
+    "garage-runner",
     "garage-storage",
-    "garage-storage-cli",
     "garage-workflow",
 ]
 
@@ -26,6 +26,7 @@ must_use_candidate = "allow"
 [workspace.dependencies]
 garage-common = { path = "garage-common" }
 garage-executor = { path = "garage-executor" }
+garage-runner = { path = "garage-runner" }
 garage-storage = { path = "garage-storage" }
 garage-workflow = { path = "garage-workflow" }
 anyhow = "1.0"

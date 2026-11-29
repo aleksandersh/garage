@@ -7,26 +7,35 @@ storage CLI.
 
 ## Architecture
 
-The system has three parts:
+The system has four parts:
 
 - **Storage** — SQLite-backed persistence for projects and tasks. Tracks task status, target step,
-  passed steps, and metadata. Exposed as a Rust library and a standalone CLI.
+  passed steps, and metadata. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
   prompts, dependencies, and execution parameters (model, effort). Renders step prompts as
   `minijinja` templates with task metadata as variables.
-- **Server** — polls storage for active tasks, resolves the next step for each task using the
+- **Runner** — polls storage for active tasks, resolves the next step for each task using the
   workflow, renders and executes step prompts via the executor, and writes results back to storage.
   Runs up to N tasks concurrently, each in its own Claude process.
+- **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
+  operations as `projects` and `tasks` subcommands.
 
 ## Applications and libraries
 
-#### Garage server
+#### Garage CLI
 
-The program polls the storage for active tasks and runs them concurrently, oldest first.
+The single `garage` binary exposes the runner as the `run` subcommand and storage operations as
+`projects` and `tasks` subcommands.
 
-- Up to `--concurrency` tasks run simultaneously, each in its own Claude process. The single
-  polling loop dispatches tasks and waits for a free slot when all slots are taken. A task that is
-  already running is skipped.
+Binary: `garage` (crate: `garage-cli`)
+
+#### Garage runner
+
+The runner polls the storage for active tasks and runs them concurrently, oldest first.
+
+- Up to `GARAGE_RUNNER_CONCURRENCY` tasks run simultaneously, each in its own Claude process. The
+  single polling loop dispatches tasks and waits for a free slot when all slots are taken. A task
+  that is already running is skipped.
 - For a task it runs the next step towards the task's target step (see Target step and
   dependencies). The step prompt is rendered with the task metadata and executed by Claude in the
   project directory.
@@ -47,7 +56,7 @@ The program polls the storage for active tasks and runs them concurrently, oldes
   Claude. The `r` key follows the same detection as `Esc`: a standalone byte is a press, but the
   same byte inside an escape sequence (e.g. `Alt+r`) is not.
 
-Binary: `garage`
+Library: `garage-runner`
 
 ##### Target step and dependencies
 
@@ -112,35 +121,52 @@ using the step's model and effort (or the task overrides if present).
 
 ##### CLI
 
-- `garage --interval ? --workflow ? --concurrency ?`
-    - `interval` - (opt default `10`) interval of polling tasks in seconds
+- `garage run --workflow ?`
     - `workflow` - (opt default `garage_workflow.toml`)
-    - `concurrency` - (opt default `5`) maximum number of tasks to run simultaneously
+- `garage projects get --id ?`
+    - `id` - (opt) get a single project by its ID
+- `garage projects add --name ? --directory`
+    - `name` - (opt) name of the project
+    - `directory` - (opt) directory of the project
+- `garage tasks get --project_id ? --id ?`
+    - `project_id` - (opt) filter tasks by project_id
+    - `id` - (opt) get a single task by its ID
+- `garage tasks add --project_id ? --name ? --target_step ? --metadata {}`
+    - `project_id` - (required) id of the project
+    - `name` - (opt) name of the task
+    - `target_step` - (opt) target step of the task
+    - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
+    - `metadata` - (opt) task metadata
+- `garage tasks update --id ? --project_id ? --name ? --target_step ? --passed_steps [] --metadata {}`
+    - `id` - (required) update task by its ID
+    - `project_id` - (opt) update task project if present
+    - `name` - (opt) update task name if present
+    - `target_step` - (opt) update task target step if present
+    - `passed_steps` - (opt) replace task passed steps with a JSON array of step names if present
+    - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
+    - `metadata` - (opt) update task metadata if present
+- `garage tasks add-property --id ? --key ? ?` - updates task metadata
+    - `id` - (required) update task by its ID
+    - `key` - (required) key of the property
+    - last positional argument - (required) value of the property
 
 ##### Environment variables
 
 - `GARAGE_DB_URL` - sqlite db url.
 - `GARAGE_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
+- `GARAGE_RUNNER_INTERVAL` - (default `10`) interval of polling tasks in seconds.
+- `GARAGE_RUNNER_CONCURRENCY` - (default `5`) maximum number of tasks to run simultaneously.
 
 #### Garage executor
 
 Executes prompt using Claude code non-interactive mode in `auto` permission mode.
 
-Binary: `garage-executor`\
 Library: `garage-executor`
-
-- `garage-executor --dir ? --model ? --effort ? --worktree ? --prompt ?`
-    - `dir` - (opt, default current directory)
-    - `model` - (opt, default `claude-opus-4-6`)
-    - `effort` - (opt, default `xhigh`)
-    - `worktree` - (opt) git worktree for Claude to create and work in
-    - `prompt` - (required) prompt to execute
 
 #### Garage workflow
 
 Receives workflow TOML configuration and returns parsed and valid model.
 
-Binary: `garage-workflow`\
 Library: `garage-workflow`
 
 Input: TOML config of the workflow\
@@ -165,43 +191,9 @@ Use `minijinja` library.
 
 #### Garage storage
 
-Stores projects and tasks using sqlite database. Provides API for other crates and standalone binary
-to access the database directly.
+Stores projects and tasks using sqlite database. Provides API for other crates.
 
-Binary: `garage-storage` (crate: `garage-storage-cli`)\
 Library: `garage-storage`
-
-##### CLI
-
-Commands: add project, add task, update task, get all tasks.
-Output of all the commands should be always in JSON format.
-
-- `garage-storage projects get --id ?`
-    - `id` - (opt) get a single project by its ID
-- `garage-storage projects add --name ? --directory`
-    - `name` - (opt) name of the project
-    - `directory` - (opt) directory of the project
-- `garage-storage tasks get --project_id ? --id ?`
-    - `project_id` - (opt) filter tasks by project_id
-    - `id` - (opt) get a single task by its ID
-- `garage-storage tasks add --project_id ? --name ? --target_step ? --metadata {}`
-    - `project_id` - (required) id of the project
-    - `name` - (opt) name of the task
-    - `target_step` - (opt) target step of the task
-    - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
-    - `metadata` - (opt) task metadata
-- `garage-storage tasks update --id ? --project_id ? --name ? --target_step ? --passed_steps [] --metadata {}`
-    - `id` - (required) update task by its ID
-    - `project_id` - (opt) update task project if present
-    - `name` - (opt) update task name if present
-    - `target_step` - (opt) update task target step if present
-    - `passed_steps` - (opt) replace task passed steps with a JSON array of step names if present
-    - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
-    - `metadata` - (opt) update task metadata if present
-- `garage-storage tasks add-property --id ? --key ? ?` - updates task metadata
-    - `id` - (required) update task by its ID
-    - `key` - (required) key of the property
-    - last positional argument - (required) value of the property
 
 ##### Tables
 
@@ -220,11 +212,6 @@ Output of all the commands should be always in JSON format.
     - metadata: jsonb
     - created_at: datetime-integer
     - updated_at: datetime-integer
-
-##### Environment variables
-
-- `GARAGE_DB_URL` - sqlite db url.
-- `GARAGE_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
 
 ## Workflow scripts
 

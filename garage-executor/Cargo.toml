@@ -9,7 +9,6 @@ workspace = true
 [dependencies]
 garage-common.workspace = true
 anyhow.workspace = true
-clap.workspace = true
 rustix.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["io-util", "process", "signal", "sync"] }
