@@ -2,8 +2,7 @@
 
 Garage CLI is an agentic workflow execution engine. It stores tasks in SQLite, reads multi-step
 workflow definitions from TOML, resolves step dependencies, and executes each step by launching
-Claude Code in non-interactive mode. Shell scripts provide a user-facing workflow on top of the
-storage CLI.
+Claude Code in non-interactive mode.
 
 ## Architecture
 
@@ -235,27 +234,6 @@ Library: `garage-storage`
     - metadata: jsonb
     - created_at: datetime-integer
     - updated_at: datetime-integer
-
-## Workflow scripts
-
-Shell scripts in `.scripts/` provide a user-facing workflow on top of the storage CLI. The default
-workflow TOML defines the step chain: `prd` → `implement_prd` → `verify_quality` →
-`fast_development` → `git:commit_changes`.
-
-- `add_prd_task.sh <proposal_path>` — creates an `ACTIVE` task targeting the `prd` step with the
-  proposal's absolute path in the `proposal_path` metadata key.
-- `execute_prd.sh <task_id>` — continues a finished PRD task to implementation. Validates that the
-  task exists, has status `FINISHED` and target step `prd`. Updates it to status `ACTIVE` with
-  target step `fast_development`. Exits non-zero with a descriptive error if validation fails.
-- `add_fast_development_task.sh <prd_path>` — creates a new `ACTIVE` task targeting
-  `fast_development` with the `prd` step already passed.
-- `move_to_fast_development.sh <prd_path>` — finds the latest task matching the given PRD path,
-  validates it is `FINISHED` on `prd`, and updates it to `ACTIVE` with target step
-  `fast_development`.
-- `git_commit_changes.sh <task_id>` — continues a finished fast-development task to commit. Validates
-  that the task exists, has status `FINISHED` and target step `fast_development`. Updates it to
-  status `ACTIVE` with target step `git:commit_changes`. Exits non-zero with a descriptive error if
-  validation fails.
 
 ## Tech stack
 
