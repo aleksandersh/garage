@@ -25,6 +25,7 @@ pub struct Step {
     model: Model,
     effort: Effort,
     dependencies: Vec<String>,
+    queues: Vec<String>,
 }
 
 impl Step {
@@ -46,6 +47,10 @@ impl Step {
 
     pub fn dependencies(&self) -> &[String] {
         &self.dependencies
+    }
+
+    pub fn queues(&self) -> &[String] {
+        &self.queues
     }
 }
 
@@ -106,6 +111,25 @@ pub enum Violation {
     },
     #[error("{step}: dependency '{dependency}' does not match any step name")]
     UnknownDependency { step: StepRef, dependency: String },
+    #[error("{step}: queues must be an array of strings, got {value_type}")]
+    QueuesNotArray {
+        step: StepRef,
+        value_type: &'static str,
+    },
+    #[error("{step}: queue #{position} must be a string, got {value_type}")]
+    QueueNotString {
+        step: StepRef,
+        position: usize,
+        value_type: &'static str,
+    },
+    #[error("{step}: queue #{position} must contain a non-whitespace character")]
+    BlankQueue { step: StepRef, position: usize },
+    #[error("{step}: queue '{queue}' has invalid template syntax: {message}")]
+    InvalidQueueTemplate {
+        step: StepRef,
+        queue: String,
+        message: String,
+    },
     #[error("dependencies form a cycle: {}", cycle_path(.0))]
     DependencyCycle(Vec<String>),
     #[error("properties.{key}: {problem}")]
@@ -133,6 +157,7 @@ struct StepEntry {
     effort: Option<String>,
     #[serde(default)]
     dependencies: Vec<String>,
+    queues: Option<toml::Value>,
 }
 
 impl Workflow {
@@ -231,7 +256,7 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
         } else if let Err(err) = Environment::new().template_from_str(&entry.prompt) {
             violations.push(Violation::InvalidTemplate {
                 step: step.clone(),
-                message: template_error_message(&err),
+                message: template_error_message(&err, "prompt"),
             });
         }
         let model = parse_or(entry.model.as_deref(), || {
@@ -262,12 +287,14 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
                 });
             }
         }
+        let queues = validate_queues(entry.queues.as_ref(), &step, &mut violations);
         steps.push(Step {
             name: entry.name.clone(),
             prompt: entry.prompt.clone(),
             model,
             effort,
             dependencies: entry.dependencies.clone(),
+            queues,
         });
     }
     violations.extend(
@@ -283,6 +310,50 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
     } else {
         Err(violations)
     }
+}
+
+fn validate_queues(
+    value: Option<&toml::Value>,
+    step: &StepRef,
+    violations: &mut Vec<Violation>,
+) -> Vec<String> {
+    let entries = match value {
+        None => return Vec::new(),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(other) => {
+            violations.push(Violation::QueuesNotArray {
+                step: step.clone(),
+                value_type: other.type_str(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut queues = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let position = index + 1;
+        let toml::Value::String(queue) = entry else {
+            violations.push(Violation::QueueNotString {
+                step: step.clone(),
+                position,
+                value_type: entry.type_str(),
+            });
+            continue;
+        };
+        if is_blank(queue) {
+            violations.push(Violation::BlankQueue {
+                step: step.clone(),
+                position,
+            });
+        } else if let Err(err) = Environment::new().template_from_str(queue) {
+            violations.push(Violation::InvalidQueueTemplate {
+                step: step.clone(),
+                queue: queue.clone(),
+                message: template_error_message(&err, "queue"),
+            });
+        }
+        queues.push(queue.clone());
+    }
+    queues
 }
 
 fn first_index_by_name(entries: &[StepEntry]) -> HashMap<&str, usize> {
@@ -373,12 +444,12 @@ fn parse_or<T: FromStr>(value: Option<&str>, fallback: impl FnOnce() -> T) -> Re
     value.map_or_else(|| Ok(fallback()), str::parse)
 }
 
-fn template_error_message(err: &minijinja::Error) -> String {
+fn template_error_message(err: &minijinja::Error, source: &str) -> String {
     let detail = err
         .detail()
         .map_or_else(|| err.kind().to_string(), str::to_owned);
     match err.line() {
-        Some(line) => format!("{detail} (prompt line {line})"),
+        Some(line) => format!("{detail} ({source} line {line})"),
         None => detail,
     }
 }
@@ -1381,5 +1452,178 @@ effort = "high"
             );
             assert!(err.to_string().contains(path.to_str().unwrap()), "{err}");
         }
+    }
+
+    fn with_queues(queues: &str) -> String {
+        format!("[[steps]]\nname = \"run_tests\"\nprompt = \"Hi\"\nqueues = {queues}\n")
+    }
+
+    #[test]
+    fn steps_without_queues_have_none() {
+        let workflow = parse(EXAMPLE);
+
+        for step in workflow.steps() {
+            assert!(step.queues().is_empty(), "{}", step.name());
+        }
+        assert_eq!(
+            parse(&with_queues("[]")).steps()[0].queues(),
+            [] as [String; 0]
+        );
+    }
+
+    #[test]
+    fn parses_queues_as_unrendered_templates_in_declared_order() {
+        let workflow = parse(&with_queues(
+            r#"["tests", "{{ git.worktree }}-code", "tests"]"#,
+        ));
+
+        assert_eq!(
+            workflow.steps()[0].queues(),
+            ["tests", "{{ git.worktree }}-code", "tests"]
+        );
+    }
+
+    #[test]
+    fn rejects_queues_that_are_not_an_array() {
+        for (value, value_type) in [
+            ("\"tests\"", "string"),
+            ("1", "integer"),
+            ("{ a = 1 }", "table"),
+        ] {
+            let violations = violations(&with_queues(value));
+
+            assert_eq!(
+                violations,
+                [Violation::QueuesNotArray {
+                    step: at(1, "run_tests"),
+                    value_type,
+                }],
+                "{value}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                format!(
+                    "step #1 'run_tests': queues must be an array of strings, got {value_type}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_queue_entries_that_are_not_strings() {
+        let violations = violations(&with_queues(r#"["tests", 1, true, ["a"]]"#));
+
+        assert_eq!(
+            violations,
+            [
+                Violation::QueueNotString {
+                    step: at(1, "run_tests"),
+                    position: 2,
+                    value_type: "integer",
+                },
+                Violation::QueueNotString {
+                    step: at(1, "run_tests"),
+                    position: 3,
+                    value_type: "boolean",
+                },
+                Violation::QueueNotString {
+                    step: at(1, "run_tests"),
+                    position: 4,
+                    value_type: "array",
+                },
+            ]
+        );
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'run_tests': queue #2 must be a string, got integer"
+        );
+    }
+
+    #[test]
+    fn rejects_blank_queue_entries() {
+        let violations = violations(&with_queues(r#"["", "tests", "  \t"]"#));
+
+        assert_eq!(
+            violations,
+            [
+                Violation::BlankQueue {
+                    step: at(1, "run_tests"),
+                    position: 1,
+                },
+                Violation::BlankQueue {
+                    step: at(1, "run_tests"),
+                    position: 3,
+                },
+            ]
+        );
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'run_tests': queue #1 must contain a non-whitespace character"
+        );
+    }
+
+    #[test]
+    fn rejects_queue_entries_with_invalid_template_syntax() {
+        let violations = violations(&with_queues(r#"["{{ git.worktree"]"#));
+
+        assert_eq!(violations.len(), 1);
+        assert!(
+            matches!(
+                &violations[0],
+                Violation::InvalidQueueTemplate { step, queue, .. }
+                    if *step == at(1, "run_tests") && queue == "{{ git.worktree"
+            ),
+            "{violations:?}"
+        );
+        let message = violations[0].to_string();
+        assert!(
+            message.starts_with(
+                "step #1 'run_tests': queue '{{ git.worktree' has invalid template syntax: "
+            ),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn reports_queue_violations_together_with_other_violations() {
+        let source = [
+            "[properties]\nmodel = \"\"\n\n".to_owned(),
+            step("greeting", "Hi"),
+            step("greeting", "Hi again"),
+            "[[steps]]\nname = \"work\"\nprompt = \"Do it\"\nqueues = \"tests\"\n\n".to_owned(),
+            "[[steps]]\nname = \"check\"\nprompt = \"Check\"\nqueues = [1, \"\"]\neffort = \"extreme\"\n\n".to_owned(),
+        ]
+        .concat();
+
+        assert_eq!(
+            violations(&source),
+            [
+                Violation::InvalidProperty {
+                    key: "model".to_owned(),
+                    problem: PropertyProblem::Model(ParseModelError::Blank),
+                },
+                Violation::DuplicateName {
+                    step: at(2, "greeting"),
+                    first: 1,
+                },
+                Violation::QueuesNotArray {
+                    step: at(3, "work"),
+                    value_type: "string",
+                },
+                Violation::UnknownEffort {
+                    step: at(4, "check"),
+                    error: ParseEffortError::new("extreme".to_owned()),
+                },
+                Violation::QueueNotString {
+                    step: at(4, "check"),
+                    position: 1,
+                    value_type: "integer",
+                },
+                Violation::BlankQueue {
+                    step: at(4, "check"),
+                    position: 2,
+                },
+            ]
+        );
     }
 }

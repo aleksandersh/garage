@@ -13,10 +13,11 @@ The system has four parts:
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
   prompts, dependencies, execution parameters (model, effort), and default task properties. Renders
   step prompts as `minijinja` templates with task properties as variables.
-- **Runner** — polls storage for active tasks, resolves the next step for each task using the
-  workflow, renders and executes step prompts via the executor, and writes results back to storage.
-  Runs up to N tasks concurrently, each in its own Claude process. Receives storage configuration
-  and stop/reload events as explicit parameters from the CLI.
+- **Runner** — polls storage for active tasks that are ready to run, resolves the next step for
+  each task using the workflow, renders and executes step prompts via the executor, and writes
+  results back to storage. Runs up to N tasks concurrently, each in its own Claude process. Holds
+  in-memory locks on the execution queues of running steps and postpones tasks that cannot start
+  yet. Receives storage configuration and stop/reload events as explicit parameters from the CLI.
 - **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
   operations as `projects` and `tasks` subcommands. Reads all environment variables and owns
   keyboard/terminal handling (raw mode, stdin reading, double-Esc and standalone `r` detection),
@@ -41,17 +42,21 @@ Binary: `garage` (crate: `garage-cli`)
 
 #### Garage runner
 
-The runner polls the storage for active tasks and runs them concurrently, oldest first. It
-receives a `StorageConfig` and an `EventSource` from the CLI — it does not read environment
-variables, handle signals, or interact with the terminal.
+The runner polls the storage for active tasks that are ready to run and runs them concurrently,
+oldest first. It receives a `StorageConfig` and an `EventSource` from the CLI — it does not read
+environment variables, handle signals, or interact with the terminal.
 
+- The runner picks only `ACTIVE` tasks whose `next_process_at` is not later than the current time
+  (see Processing delay).
 - Up to N tasks run simultaneously (concurrency is set by the CLI), each in its own Claude process.
   The single polling loop dispatches tasks and waits for a free slot when all slots are taken. A
   task
-  that is already running is skipped.
+  that is already running is skipped. A postponed task does not take a slot; the slot stays free
+  for other ready tasks.
 - For a task it runs the next step towards the task's target step (see Target step and
-  dependencies). The step prompt is rendered with the task properties and executed by Claude in the
-  project directory.
+  dependencies). Before the step starts, the task passes the start checks (see Start checks). The
+  step prompt is rendered with the task properties and executed by Claude in the project
+  directory.
 - After a step finishes, the runner saves the result in a single transaction: it reads the current
   task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and writes
   only status and passed steps. Target step, properties, name, and project are never written by the
@@ -67,15 +72,17 @@ variables, handle signals, or interact with the terminal.
 - Stop and reload events arrive through the injected `EventSource` trait. The CLI implements this
   trait by combining Unix signal listeners (SIGINT, SIGTERM for cancel; SIGUSR1 for reload) with
   keyboard input (double-Esc for graceful stop; standalone `r` for reload).
-- Cancel events stop all running Claude processes. The tasks stay `ACTIVE`.
-- Graceful stop starts no new steps and stops the server after all running steps finish and
-  their results are saved.
+- Cancel events stop all running Claude processes. The tasks stay `ACTIVE`. The queue locks of the
+  interrupted steps are released when the steps end.
+- Graceful stop starts no new steps, so it takes no new queue locks, and stops the server after all
+  running steps finish and their results are saved.
 - Reload reads and validates the workflow file specified by `--workflow`. On success the in-memory
   workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
   logged and the current workflow is kept. A running step finishes with the workflow it started
   with;
-  the new workflow, including its default properties, applies only to subsequent task picks, also
-  for further steps of already active tasks. When the server is idle, a successful
+  the new workflow, including its default properties and step queues, applies only to subsequent
+  task picks, also for further steps of already active tasks. A running step keeps the queue locks
+  it took. When the server is idle, a successful
   reload makes it check for tasks right away instead of waiting the remaining poll interval; a
   failed
   reload does not.
@@ -91,6 +98,58 @@ Library: `garage-runner`
   depends on `["create_worktree", "checkout_branch"]`, runs `create_worktree`, `checkout_branch`,
   `write_prd`, `setup_environment` and then `write_code`.
 - Passed dependencies are skipped. The target step always runs.
+
+##### Start checks
+
+When a task is picked, the runner checks it in this order and stops at the first failure:
+
+1. Resolve the task overrides and worktree, and render the step prompt and the step queue names
+   (see Execution queues). A failure makes the task `DRAFT`.
+2. Check the project directory: it must exist and be a directory. If it does not exist, is not a
+   directory, or cannot be accessed, the task is postponed. This applies to every step, with or
+   without queues.
+3. Lock the step queues. If a lock fails, the task is postponed.
+
+A task that fails a check does not start the step and takes no queue locks. If the project
+directory disappears after the check, when Claude is started, the step fails and the task becomes
+`DRAFT`.
+
+##### Execution queues
+
+A workflow step can list execution queues (see Garage workflow). Steps that share a queue never run
+at the same time.
+
+- Each `queues` entry is rendered as a `minijinja` template with the same variables as the step
+  prompt (see Template for prompts). A missing variable makes the task `DRAFT`. An entry that
+  renders to a blank string (empty or whitespace only) makes the task `DRAFT` with an error naming
+  the step and the entry.
+- Rendered names are compared exactly (case-sensitive, not trimmed). Entries that render to the same
+  name count as one queue.
+- Before a step starts, the task locks all the step's rendered queues in ascending sorted order of
+  their names. Locking is all-or-nothing: if any queue is already locked, the task releases every
+  lock it took for this attempt, does not start the step, does not wait for the queue, and is
+  postponed.
+- A queue holds at most one lock at a time. A step with no queues takes no locks and is never
+  postponed because of queues.
+- Locks live only in the memory of the running server and are never stored. After a restart every
+  queue is free.
+- A step holds its locks until it ends: success, failure, interruption, or crash. The locks are
+  released after the step result has been saved, discarded, or has failed to save, so a queue never
+  stays locked after its step ends.
+- Locks are per step. Between two steps of the same task, another task may take the queue.
+
+##### Processing delay
+
+- Each task has a `next_process_at` time. A new task gets its creation time.
+- A task is postponed when its project directory cannot be found or a queue lock fails (see Start
+  checks). The runner then sets its `next_process_at` to now + 30 seconds and changes nothing else:
+  the task stays `ACTIVE`, and status, passed steps, target step, properties, name, and project are
+  kept.
+- A postponed task is picked again at the first poll at or after its `next_process_at` and runs the
+  start checks again.
+- `next_process_at` is never set from the CLI. `tasks update` and `tasks set-property` keep it, also
+  when `tasks update` changes the status: a postponed task set to `DRAFT` and back to `ACTIVE` still
+  waits until its `next_process_at`.
 
 ##### Task properties
 
@@ -161,6 +220,10 @@ The server logs task lifecycle and step lifecycle lines. `<task>` is `task <id> 
   '<step>'`.
 - Server stopped during the step: `<task>: stopped, still ACTIVE: step '<step>' interrupted`.
 
+A postponement is not logged. It does not start a task run and does not end one: no task start line
+and no step start line are logged for the postponed attempt. They are logged when the step actually
+starts after the start checks pass.
+
 A task run starts when the server begins the first step of a task and ends when the target step
 passes, a step fails or crashes, the task status changes during a step, or the server stops during
 a step. A dependency that passes does not end the run; the next step continues the same run without
@@ -213,7 +276,7 @@ whether it exists. A step whose model Claude Code rejects fails like any other f
 
 Task output (`tasks get`, `tasks add`, `tasks update`, `tasks set-property`) shows the task
 properties in the `properties` field. It shows only the task's own properties, without the workflow
-default properties.
+default properties. It shows `next_process_at` as a Unix timestamp in seconds, like `created_at`.
 
 ##### Environment variables
 
@@ -251,6 +314,12 @@ Step properties:
 - `effort` (opt, default `effort` in `[properties]`, else `xhigh`) - one of `low`, `medium`, `high`,
   `xhigh`, `max`. An unknown effort is a validation error.
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
+- `queues` (opt, default empty) - list of execution queue names (see Execution queues), e.g.
+  `["tests", "{{ git.worktree }}-code"]`. Each entry is a `minijinja` template. A `queues` value
+  that is not an array, an entry that is not a string, an entry that is blank (empty or whitespace
+  only), or an entry with invalid template syntax is a validation error naming the step, reported
+  together with the other workflow violations. Queues cannot be set from task properties or
+  `[properties]`.
 
 ##### Default properties
 
@@ -304,6 +373,7 @@ Use `minijinja` library.
   is the ID of the task being run and `garage.project_id` is the ID of its project. A stored
   `garage` property is ignored, and `[properties]` cannot set it.
 - A missing variable makes the task `DRAFT`.
+- Step `queues` entries are rendered with the same variables as the step prompt.
 
 #### Garage storage
 
@@ -328,6 +398,9 @@ Library: `garage-storage`
     - properties: jsonb
     - created_at: datetime-integer
     - updated_at: datetime-integer
+    - next_process_at: datetime-integer, nullable; every write sets it explicitly (the creation
+      time for new tasks). Existing databases are migrated automatically: the column is added and
+      existing tasks get their `created_at`.
 
 ## Tech stack
 

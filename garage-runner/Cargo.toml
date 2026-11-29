@@ -14,6 +14,7 @@ garage-executor.workspace = true
 garage-storage.workspace = true
 garage-workflow.workspace = true
 anyhow.workspace = true
+chrono.workspace = true
 minijinja = { workspace = true, features = ["serde"] }
 serde_json.workspace = true
 thiserror.workspace = true
@@ -21,7 +22,6 @@ tokio = { workspace = true, features = ["io-std", "io-util", "sync", "time"] }
 tracing.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 libc.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

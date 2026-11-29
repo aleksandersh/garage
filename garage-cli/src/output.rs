@@ -34,6 +34,7 @@ pub struct TaskJson<'a> {
     properties: Option<&'a Value>,
     created_at: i64,
     updated_at: i64,
+    next_process_at: i64,
 }
 
 impl<'a> From<&'a Task> for TaskJson<'a> {
@@ -48,6 +49,7 @@ impl<'a> From<&'a Task> for TaskJson<'a> {
             properties: task.properties.as_ref(),
             created_at: task.created_at.timestamp(),
             updated_at: task.updated_at.timestamp(),
+            next_process_at: task.next_process_at.timestamp(),
         }
     }
 }
@@ -109,6 +111,7 @@ mod tests {
             properties: Some(json!({"git_branch": "feature-1"})),
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             updated_at: DateTime::from_timestamp(1_700_000_060, 0).unwrap(),
+            next_process_at: DateTime::from_timestamp(1_700_000_090, 0).unwrap(),
         };
 
         assert_eq!(
@@ -116,7 +119,8 @@ mod tests {
             concat!(
                 r#"{"id":3,"project_id":2,"name":"Code review","status":"ACTIVE","target_step":"write_code","#,
                 r#""passed_steps":["create_worktree","checkout_branch"],"#,
-                r#""properties":{"git_branch":"feature-1"},"created_at":1700000000,"updated_at":1700000060}"#
+                r#""properties":{"git_branch":"feature-1"},"created_at":1700000000,"updated_at":1700000060,"#,
+                r#""next_process_at":1700000090}"#
             )
         );
     }
@@ -133,13 +137,14 @@ mod tests {
             properties: None,
             created_at: DateTime::from_timestamp(0, 0).unwrap(),
             updated_at: DateTime::from_timestamp(0, 0).unwrap(),
+            next_process_at: DateTime::from_timestamp(0, 0).unwrap(),
         };
 
         assert_eq!(
             serde_json::to_string(&TaskJson::from(&task)).unwrap(),
             concat!(
                 r#"{"id":1,"project_id":1,"name":null,"status":"DRAFT","target_step":null,"passed_steps":[],"#,
-                r#""properties":null,"created_at":0,"updated_at":0}"#
+                r#""properties":null,"created_at":0,"updated_at":0,"next_process_at":0}"#
             )
         );
     }

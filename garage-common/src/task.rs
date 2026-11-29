@@ -57,6 +57,7 @@ pub struct Task {
     pub properties: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    pub next_process_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -102,6 +103,7 @@ pub struct TaskFilter {
     pub project_id: Option<i64>,
     pub id: Option<i64>,
     pub status: Option<TaskStatus>,
+    pub ready_at: Option<DateTime<Utc>>,
 }
 
 #[cfg(test)]

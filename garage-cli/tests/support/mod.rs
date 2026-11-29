@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, TimeDelta, Utc};
 use garage_common::{NewProject, NewTask, StorageConfig, Task, TaskFilter, TaskStatus};
 use garage_storage::Storage;
 use serde_json::Value;
@@ -227,6 +228,45 @@ impl Fixture {
             tokio::time::sleep(POLL_INTERVAL).await;
         }
     }
+}
+
+impl Fixture {
+    pub async fn wait_postponed(&self, id: i64, after: DateTime<Utc>) -> Task {
+        let deadline = Instant::now() + TIMEOUT;
+        loop {
+            let task = self.get(id).await;
+            if task.next_process_at > after {
+                return task;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "task {id} was not postponed after {after}: {task:?}"
+            );
+            tokio::time::sleep(POLL_INTERVAL).await;
+        }
+    }
+
+    pub async fn make_ready(&self, id: i64) {
+        self.storage
+            .postpone_task(id, Utc::now() - TimeDelta::seconds(1))
+            .await
+            .unwrap();
+    }
+}
+
+pub fn assert_postponed(task: &Task, before: &Task) {
+    let now = Utc::now();
+    assert_eq!(task.status, TaskStatus::Active, "{task:?}");
+    assert_eq!(task.passed_steps, before.passed_steps, "{task:?}");
+    assert_eq!(task.target_step, before.target_step, "{task:?}");
+    assert_eq!(task.properties, before.properties, "{task:?}");
+    assert_eq!(task.updated_at, before.updated_at, "{task:?}");
+    assert!(
+        task.next_process_at > now + TimeDelta::seconds(25)
+            && task.next_process_at <= now + TimeDelta::seconds(31),
+        "next_process_at {} is not about {now} + 30 seconds",
+        task.next_process_at
+    );
 }
 
 pub struct Server {

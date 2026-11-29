@@ -1,4 +1,4 @@
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use garage_common::{
     NewProject, NewTask, Project, ProjectFilter, StorageConfig, Task, TaskFilter, TaskProperty,
     TaskStatus, TaskUpdate,
@@ -118,7 +118,7 @@ async fn connect_to_missing_directory_reports_url() {
 async fn connect_sets_schema_version() {
     let f = fixture().await;
     let version = f.storage.schema_version().await.unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
 }
 
 #[tokio::test]
@@ -352,7 +352,7 @@ async fn connect_renames_metadata_to_properties_keeping_values() {
     storage.close().await;
     let storage = Storage::connect(&config).await.unwrap();
 
-    assert_eq!(storage.schema_version().await.unwrap(), 3);
+    assert_eq!(storage.schema_version().await.unwrap(), 4);
     let tasks = all_tasks(&storage).await;
     assert_eq!(ids(&tasks), [1, 2, 3]);
     assert_eq!(tasks[0].properties, Some(json!({"a": 1})));
@@ -527,6 +527,7 @@ async fn create_task_with_defaults() {
     );
     assert_eq!(created.properties, None);
     assert_eq!(created.created_at, created.updated_at);
+    assert_eq!(created.next_process_at, created.created_at);
     assert_recent(created.created_at);
     assert_eq!(task(&f.storage, 1).await, created);
 }
@@ -1565,4 +1566,224 @@ async fn set_property_on_non_object_properties_fails_and_keeps_task() {
         );
         assert_eq!(task(&f.storage, 1).await, before);
     }
+}
+
+fn at(seconds: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp(seconds, 0).unwrap()
+}
+
+#[tokio::test]
+async fn connect_adds_next_process_at_equal_to_created_at() {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("old.db").display()),
+        ..StorageConfig::default()
+    };
+    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+        .await
+        .unwrap();
+    for statement in [
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            directory TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            name TEXT,
+            status TEXT NOT NULL,
+            target_step TEXT,
+            passed_steps JSONB,
+            properties JSONB,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
+        "INSERT INTO tasks (project_id, status, passed_steps, created_at, updated_at)
+         VALUES (1, 'ACTIVE', jsonb('[]'), 1700000000, 1700000100)",
+        "INSERT INTO tasks (project_id, status, passed_steps, created_at, updated_at)
+         VALUES (1, 'DRAFT', jsonb('[]'), 1700000500, 1700000600)",
+        "PRAGMA user_version = 3",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let storage = Storage::connect(&config).await.unwrap();
+    storage.close().await;
+    let storage = Storage::connect(&config).await.unwrap();
+
+    assert_eq!(storage.schema_version().await.unwrap(), 4);
+    let tasks = all_tasks(&storage).await;
+    assert_eq!(ids(&tasks), [1, 2]);
+    assert_eq!(tasks[0].next_process_at, at(1_700_000_000));
+    assert_eq!(tasks[1].next_process_at, at(1_700_000_500));
+    let ready = TaskFilter {
+        status: Some(TaskStatus::Active),
+        ready_at: Some(Utc::now()),
+        ..TaskFilter::default()
+    };
+    assert_eq!(ids(&storage.get_tasks(ready).await.unwrap()), [1]);
+    let pool = SqlitePool::connect(&config.url).await.unwrap();
+    let stored: Vec<Option<i64>> =
+        sqlx::query_scalar("SELECT next_process_at FROM tasks ORDER BY id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    assert_eq!(stored, [Some(1_700_000_000), Some(1_700_000_500)]);
+}
+
+#[tokio::test]
+async fn new_tables_declare_next_process_at_without_defaults() {
+    let f = fixture().await;
+    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
+    let (declared_type, not_null, default): (String, bool, Option<String>) = sqlx::query_as(
+        "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('tasks')
+         WHERE name = 'next_process_at'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    pool.close().await;
+
+    assert_eq!(declared_type, "INTEGER");
+    assert!(!not_null);
+    assert_eq!(default, None);
+}
+
+#[tokio::test]
+async fn ready_at_filter_returns_tasks_due_by_that_time_in_id_order() {
+    let f = three_tasks().await;
+    let created = task(&f.storage, 1).await.created_at;
+    for (id, until) in [
+        (1, created + TimeDelta::seconds(60)),
+        (2, created),
+        (3, created - TimeDelta::seconds(60)),
+    ] {
+        f.storage.postpone_task(id, until).await.unwrap();
+    }
+
+    for (ready_at, expected) in [
+        (created - TimeDelta::seconds(61), &[][..]),
+        (created - TimeDelta::seconds(60), &[3]),
+        (created, &[2, 3]),
+        (created + TimeDelta::seconds(59), &[2, 3]),
+        (created + TimeDelta::seconds(60), &[1, 2, 3]),
+    ] {
+        let filter = TaskFilter {
+            ready_at: Some(ready_at),
+            ..TaskFilter::default()
+        };
+        assert_eq!(
+            ids(&f.storage.get_tasks(filter).await.unwrap()),
+            expected,
+            "{ready_at}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn ready_at_filter_combines_with_status() {
+    let f = three_tasks().await;
+    for id in [1, 2] {
+        f.storage
+            .update_task(TaskUpdate {
+                status: Some(TaskStatus::Active),
+                ..update(id)
+            })
+            .await
+            .unwrap();
+    }
+    let later = Utc::now() + TimeDelta::seconds(30);
+    f.storage.postpone_task(2, later).await.unwrap();
+
+    let filter = TaskFilter {
+        status: Some(TaskStatus::Active),
+        ready_at: Some(Utc::now()),
+        ..TaskFilter::default()
+    };
+
+    assert_eq!(ids(&f.storage.get_tasks(filter).await.unwrap()), [1]);
+}
+
+#[tokio::test]
+async fn postpone_task_writes_only_next_process_at() {
+    let (f, created) = one_task(Some(json!({"branch": "main"}))).await;
+    let edited = f
+        .storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            target_step: Some("edited".to_owned()),
+            passed_steps: Some(vec!["s1".to_owned()]),
+            properties: Some(json!({"branch": "edited"})),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+    let until = at(Utc::now().timestamp() + 30);
+
+    let postponed = f.storage.postpone_task(created.id, until).await.unwrap();
+
+    assert_eq!(postponed.next_process_at, until);
+    assert_eq!(
+        postponed,
+        Task {
+            next_process_at: until,
+            ..edited
+        }
+    );
+    assert_eq!(task(&f.storage, created.id).await, postponed);
+}
+
+#[tokio::test]
+async fn postpone_missing_task_fails_with_not_found() {
+    let f = fixture().await;
+
+    let err = f.storage.postpone_task(42, Utc::now()).await.unwrap_err();
+
+    assert!(matches!(err, StorageError::TaskNotFound(42)), "{err:?}");
+}
+
+#[tokio::test]
+async fn edits_keep_next_process_at() {
+    let (f, created) = one_task(Some(json!({"branch": "main"}))).await;
+    let until = at(Utc::now().timestamp() + 300);
+    f.storage.postpone_task(created.id, until).await.unwrap();
+
+    for status in [TaskStatus::Draft, TaskStatus::Active] {
+        let updated = f
+            .storage
+            .update_task(TaskUpdate {
+                status: Some(status),
+                target_step: Some("s2".to_owned()),
+                properties: Some(json!({"b": 1})),
+                ..update(created.id)
+            })
+            .await
+            .unwrap();
+        assert_eq!(updated.next_process_at, until, "{status}");
+    }
+    let with_property = f
+        .storage
+        .set_task_property(property(created.id, "c", json!("v")))
+        .await
+        .unwrap();
+    assert_eq!(with_property.next_process_at, until);
+    let saved = f
+        .storage
+        .save_step_result(created.id, |fresh| {
+            Some(StepResultUpdate {
+                status: TaskStatus::Active,
+                passed_steps: fresh.passed_steps.clone(),
+            })
+        })
+        .await
+        .unwrap();
+    let SaveStepResult::Saved(saved) = saved else {
+        panic!("expected Saved, got {saved:?}");
+    };
+    assert_eq!(saved.next_process_at, until);
 }

@@ -4,12 +4,15 @@ use std::fs;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use chrono::{TimeDelta, Utc};
+use garage_common::StorageConfig;
+use garage_storage::Storage;
 use serde_json::{Value, json};
 use support::{fails, run_cli, sqlite_url, succeeds};
 use tempfile::TempDir;
 
 const PROJECT_KEYS: [&str; 4] = ["id", "name", "directory", "created_at"];
-const TASK_KEYS: [&str; 9] = [
+const TASK_KEYS: [&str; 10] = [
     "id",
     "project_id",
     "name",
@@ -19,6 +22,7 @@ const TASK_KEYS: [&str; 9] = [
     "properties",
     "created_at",
     "updated_at",
+    "next_process_at",
 ];
 
 struct Db {
@@ -137,7 +141,7 @@ fn assert_recent(seconds: &Value) {
 
 fn without_timestamps(object: &Value) -> Value {
     let mut object = object.as_object().unwrap().clone();
-    for key in ["created_at", "updated_at"] {
+    for key in ["created_at", "updated_at", "next_process_at"] {
         if let Some(seconds) = object.remove(key) {
             assert_recent(&seconds);
         }
@@ -437,6 +441,7 @@ fn add_task_with_defaults() {
         })
     );
     assert_eq!(task["created_at"], task["updated_at"]);
+    assert_eq!(task["next_process_at"], task["created_at"]);
     assert_eq!(db.task(1), task);
 }
 
@@ -1159,6 +1164,54 @@ async fn legacy_metadata_is_shown_as_properties() {
     assert_keys(&first, &TASK_KEYS);
     assert_eq!(first["properties"], json!({"a": 1}));
     assert_eq!(second["properties"], json!({"garage": {"task_id": 99}}));
+    for task in [&first, &second] {
+        assert_eq!(task["next_process_at"], 1_700_000_000);
+        assert_eq!(task["next_process_at"], task["created_at"]);
+    }
+}
+
+#[tokio::test]
+async fn edits_keep_next_process_at_of_a_postponed_task() {
+    let (db, _) = one_task(r#"{"branch": "main"}"#);
+    let later = Utc::now() + TimeDelta::seconds(300);
+    let config = StorageConfig {
+        url: sqlite_url(&db.dir.path().join("garage.db")),
+        ..StorageConfig::default()
+    };
+    let storage = Storage::connect(&config).await.unwrap();
+    storage.postpone_task(1, later).await.unwrap();
+    storage.close().await;
+    let postponed = db.task(1);
+    assert_eq!(postponed["next_process_at"], later.timestamp());
+
+    let edits: [&[&str]; 6] = [
+        &["tasks", "update", "--id", "1", "--status", "DRAFT"],
+        &["tasks", "update", "--id", "1", "--status", "ACTIVE"],
+        &["tasks", "update", "--id", "1", "--target_step", "s2"],
+        &[
+            "tasks",
+            "update",
+            "--id",
+            "1",
+            "--properties",
+            r#"{"b": 1}"#,
+        ],
+        &[
+            "tasks",
+            "update",
+            "--id",
+            "1",
+            "--passed_steps",
+            r#"["s1"]"#,
+        ],
+        &["tasks", "set-property", "--id", "1", "--key", "c", "v"],
+    ];
+    for edit in edits {
+        let edited = db.ok(edit);
+
+        assert_eq!(edited["next_process_at"], later.timestamp(), "{edit:?}");
+        assert_eq!(db.task(1), edited, "{edit:?}");
+    }
 }
 
 #[tokio::test]

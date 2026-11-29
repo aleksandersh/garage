@@ -131,6 +131,7 @@ impl From<GetTasksArgs> for TaskFilter {
             project_id: args.project_id,
             id: args.id,
             status: None,
+            ready_at: None,
         }
     }
 }

@@ -67,7 +67,7 @@ prompt = "/implement-prd {{ prd_path }}"
 dependencies = ["prd"]
 ```
 
-Each step supports `name`, `prompt`, `model`, `effort`, and `dependencies`.
+Each step supports `name`, `prompt`, `model`, `effort`, `dependencies`, and `queues`.
 
 #### Default properties
 
@@ -103,6 +103,18 @@ A `garage` key stored in the task properties is ignored for templates.
 [[steps]]
 name = "report"
 prompt = "Summarize task {{ garage.task_id }} of project {{ garage.project_id }}"
+```
+
+#### Execution queues
+
+A step can list `queues` that its step shares with other steps. Each entry is a `minijinja` template
+rendered like the prompt. Before the step starts, the task locks every queue in memory.
+
+```toml
+[[steps]]
+name = "run_tests"
+prompt = "Run the tests in {{ git_worktree }}"
+queues = ["tests", "{{ git.worktree }}-code"]
 ```
 
 ## Configuration

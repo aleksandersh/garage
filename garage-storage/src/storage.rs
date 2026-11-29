@@ -30,7 +30,8 @@ const SCHEMA: [&str; 3] = [
         passed_steps JSONB,
         properties JSONB,
         created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
+        updated_at INTEGER NOT NULL,
+        next_process_at INTEGER
     )",
     "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
 ];
@@ -79,6 +80,12 @@ const PROPERTIES_RENAME: RenamedColumn = RenamedColumn {
     statement: "ALTER TABLE tasks RENAME COLUMN metadata TO properties",
 };
 
+const NEXT_PROCESS_AT: AddedColumn = AddedColumn {
+    table: "tasks",
+    column: "next_process_at",
+    statement: "ALTER TABLE tasks ADD COLUMN next_process_at INTEGER",
+};
+
 macro_rules! project_columns {
     () => {
         "id, name, directory, created_at"
@@ -88,7 +95,8 @@ macro_rules! project_columns {
 macro_rules! task_columns {
     () => {
         "id, project_id, name, status, target_step, json(passed_steps) AS passed_steps, \
-         json(properties) AS properties, created_at, updated_at"
+         json(properties) AS properties, created_at, updated_at, \
+         COALESCE(next_process_at, created_at) AS next_process_at"
     };
 }
 
@@ -237,6 +245,21 @@ impl Storage {
             tx.commit().await?;
         }
 
+        if version < 4 {
+            let mut tx = conn.begin().await?;
+            let col = &NEXT_PROCESS_AT;
+            if !column_exists(&mut tx, col.table, col.column).await? {
+                sqlx::query(col.statement).execute(&mut *tx).await?;
+            }
+            for statement in [
+                "UPDATE tasks SET next_process_at = created_at WHERE next_process_at IS NULL",
+                "PRAGMA user_version = 4",
+            ] {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        }
+
         Ok(())
     }
 
@@ -286,9 +309,10 @@ impl Storage {
         let now = now();
         let row: TaskRow = sqlx::query_as(concat!(
             "INSERT INTO tasks (
-                project_id, name, status, target_step, passed_steps, properties, created_at, updated_at
+                project_id, name, status, target_step, passed_steps, properties, created_at,
+                updated_at, next_process_at
              )
-             VALUES (?, ?, ?, ?, jsonb('[]'), jsonb(?), ?, ?)
+             VALUES (?, ?, ?, ?, jsonb('[]'), jsonb(?), ?, ?, ?)
              RETURNING ",
             task_columns!()
         ))
@@ -297,6 +321,7 @@ impl Storage {
         .bind(task.status.unwrap_or_default().as_str())
         .bind(task.target_step)
         .bind(task.properties.map(|properties| properties.to_string()))
+        .bind(now)
         .bind(now)
         .bind(now)
         .fetch_one(&self.pool)
@@ -314,11 +339,13 @@ impl Storage {
              WHERE (?1 IS NULL OR project_id = ?1)
                AND (?2 IS NULL OR id = ?2)
                AND (?3 IS NULL OR status = ?3)
+               AND (?4 IS NULL OR COALESCE(next_process_at, created_at) <= ?4)
              ORDER BY id"
         ))
         .bind(filter.project_id)
         .bind(filter.id)
         .bind(filter.status.map(TaskStatus::as_str))
+        .bind(filter.ready_at.map(|at| at.timestamp()))
         .fetch_all(&self.pool)
         .await?;
 
@@ -396,6 +423,19 @@ impl Storage {
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
         let result = save_step_result_inner(&mut conn, id, decide).await;
         finish_transaction(&mut conn, result).await
+    }
+
+    pub async fn postpone_task(&self, id: i64, until: DateTime<Utc>) -> Result<Task, StorageError> {
+        let row: Option<TaskRow> = sqlx::query_as(concat!(
+            "UPDATE tasks SET next_process_at = ?1 WHERE id = ?2 RETURNING ",
+            task_columns!()
+        ))
+        .bind(until.timestamp())
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        row.ok_or(StorageError::TaskNotFound(id))?.try_into()
     }
 
     pub async fn set_task_property(&self, property: TaskProperty) -> Result<Task, StorageError> {
@@ -604,6 +644,7 @@ struct TaskRow {
     properties: Option<String>,
     created_at: i64,
     updated_at: i64,
+    next_process_at: i64,
 }
 
 impl TryFrom<TaskRow> for Task {
@@ -633,6 +674,7 @@ impl TryFrom<TaskRow> for Task {
             properties,
             created_at: timestamp(row.created_at)?,
             updated_at: timestamp(row.updated_at)?,
+            next_process_at: timestamp(row.next_process_at)?,
         })
     }
 }

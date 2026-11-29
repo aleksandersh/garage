@@ -1,16 +1,18 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::fs;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{self, Arc};
 use std::time::Duration;
 
-use anyhow::Context;
+use anyhow::{Context, anyhow};
+use chrono::{TimeDelta, Utc};
 use garage_common::{ProjectFilter, RESERVED_PROPERTY, Task, TaskFilter, TaskStatus};
 use garage_executor::{Executor, ExitStatus, Output, Request};
 use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
-use garage_workflow::Workflow;
+use garage_workflow::{Step, Workflow};
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value, json};
@@ -20,8 +22,10 @@ use tracing::{error, info, warn};
 
 use crate::pool::{ReloadResult, Shutdown, StopRequester, Worker};
 use crate::properties::TaskProperties;
+use crate::queues::{QueueLocks, Queues};
 
 const MAX_ATTEMPTS: u32 = 5;
+const POSTPONEMENT: TimeDelta = TimeDelta::seconds(30);
 
 fn task_label(id: i64, name: Option<&str>) -> String {
     match name {
@@ -35,35 +39,32 @@ pub struct Server {
     workflow_path: PathBuf,
     storage: Storage,
     templates: Templates,
+    queues: Queues,
     output: Mutex<()>,
     open_runs: sync::Mutex<HashSet<i64>>,
-    running_steps: sync::Mutex<HashMap<i64, String>>,
+    running_steps: sync::Mutex<HashMap<i64, RunningStep>>,
 }
 
 pub struct Job {
     task: Task,
-    step: StepSpec,
-    target: StepSpec,
-    dir: PathBuf,
-    workflow: Arc<Workflow>,
+    step: String,
+    target: String,
+    start: anyhow::Result<Start>,
 }
 
-struct StepSpec {
+struct Start {
+    request: Request,
+    locks: QueueLocks,
+}
+
+struct RunningStep {
     name: String,
-    prompt: String,
-    model: garage_common::Model,
-    effort: garage_common::Effort,
+    _locks: Option<QueueLocks>,
 }
 
-impl StepSpec {
-    fn from_step(step: &garage_workflow::Step) -> Self {
-        Self {
-            name: step.name().to_owned(),
-            prompt: step.prompt().to_owned(),
-            model: step.model().clone(),
-            effort: step.effort(),
-        }
-    }
+struct Rendered {
+    request: Request,
+    queues: BTreeSet<String>,
 }
 
 enum SaveOutcome {
@@ -79,6 +80,7 @@ impl Server {
             workflow_path,
             storage,
             templates: Templates::new(),
+            queues: Queues::default(),
             output: Mutex::new(()),
             open_runs: sync::Mutex::new(HashSet::new()),
             running_steps: sync::Mutex::new(HashMap::new()),
@@ -91,28 +93,22 @@ impl Server {
 
     async fn find_jobs(&self, running: &HashSet<i64>, limit: usize) -> anyhow::Result<Vec<Job>> {
         let workflow = Arc::clone(&self.workflow.lock().expect("workflow lock"));
-        let active = TaskFilter {
+        let ready = TaskFilter {
             status: Some(TaskStatus::Active),
+            ready_at: Some(Utc::now()),
             ..TaskFilter::default()
         };
-        let tasks = self.storage.get_tasks(active).await?;
-        let mut candidates = Vec::new();
-        for task in tasks {
-            if running.contains(&task.id) {
-                continue;
-            }
-            let Some(target) = task
-                .target_step
-                .as_deref()
-                .and_then(|name| workflow.step(name))
-            else {
-                continue;
-            };
-            candidates.push((task, target));
-            if candidates.len() >= limit {
-                break;
-            }
-        }
+        let candidates: Vec<(Task, &Step)> = self
+            .storage
+            .get_tasks(ready)
+            .await?
+            .into_iter()
+            .filter(|task| !running.contains(&task.id))
+            .filter_map(|task| {
+                let target = workflow.step(task.target_step.as_deref()?)?;
+                Some((task, target))
+            })
+            .collect();
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -123,53 +119,71 @@ impl Server {
             .into_iter()
             .map(|project| (project.id, project.directory))
             .collect();
-        candidates
-            .into_iter()
-            .map(|(task, target)| {
-                let dir = directories
-                    .get(&task.project_id)
-                    .ok_or(StorageError::ProjectNotFound(task.project_id))
-                    .map(PathBuf::from)?;
-                let step = workflow
-                    .dependencies(target)
-                    .into_iter()
-                    .find(|dependency| {
-                        !task
-                            .passed_steps
-                            .iter()
-                            .any(|passed| passed == dependency.name())
-                    })
-                    .unwrap_or(target);
-                Ok(Job {
-                    task,
-                    step: StepSpec::from_step(step),
-                    target: StepSpec::from_step(target),
-                    dir,
-                    workflow: Arc::clone(&workflow),
-                })
-            })
-            .collect()
+        let mut jobs = Vec::new();
+        for (task, target) in candidates {
+            if jobs.len() >= limit {
+                break;
+            }
+            let dir = directories
+                .get(&task.project_id)
+                .ok_or(StorageError::ProjectNotFound(task.project_id))
+                .map(PathBuf::from)?;
+            if let Some(job) = self.prepare(task, target, &workflow, dir).await {
+                jobs.push(job);
+            }
+        }
+        Ok(jobs)
     }
 
-    fn request(
+    async fn prepare(
         &self,
-        task: &Task,
-        step: &StepSpec,
-        dir: PathBuf,
+        task: Task,
+        target: &Step,
         workflow: &Workflow,
-    ) -> anyhow::Result<Request> {
-        let properties = TaskProperties::parse(task.properties.as_ref(), workflow)?;
-        let prompt = self
-            .templates
-            .render(&step.prompt, task, &properties.variables)
-            .context("failed to render prompt")?;
-        Ok(Request {
-            prompt,
-            model: properties.model_for(&step.name, &step.model).clone(),
-            effort: properties.effort_for(&step.name, step.effort),
-            dir,
-            worktree: properties.worktree,
+        dir: PathBuf,
+    ) -> Option<Job> {
+        let step = workflow
+            .dependencies(target)
+            .into_iter()
+            .find(|dependency| {
+                !task
+                    .passed_steps
+                    .iter()
+                    .any(|passed| passed == dependency.name())
+            })
+            .unwrap_or(target);
+        let start = match self.templates.render_step(&task, step, dir, workflow) {
+            Ok(Rendered { request, queues }) => {
+                let locks = if is_directory(&request.dir) {
+                    self.queues.try_lock(queues)
+                } else {
+                    None
+                };
+                let Some(locks) = locks else {
+                    self.postpone(&task).await;
+                    return None;
+                };
+                Ok(Start { request, locks })
+            }
+            Err(err) => Err(err),
+        };
+        Some(Job {
+            step: step.name().to_owned(),
+            target: target.name().to_owned(),
+            task,
+            start,
         })
+    }
+
+    async fn postpone(&self, task: &Task) {
+        let until = Utc::now() + POSTPONEMENT;
+        if let Err(err) = self.storage.postpone_task(task.id, until).await {
+            error!(
+                "{}: failed to postpone: {}",
+                task_label(task.id, task.name.as_deref()),
+                garage_common::format_error(&err)
+            );
+        }
     }
 
     async fn execute(
@@ -223,14 +237,13 @@ impl Server {
     async fn save_with_retry(
         &self,
         task: &Task,
-        step: &StepSpec,
+        step: &str,
         outcome: &Outcome,
         stopper: &StopRequester,
     ) -> SaveOutcome {
         let fallback_label = task_label(task.id, task.name.as_deref());
         let mut delay = Duration::from_millis(100);
         for attempt in 1..=MAX_ATTEMPTS {
-            let step_name = step.name.clone();
             let result = self
                 .storage
                 .save_step_result(task.id, |fresh| {
@@ -238,20 +251,20 @@ impl Server {
                         return None;
                     }
                     let target = fresh.target_step.as_deref().unwrap_or("");
-                    Some(next_state(&fresh.passed_steps, &step_name, target, outcome))
+                    Some(next_state(&fresh.passed_steps, step, target, outcome))
                 })
                 .await;
             match result {
                 Ok(SaveStepResult::Saved(saved)) => {
                     let label = task_label(task.id, saved.name.as_deref());
-                    info!("{label}: step '{}' finished: {outcome}", step.name);
+                    info!("{label}: step '{step}' finished: {outcome}");
                     match saved.status {
                         TaskStatus::Finished => {
                             let target = saved.target_step.as_deref().unwrap_or("");
                             info!("{label}: finished, now FINISHED: target step '{target}' passed");
                         }
                         TaskStatus::Draft => {
-                            info!("{label}: finished, now DRAFT: step '{}' failed", step.name);
+                            info!("{label}: finished, now DRAFT: step '{step}' failed");
                         }
                         _ => return SaveOutcome::RunContinues,
                     }
@@ -259,23 +272,20 @@ impl Server {
                 }
                 Ok(SaveStepResult::Unchanged(fresh)) => {
                     let label = task_label(task.id, fresh.name.as_deref());
-                    info!("{label}: step '{}' finished: {outcome}", step.name);
+                    info!("{label}: step '{step}' finished: {outcome}");
                     if fresh.status == TaskStatus::Active {
-                        info!(
-                            "{label}: stopped, still ACTIVE: step '{}' interrupted",
-                            step.name
-                        );
+                        info!("{label}: stopped, still ACTIVE: step '{step}' interrupted");
                     } else {
                         info!(
-                            "{label}: finished, now {}: status changed during step '{}'",
-                            fresh.status, step.name
+                            "{label}: finished, now {}: status changed during step '{step}'",
+                            fresh.status
                         );
                     }
                     return SaveOutcome::RunEnded;
                 }
                 Err(err) => {
                     let step_finished =
-                        format!("{fallback_label}: step '{}' finished: {outcome}", step.name);
+                        format!("{fallback_label}: step '{step}' finished: {outcome}");
                     if attempt < MAX_ATTEMPTS {
                         warn!(
                             "{step_finished}, failed to save (attempt {attempt}/{MAX_ATTEMPTS}): {}",
@@ -302,11 +312,12 @@ impl Server {
     }
 
     async fn draft_crashed(&self, id: i64, stopper: &StopRequester) {
-        let step_name = self
+        let running = self
             .running_steps
             .lock()
             .expect("running_steps lock")
             .remove(&id);
+        let step_name = running.as_ref().map(|running| &running.name);
         self.open_runs.lock().expect("open_runs lock").remove(&id);
         match self
             .storage
@@ -320,7 +331,7 @@ impl Server {
         {
             Ok(SaveStepResult::Saved(saved)) => {
                 let label = task_label(id, saved.name.as_deref());
-                if let Some(step) = &step_name {
+                if let Some(step) = step_name {
                     info!("{label}: step '{step}' crashed");
                     info!("{label}: finished, now DRAFT: step '{step}' crashed");
                 } else {
@@ -329,7 +340,7 @@ impl Server {
             }
             Ok(SaveStepResult::Unchanged(task)) => {
                 let label = task_label(id, task.name.as_deref());
-                if let Some(step) = &step_name {
+                if let Some(step) = step_name {
                     info!("{label}: step '{step}' crashed");
                     info!(
                         "{label}: finished, now {}: status changed during step '{step}'",
@@ -378,26 +389,35 @@ impl Worker for Server {
             task,
             step,
             target,
-            dir,
-            workflow,
+            start,
         } = job;
         let label = task_label(task.id, task.name.as_deref());
+        let (request, locks) = match start {
+            Ok(Start { request, locks }) => (Ok(request), Some(locks)),
+            Err(err) => (Err(err), None),
+        };
         self.running_steps
             .lock()
             .expect("running_steps lock")
-            .insert(task.id, step.name.clone());
+            .insert(
+                task.id,
+                RunningStep {
+                    name: step.clone(),
+                    _locks: locks,
+                },
+            );
         let first_step = self
             .open_runs
             .lock()
             .expect("open_runs lock")
             .insert(task.id);
         if first_step {
-            info!("{label}: started, target step '{}'", target.name);
+            info!("{label}: started, target step '{target}'");
         }
-        info!("{label}: step '{}' started", step.name);
+        info!("{label}: step '{step}' started");
         let stop = shutdown.stop_requester();
-        let outcome = match self.request(&task, &step, dir, &workflow) {
-            Ok(request) => self.execute(&label, &step.name, request, shutdown).await,
+        let outcome = match request {
+            Ok(request) => self.execute(&label, &step, request, shutdown).await,
             Err(err) => Outcome::Failed(err),
         };
         let save_outcome = self.save_with_retry(&task, &step, &outcome, &stop).await;
@@ -432,6 +452,10 @@ impl Worker for Server {
     }
 }
 
+fn is_directory(dir: &Path) -> bool {
+    fs::metadata(dir).is_ok_and(|metadata| metadata.is_dir())
+}
+
 struct Templates(Environment<'static>);
 
 impl Templates {
@@ -453,6 +477,44 @@ impl Templates {
             json!({"task_id": task.id, "project_id": task.project_id}),
         );
         self.0.render_str(template, Serde(variables))
+    }
+
+    fn render_step(
+        &self,
+        task: &Task,
+        step: &Step,
+        dir: PathBuf,
+        workflow: &Workflow,
+    ) -> anyhow::Result<Rendered> {
+        let properties = TaskProperties::parse(task.properties.as_ref(), workflow)?;
+        let prompt = self
+            .render(step.prompt(), task, &properties.variables)
+            .context("failed to render prompt")?;
+        let mut queues = BTreeSet::new();
+        for queue in step.queues() {
+            let name = self
+                .render(queue, task, &properties.variables)
+                .with_context(|| {
+                    format!("failed to render queue '{queue}' of step '{}'", step.name())
+                })?;
+            if name.trim().is_empty() {
+                return Err(anyhow!(
+                    "queue '{queue}' of step '{}' renders to a blank name",
+                    step.name()
+                ));
+            }
+            queues.insert(name);
+        }
+        Ok(Rendered {
+            request: Request {
+                prompt,
+                model: properties.model_for(step.name(), step.model()).clone(),
+                effort: properties.effort_for(step.name(), step.effort()),
+                dir,
+                worktree: properties.worktree,
+            },
+            queues,
+        })
     }
 }
 
@@ -536,6 +598,7 @@ mod tests {
             properties,
             created_at: DateTime::default(),
             updated_at: DateTime::default(),
+            next_process_at: DateTime::default(),
         };
         let properties = TaskProperties::parse(task.properties.as_ref(), &workflow).unwrap();
         Templates::new().render(template, &task, &properties.variables)
@@ -802,6 +865,130 @@ mod tests {
                 "{template}"
             );
         }
+    }
+
+    fn render_queues(
+        queues: &str,
+        properties: Option<Value>,
+        defaults: &str,
+    ) -> anyhow::Result<Vec<String>> {
+        let toml = format!(
+            "{defaults}\n[[steps]]\nname = \"run_tests\"\nprompt = \"Run\"\nqueues = {queues}\n"
+        );
+        let workflow = Workflow::from_toml_str(&toml).unwrap();
+        let task = Task {
+            id: 42,
+            project_id: 7,
+            name: None,
+            status: TaskStatus::Active,
+            target_step: Some("run_tests".to_owned()),
+            passed_steps: Vec::new(),
+            properties,
+            created_at: DateTime::default(),
+            updated_at: DateTime::default(),
+            next_process_at: DateTime::default(),
+        };
+        let step = workflow.step("run_tests").unwrap();
+        let rendered =
+            Templates::new().render_step(&task, step, PathBuf::from("/work"), &workflow)?;
+        Ok(rendered.queues.into_iter().collect())
+    }
+
+    #[test]
+    fn step_without_queues_renders_none() {
+        assert_eq!(render_queues("[]", None, "").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn renders_queues_with_task_properties_and_the_garage_object() {
+        let rendered = render_queues(
+            r#"["tests", "{{ git.worktree }}-code", "task-{{ garage.task_id }}"]"#,
+            Some(json!({"git": {"worktree": "w1"}})),
+            "",
+        );
+
+        assert_eq!(rendered.unwrap(), ["task-42", "tests", "w1-code"]);
+    }
+
+    #[test]
+    fn renders_queues_with_default_properties() {
+        let rendered = render_queues(r#"["{{ git_base_branch }}-x"]"#, Some(json!({})), DEFAULTS);
+
+        assert_eq!(rendered.unwrap(), ["origin/main-x"]);
+    }
+
+    #[test]
+    fn rendered_queues_are_sorted_and_duplicates_count_once() {
+        let rendered = render_queues(
+            r#"["b", "{{ name }}", "a", "b"]"#,
+            Some(json!({"name": "a"})),
+            "",
+        );
+
+        assert_eq!(rendered.unwrap(), ["a", "b"]);
+    }
+
+    #[test]
+    fn rendered_queue_names_are_kept_exactly() {
+        let rendered = render_queues(
+            r#"["{{ name }}", "Tests", "tests"]"#,
+            Some(json!({"name": " tests "})),
+            "",
+        );
+
+        assert_eq!(rendered.unwrap(), [" tests ", "Tests", "tests"]);
+    }
+
+    #[test]
+    fn missing_queue_variable_fails_naming_the_step_and_entry() {
+        let err = render_queues(r#"["tests", "{{ missing }}"]"#, Some(json!({})), "").unwrap_err();
+
+        let message = garage_common::format_error(err.as_ref());
+        assert!(
+            message.starts_with("failed to render queue '{{ missing }}' of step 'run_tests': "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn queue_rendering_to_a_blank_name_fails_naming_the_step_and_entry() {
+        for name in ["", "  "] {
+            let err =
+                render_queues(r#"["{{ name }}"]"#, Some(json!({ "name": name })), "").unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "queue '{{ name }}' of step 'run_tests' renders to a blank name",
+                "{name:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_failure_is_reported_before_queue_failure() {
+        let toml =
+            "[[steps]]\nname = \"run_tests\"\nprompt = \"{{ a }}\"\nqueues = [\"{{ b }}\"]\n";
+        let workflow = Workflow::from_toml_str(toml).unwrap();
+        let task = Task {
+            id: 1,
+            project_id: 1,
+            name: None,
+            status: TaskStatus::Active,
+            target_step: Some("run_tests".to_owned()),
+            passed_steps: Vec::new(),
+            properties: None,
+            created_at: DateTime::default(),
+            updated_at: DateTime::default(),
+            next_process_at: DateTime::default(),
+        };
+        let step = workflow.step("run_tests").unwrap();
+
+        let Err(err) = Templates::new().render_step(&task, step, PathBuf::from("/work"), &workflow)
+        else {
+            panic!("expected a render failure");
+        };
+
+        assert_eq!(err.to_string(), "failed to render prompt");
     }
 
     #[test]
