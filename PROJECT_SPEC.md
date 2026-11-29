@@ -118,7 +118,10 @@ The task properties can override the model and effort of the workflow steps:
 - `model` and `effort` top-level keys apply to every step of the task.
 - `model` and `effort` under a step name apply only to that step, e.g.
   `{"prd": {"model": "claude-fable-5-1"}}`. They take priority over the top-level keys.
-- An unknown model or effort makes the task `DRAFT`.
+- A `model` override is any non-blank string, including models Garage does not know (e.g.
+  `claude-opus-6-0`, `opus`). A blank or non-string `model` makes the task `DRAFT` with an error
+  naming the override key (`model` or `<step>.model`).
+- An unknown effort makes the task `DRAFT`.
 
 ##### Git worktree
 
@@ -160,7 +163,9 @@ discarded result or a result that cannot be saved does not end the run.
 For each step the server renders the step's prompt template via `minijinja` with the task properties
 as template variables (see Template for prompts) and passes the result to the executor. The executor
 runs Claude Code in non-interactive mode with `auto` permission mode in the project directory,
-using the step's model and effort (or the task overrides if present).
+using the step's model and effort (or the task overrides if present). The model is passed to Claude
+Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage, decides
+whether it exists. A step whose model Claude Code rejects fails like any other failed step.
 
 ##### CLI
 
@@ -226,8 +231,11 @@ Step properties:
 
 - `name` (required)
 - `prompt` (required)
-- `model` (opt, default `claude-opus-5-5`)
-- `effort` (opt, default `xhigh`)
+- `model` (opt, default `claude-opus-5-5`) - any non-blank string. Garage keeps no list of known
+  models, so new models can be used as soon as Claude Code supports them. A blank or non-string
+  model is a validation error.
+- `effort` (opt, default `xhigh`) - one of `low`, `medium`, `high`, `xhigh`, `max`. An unknown effort
+  is a validation error.
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
 
 ##### Template for prompts

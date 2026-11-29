@@ -60,7 +60,7 @@ impl StepSpec {
         Self {
             name: step.name().to_owned(),
             prompt: step.prompt().to_owned(),
-            model: step.model(),
+            model: step.model().clone(),
             effort: step.effort(),
         }
     }
@@ -165,7 +165,7 @@ impl Server {
             .context("failed to render prompt")?;
         Ok(Request {
             prompt,
-            model: properties.model_for(&step.name, step.model),
+            model: properties.model_for(&step.name, &step.model).clone(),
             effort: properties.effort_for(&step.name, step.effort),
             dir,
             worktree: properties.worktree,

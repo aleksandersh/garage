@@ -1,91 +1,85 @@
 use std::fmt;
 use std::str::FromStr;
 
-use crate::named_enum::{self, NamedEnum, ParseNamedEnumError};
+const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
-pub enum Model {
-    ClaudeOpus4_6,
-    ClaudeFable5_1,
-    #[default]
-    ClaudeOpus5_5,
-    ClaudeSonnet5_5,
-    ClaudeHaiku5_5,
-    ClaudeFable5_2,
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Model(String);
+
+impl Model {
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
 }
 
-impl NamedEnum for Model {
-    const ALL: &[Self] = &[
-        Self::ClaudeOpus4_6,
-        Self::ClaudeFable5_1,
-        Self::ClaudeOpus5_5,
-        Self::ClaudeSonnet5_5,
-        Self::ClaudeHaiku5_5,
-        Self::ClaudeFable5_2,
-    ];
-    const KIND: &str = "model";
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::ClaudeOpus4_6 => "claude-opus-4-6",
-            Self::ClaudeFable5_1 => "claude-fable-5-1",
-            Self::ClaudeOpus5_5 => "claude-opus-5-5",
-            Self::ClaudeSonnet5_5 => "claude-sonnet-5-5",
-            Self::ClaudeHaiku5_5 => "claude-haiku-5-5",
-            Self::ClaudeFable5_2 => "claude-fable-5-2",
-        }
+impl Default for Model {
+    fn default() -> Self {
+        Self(DEFAULT_MODEL.to_owned())
     }
 }
 
 impl fmt::Display for Model {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        f.write_str(&self.0)
     }
 }
 
 impl FromStr for Model {
-    type Err = ParseNamedEnumError<Self>;
+    type Err = ParseModelError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        named_enum::parse_named_enum(s)
+        if s.trim().is_empty() {
+            Err(ParseModelError::Blank)
+        } else {
+            Ok(Self(s.to_owned()))
+        }
     }
 }
 
-pub type ParseModelError = ParseNamedEnumError<Model>;
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ParseModelError {
+    #[error("model must contain a non-whitespace character")]
+    Blank,
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn model_round_trips_through_strings() {
-        for &model in Model::ALL {
-            assert_eq!(model.as_str().parse::<Model>(), Ok(model));
-            assert_eq!(model.to_string(), model.as_str());
-        }
-    }
-
-    #[test]
-    fn unknown_model_lists_allowed_values() {
-        let err = "gpt-4".parse::<Model>().unwrap_err();
-        assert_eq!(err, ParseModelError::new("gpt-4".to_owned()));
-        let message = err.to_string();
-        assert!(message.contains("'gpt-4'"), "{message}");
-        let all: Vec<&str> = Model::ALL.iter().map(|m| m.as_str()).collect();
-        assert!(message.ends_with(&all.join(", ")), "{message}");
-    }
-
-    #[test]
-    fn model_parsing_is_exact_and_case_sensitive() {
+    fn accepts_any_non_blank_string_unchanged() {
         for model in [
-            "CLAUDE-OPUS-4-6",
+            "claude-opus-5-5",
+            "claude-opus-6-0",
             "opus",
-            "sonnet",
-            "haiku",
-            " claude-opus-4-6",
+            "CLAUDE-OPUS-4-6",
+            "my-custom-model",
+            " claude-opus-4-6 ",
+            "gpt-4",
         ] {
-            assert!(model.parse::<Model>().is_err(), "{model}");
+            let parsed: Model = model.parse().unwrap();
+            assert_eq!(parsed.as_str(), model);
+            assert_eq!(parsed.to_string(), model);
         }
+    }
+
+    #[test]
+    fn rejects_blank_strings() {
+        for model in ["", " ", "   ", "\t\n"] {
+            assert_eq!(
+                model.parse::<Model>(),
+                Err(ParseModelError::Blank),
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blank_error_says_what_is_required() {
+        assert_eq!(
+            ParseModelError::Blank.to_string(),
+            "model must contain a non-whitespace character"
+        );
     }
 
     #[test]

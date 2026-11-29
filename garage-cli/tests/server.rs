@@ -148,8 +148,32 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         "undefined.toml",
         "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"undefined_step\"]\n",
     );
+    f.write(
+        "blank_model.toml",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\nmodel = \"   \"\n",
+    );
+    f.write(
+        "number_model.toml",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\nmodel = 4\n",
+    );
+    f.write(
+        "unknown_effort.toml",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\neffort = \"extreme\"\n",
+    );
     let unopened = f.path("unopened.db");
     let cases = [
+        (
+            "blank_model.toml",
+            "error: workflow file 'blank_model.toml' is invalid:\n  step #1 'code': model must contain a non-whitespace character\n",
+        ),
+        (
+            "number_model.toml",
+            "error: cannot parse workflow file 'number_model.toml'",
+        ),
+        (
+            "unknown_effort.toml",
+            "error: workflow file 'unknown_effort.toml' is invalid:\n  step #1 'code': invalid effort 'extreme': expected one of low, medium, high, xhigh, max\n",
+        ),
         (
             "missing.toml",
             "error: cannot read workflow file 'missing.toml': No such file or directory",
@@ -329,6 +353,106 @@ async fn passes_model_and_effort_of_step() {
 }
 
 #[tokio::test]
+async fn passes_any_model_of_step_to_claude_unchanged() {
+    let f = Fixture::new("").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"future\"\nprompt = \"Future\"\nmodel = \"claude-opus-6-0\"\n\n",
+        "[[steps]]\nname = \"alias\"\nprompt = \"Alias\"\nmodel = \"opus\"\n",
+        "dependencies = [\"future\"]\n\n",
+        "[[steps]]\nname = \"upper\"\nprompt = \"Upper\"\nmodel = \"CLAUDE-OPUS-4-6\"\n",
+        "dependencies = [\"alias\"]\n\n",
+        "[[steps]]\nname = \"plain\"\nprompt = \"Plain\"\ndependencies = [\"upper\"]\n",
+    ));
+    let task = f.task(Some("plain"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "plain").await;
+
+    server.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+            "-p --model opus --effort xhigh --permission-mode auto",
+            "-p --model CLAUDE-OPUS-4-6 --effort xhigh --permission-mode auto",
+            DEFAULT_ARGS,
+        ]
+    );
+    assert_eq!(f.prompts(), ["Future", "Alias", "Upper", "Plain"]);
+}
+
+#[tokio::test]
+async fn model_overrides_unknown_to_garage_are_passed_to_claude() {
+    let f = Fixture::new("").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\nmodel = \"claude-opus-4-6\"\n\n",
+        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\ndependencies = [\"prd\"]\n",
+    ));
+    let task_wide = f
+        .task(Some("code"), Some(json!({"model": "claude-opus-6-0"})))
+        .await;
+    let step_only = f
+        .task(
+            Some("code"),
+            Some(json!({"prd": {"model": "my-custom-model"}})),
+        )
+        .await;
+    let both = f
+        .task(
+            Some("code"),
+            Some(json!({"model": "claude-opus-6-0", "prd": {"model": "my-custom-model"}})),
+        )
+        .await;
+    let server = f.spawn_with_concurrency(1, 1, &[]);
+
+    for task in [&task_wide, &step_only, &both] {
+        let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
+        assert_eq!(finished.properties, task.properties);
+    }
+
+    server.stop().await;
+    assert_eq!(
+        f.runs(),
+        [
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+            "-p --model my-custom-model --effort xhigh --permission-mode auto",
+            DEFAULT_ARGS,
+            "-p --model my-custom-model --effort xhigh --permission-mode auto",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn model_rejected_by_claude_fails_the_step() {
+    let f = Fixture::new(r#"case "$*" in *"--model claude-opus-9-9 "*) exit 1;; esac"#).await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\nmodel = \"claude-opus-9-9\"\n\n",
+        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\ndependencies = [\"prd\"]\n",
+    ));
+    let task = f.task(Some("code"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let drafted = f.wait_for(task.id, TaskStatus::Draft, "code").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(
+        stderr.contains("task 1: step 'prd' finished: exit code 1"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now DRAFT: step 'prd' failed"),
+        "{stderr}"
+    );
+    assert_eq!(
+        f.runs(),
+        ["-p --model claude-opus-9-9 --effort xhigh --permission-mode auto"]
+    );
+    assert_eq!(drafted.passed_steps, Vec::<String>::new());
+}
+
+#[tokio::test]
 async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
@@ -399,8 +523,23 @@ async fn invalid_override_drafts_task_without_starting_claude() {
     let cases = [
         (
             "greeting",
-            json!({"user_name": "Alex", "model": "gpt-4"}),
-            "invalid override 'model': invalid model 'gpt-4': expected one of claude-opus-4-6, ",
+            json!({"user_name": "Alex", "model": ""}),
+            "invalid override 'model': model must contain a non-whitespace character",
+        ),
+        (
+            "greeting",
+            json!({"user_name": "Alex", "model": 5}),
+            "invalid override 'model': expected a string, got 5",
+        ),
+        (
+            "farewell",
+            json!({"farewell": {"model": " "}}),
+            "invalid override 'farewell.model': model must contain a non-whitespace character",
+        ),
+        (
+            "farewell",
+            json!({"effort": "extreme"}),
+            "invalid override 'effort': invalid effort 'extreme': expected one of low, ",
         ),
         (
             "farewell",
@@ -410,7 +549,7 @@ async fn invalid_override_drafts_task_without_starting_claude() {
         (
             "greeting",
             json!({"user_name": "Alex", "farewell": {"model": 5}}),
-            "invalid override 'farewell.model': invalid model '5': ",
+            "invalid override 'farewell.model': expected a string, got 5",
         ),
     ];
     let mut tasks = Vec::new();
@@ -1933,6 +2072,33 @@ async fn sigusr1_reloads_workflow_and_wakes_idle_server() {
         "{stderr}"
     );
     assert_eq!(f.prompts(), [FAREWELL, "Custom prompt"]);
+}
+
+#[tokio::test]
+async fn reload_accepts_models_unknown_to_garage() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let server = f.spawn_with_interval(60, &[]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    f.workflow("[[steps]]\nname = \"future\"\nprompt = \"Future\"\nmodel = \"claude-opus-6-0\"\n");
+    let task = f.task(Some("future"), None).await;
+    server.signal(libc::SIGUSR1);
+    f.wait_for(task.id, TaskStatus::Finished, "future").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(
+        stderr.contains("workflow 'garage_workflow.toml' loaded"),
+        "{stderr}"
+    );
+    assert_eq!(
+        f.runs(),
+        [
+            DEFAULT_ARGS,
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+        ]
+    );
 }
 
 #[tokio::test]

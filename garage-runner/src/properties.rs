@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::str::FromStr;
 
 use garage_common::{
     Effort, Model, ParseEffortError, ParseModelError, ParseWorktreeNameError, RESERVED_PROPERTY,
@@ -20,7 +19,7 @@ pub struct TaskProperties {
     steps: HashMap<String, Overrides>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct Overrides {
     model: Option<Model>,
     effort: Option<Effort>,
@@ -30,6 +29,8 @@ struct Overrides {
 pub enum PropertiesError {
     #[error("invalid override '{key}': {error}")]
     Model { key: String, error: ParseModelError },
+    #[error("invalid override '{key}': expected a string, got {value}")]
+    ModelNotString { key: String, value: String },
     #[error("invalid override '{key}': {error}")]
     Effort {
         key: String,
@@ -65,22 +66,22 @@ impl TaskProperties {
         })
     }
 
-    pub fn model_for(&self, step_name: &str, default: Model) -> Model {
+    pub fn model_for<'a>(&'a self, step_name: &str, default: &'a Model) -> &'a Model {
         self.step_overrides(step_name)
-            .model
-            .or(self.task.model)
+            .and_then(|overrides| overrides.model.as_ref())
+            .or(self.task.model.as_ref())
             .unwrap_or(default)
     }
 
     pub fn effort_for(&self, step_name: &str, default: Effort) -> Effort {
         self.step_overrides(step_name)
-            .effort
+            .and_then(|overrides| overrides.effort)
             .or(self.task.effort)
             .unwrap_or(default)
     }
 
-    fn step_overrides(&self, step_name: &str) -> Overrides {
-        self.steps.get(step_name).copied().unwrap_or_default()
+    fn step_overrides(&self, step_name: &str) -> Option<&Overrides> {
+        self.steps.get(step_name)
     }
 }
 
@@ -88,15 +89,11 @@ impl Overrides {
     fn take(properties: &mut Map<String, Value>, prefix: &str) -> Result<Self, PropertiesError> {
         let model = properties
             .remove(MODEL)
-            .map(|value| parse(value, ParseModelError::new))
-            .transpose()
-            .map_err(|error| PropertiesError::Model {
-                key: format!("{prefix}{MODEL}"),
-                error,
-            })?;
+            .map(|value| parse_model(value, &format!("{prefix}{MODEL}")))
+            .transpose()?;
         let effort = properties
             .remove(EFFORT)
-            .map(|value| parse(value, ParseEffortError::new))
+            .map(parse_effort)
             .transpose()
             .map_err(|error| PropertiesError::Effort {
                 key: format!("{prefix}{EFFORT}"),
@@ -106,10 +103,23 @@ impl Overrides {
     }
 }
 
-fn parse<T: FromStr>(value: Value, invalid: fn(String) -> T::Err) -> Result<T, T::Err> {
+fn parse_model(value: Value, key: &str) -> Result<Model, PropertiesError> {
+    match value {
+        Value::String(text) => text.parse().map_err(|error| PropertiesError::Model {
+            key: key.to_owned(),
+            error,
+        }),
+        other => Err(PropertiesError::ModelNotString {
+            key: key.to_owned(),
+            value: other.to_string(),
+        }),
+    }
+}
+
+fn parse_effort(value: Value) -> Result<Effort, ParseEffortError> {
     match value {
         Value::String(text) => text.parse(),
-        other => Err(invalid(other.to_string())),
+        other => Err(ParseEffortError::new(other.to_string())),
     }
 }
 
@@ -150,17 +160,21 @@ effort = "high"
         TaskProperties::parse(Some(properties), &workflow()).unwrap()
     }
 
-    fn settings(properties: &TaskProperties) -> Vec<(Model, Effort)> {
+    fn settings(properties: &TaskProperties) -> Vec<(String, Effort)> {
         workflow()
             .steps()
             .iter()
             .map(|step| {
                 (
-                    properties.model_for(step.name(), step.model()),
+                    properties.model_for(step.name(), step.model()).to_string(),
                     properties.effort_for(step.name(), step.effort()),
                 )
             })
             .collect()
+    }
+
+    fn setting(model: &str, effort: Effort) -> (String, Effort) {
+        (model.to_owned(), effort)
     }
 
     fn error(properties: &Value) -> PropertiesError {
@@ -180,8 +194,8 @@ effort = "high"
             assert_eq!(
                 settings(&parsed(&properties)),
                 [
-                    (Model::ClaudeOpus4_6, Effort::Xhigh),
-                    (Model::ClaudeOpus5_5, Effort::High),
+                    setting("claude-opus-4-6", Effort::Xhigh),
+                    setting("claude-opus-5-5", Effort::High),
                 ]
             );
         }
@@ -194,8 +208,8 @@ effort = "high"
         assert_eq!(
             settings(&properties),
             [
-                (Model::ClaudeFable5_1, Effort::Medium),
-                (Model::ClaudeFable5_1, Effort::Medium),
+                setting("claude-fable-5-1", Effort::Medium),
+                setting("claude-fable-5-1", Effort::Medium),
             ]
         );
     }
@@ -205,15 +219,15 @@ effort = "high"
         assert_eq!(
             settings(&parsed(&json!({"model": "claude-fable-5-1"}))),
             [
-                (Model::ClaudeFable5_1, Effort::Xhigh),
-                (Model::ClaudeFable5_1, Effort::High),
+                setting("claude-fable-5-1", Effort::Xhigh),
+                setting("claude-fable-5-1", Effort::High),
             ]
         );
         assert_eq!(
             settings(&parsed(&json!({"effort": "medium"}))),
             [
-                (Model::ClaudeOpus4_6, Effort::Medium),
-                (Model::ClaudeOpus5_5, Effort::Medium),
+                setting("claude-opus-4-6", Effort::Medium),
+                setting("claude-opus-5-5", Effort::Medium),
             ]
         );
     }
@@ -225,8 +239,8 @@ effort = "high"
         assert_eq!(
             settings(&properties),
             [
-                (Model::ClaudeFable5_1, Effort::Low),
-                (Model::ClaudeOpus5_5, Effort::High),
+                setting("claude-fable-5-1", Effort::Low),
+                setting("claude-opus-5-5", Effort::High),
             ]
         );
     }
@@ -243,8 +257,8 @@ effort = "high"
         assert_eq!(
             settings(&properties),
             [
-                (Model::ClaudeFable5_1, Effort::Max),
-                (Model::ClaudeSonnet5_5, Effort::Low),
+                setting("claude-fable-5-1", Effort::Max),
+                setting("claude-sonnet-5-5", Effort::Low),
             ]
         );
     }
@@ -259,7 +273,7 @@ effort = "high"
 
         assert_eq!(
             settings(&properties)[0],
-            (Model::ClaudeOpus4_6, Effort::Xhigh)
+            setting("claude-opus-4-6", Effort::Xhigh)
         );
     }
 
@@ -319,12 +333,70 @@ effort = "high"
     }
 
     #[test]
+    fn any_non_blank_model_override_is_kept_unchanged() {
+        for model in ["claude-opus-6-0", "opus", "CLAUDE-OPUS-4-6", " gpt-4 "] {
+            assert_eq!(
+                settings(&parsed(&json!({ "model": model }))),
+                [setting(model, Effort::Xhigh), setting(model, Effort::High)],
+                "{model:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn step_model_override_uses_any_model_only_for_its_step() {
+        assert_eq!(
+            settings(&parsed(&json!({"prd": {"model": "my-custom-model"}}))),
+            [
+                setting("my-custom-model", Effort::Xhigh),
+                setting("claude-opus-5-5", Effort::High),
+            ]
+        );
+        assert_eq!(
+            settings(&parsed(&json!({
+                "model": "claude-opus-6-0",
+                "prd": {"model": "my-custom-model"},
+            }))),
+            [
+                setting("my-custom-model", Effort::Xhigh),
+                setting("claude-opus-6-0", Effort::High),
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_model_overrides_fail_naming_the_key() {
+        for model in ["", " ", "\t\n"] {
+            assert_eq!(
+                error(&json!({ "model": model })),
+                PropertiesError::Model {
+                    key: "model".to_owned(),
+                    error: ParseModelError::Blank,
+                },
+                "{model:?}"
+            );
+            assert_eq!(
+                error(&json!({"prd": { "model": model }})),
+                PropertiesError::Model {
+                    key: "prd.model".to_owned(),
+                    error: ParseModelError::Blank,
+                },
+                "{model:?}"
+            );
+        }
+        assert_eq!(
+            error(&json!({"prd": {"model": " "}})).to_string(),
+            "invalid override 'prd.model': model must contain a non-whitespace character"
+        );
+    }
+
+    #[test]
     fn invalid_task_wide_overrides_fail() {
         assert_eq!(
-            error(&json!({"model": "gpt-4"})),
+            error(&json!({"model": ""})),
             PropertiesError::Model {
                 key: "model".to_owned(),
-                error: ParseModelError::new("gpt-4".to_owned()),
+                error: ParseModelError::Blank,
             }
         );
         assert_eq!(
@@ -339,10 +411,10 @@ effort = "high"
     #[test]
     fn invalid_step_overrides_fail_for_every_step() {
         assert_eq!(
-            error(&json!({"code": {"model": "CLAUDE-OPUS-4-6"}})),
+            error(&json!({"code": {"model": "  "}})),
             PropertiesError::Model {
                 key: "code.model".to_owned(),
-                error: ParseModelError::new("CLAUDE-OPUS-4-6".to_owned()),
+                error: ParseModelError::Blank,
             }
         );
         assert_eq!(
@@ -356,13 +428,13 @@ effort = "high"
 
     #[test]
     fn invalid_task_wide_override_fails_even_when_step_overrides_it() {
-        let err = error(&json!({"model": "gpt-4", "prd": {"model": "claude-fable-5-1"}}));
+        let err = error(&json!({"model": "", "prd": {"model": "claude-fable-5-1"}}));
 
         assert_eq!(
             err,
             PropertiesError::Model {
                 key: "model".to_owned(),
-                error: ParseModelError::new("gpt-4".to_owned()),
+                error: ParseModelError::Blank,
             }
         );
     }
@@ -370,22 +442,28 @@ effort = "high"
     #[test]
     fn non_string_overrides_fail_with_their_json() {
         let cases = [
-            (json!({"model": 5}), "5"),
-            (json!({"model": null}), "null"),
+            (json!({"model": 5}), "model", "5"),
+            (json!({"model": null}), "model", "null"),
             (
                 json!({"prd": {"model": ["claude-fable-5-1"]}}),
+                "prd.model",
                 "[\"claude-fable-5-1\"]",
             ),
         ];
 
-        for (properties, shown) in cases {
-            let err = error(&properties);
-
-            assert!(
-                matches!(&err, PropertiesError::Model { error, .. } if error.value == shown),
-                "{err:?}"
+        for (properties, key, shown) in cases {
+            assert_eq!(
+                error(&properties),
+                PropertiesError::ModelNotString {
+                    key: key.to_owned(),
+                    value: shown.to_owned(),
+                }
             );
         }
+        assert_eq!(
+            error(&json!({"model": 5})).to_string(),
+            "invalid override 'model': expected a string, got 5"
+        );
         assert!(matches!(
             error(&json!({"effort": {"prd": "low"}})),
             PropertiesError::Effort { error, .. } if error.value == "{\"prd\":\"low\"}"

@@ -315,7 +315,7 @@ mod tests {
     fn new_request_uses_defaults() {
         let dir = TempDir::new().unwrap();
         let request = Request::new("hi".to_owned(), dir.path().to_owned());
-        assert_eq!(request.model, Model::ClaudeOpus5_5);
+        assert_eq!(request.model.as_str(), "claude-opus-5-5");
         assert_eq!(request.effort, Effort::Xhigh);
         assert_eq!(request.dir, dir.path());
         assert_eq!(request.worktree, None);
@@ -378,7 +378,7 @@ mod tests {
         let defaults = stub.run(stub.request("hi")).await.unwrap();
         let explicit = stub
             .run(Request {
-                model: Model::ClaudeSonnet5_5,
+                model: "claude-sonnet-5-5".parse().unwrap(),
                 effort: Effort::Low,
                 ..stub.request("hi")
             })
@@ -393,6 +393,26 @@ mod tests {
             explicit.stdout,
             b"-p\n--model\nclaude-sonnet-5-5\n--effort\nlow\n--permission-mode\nauto\n"
         );
+    }
+
+    #[tokio::test]
+    async fn passes_any_model_to_claude_unchanged() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+
+        for model in ["claude-opus-6-0", "opus", "CLAUDE-OPUS-4-6", " my model "] {
+            let output = stub
+                .run(Request {
+                    model: model.parse().unwrap(),
+                    ..stub.request("hi")
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!("-p\n--model\n{model}\n--effort\nxhigh\n--permission-mode\nauto\n")
+            );
+        }
     }
 
     #[tokio::test]

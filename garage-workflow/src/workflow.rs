@@ -32,8 +32,8 @@ impl Step {
         &self.prompt
     }
 
-    pub fn model(&self) -> Model {
-        self.model
+    pub fn model(&self) -> &Model {
+        &self.model
     }
 
     pub fn effort(&self) -> Effort {
@@ -91,7 +91,7 @@ pub enum Violation {
     #[error("{step}: prompt has invalid template syntax: {message}")]
     InvalidTemplate { step: StepRef, message: String },
     #[error("{step}: {error}")]
-    UnknownModel {
+    InvalidModel {
         step: StepRef,
         error: ParseModelError,
     },
@@ -212,7 +212,7 @@ fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
             });
         }
         let model = parse_or_default(entry.model.as_deref()).unwrap_or_else(|error| {
-            violations.push(Violation::UnknownModel {
+            violations.push(Violation::InvalidModel {
                 step: step.clone(),
                 error,
             });
@@ -464,6 +464,14 @@ dependencies = ["write_prd", "setup_environment"]
             .collect()
     }
 
+    fn model(name: &str) -> Model {
+        name.parse().unwrap()
+    }
+
+    fn with_model(model: &str) -> String {
+        format!("[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"{model}\"\n")
+    }
+
     fn at(position: usize, name: &str) -> StepRef {
         StepRef {
             position,
@@ -482,13 +490,15 @@ dependencies = ["write_prd", "setup_environment"]
             greeting.prompt(),
             "My name is {{ user_name }}. What is yours?"
         );
-        assert_eq!(greeting.model(), Model::ClaudeOpus4_6);
+        assert_eq!(greeting.model(), &model("claude-opus-4-6"));
         assert_eq!(greeting.effort(), Effort::Xhigh);
         assert_eq!(greeting.dependencies(), [] as [String; 0]);
 
         let farewell = &workflow.steps()[1];
         assert_eq!(farewell.name(), "farewell");
         assert_eq!(farewell.prompt(), "OK, bye!");
+        assert_eq!(farewell.model(), &model("claude-opus-5-5"));
+        assert_eq!(farewell.effort(), Effort::Xhigh);
     }
 
     #[test]
@@ -610,21 +620,33 @@ dependencies = ["write_prd", "setup_environment"]
             "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
         );
 
-        assert_eq!(workflow.steps()[0].model(), Model::ClaudeSonnet5_5);
+        assert_eq!(workflow.steps()[0].model(), &model("claude-sonnet-5-5"));
         assert_eq!(workflow.steps()[0].effort(), Effort::Low);
     }
 
     #[test]
-    fn accepts_every_known_model_and_effort() {
-        for &model in Model::ALL {
-            for &effort in Effort::ALL {
-                let workflow = parse(&format!(
-                    "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"{model}\"\neffort = \"{effort}\"\n"
-                ));
+    fn accepts_every_known_effort() {
+        for &effort in Effort::ALL {
+            let workflow = parse(&format!(
+                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\neffort = \"{effort}\"\n"
+            ));
 
-                assert_eq!(workflow.steps()[0].model(), model);
-                assert_eq!(workflow.steps()[0].effort(), effort);
-            }
+            assert_eq!(workflow.steps()[0].effort(), effort);
+        }
+    }
+
+    #[test]
+    fn accepts_any_non_blank_model_unchanged() {
+        for name in [
+            "claude-opus-6-0",
+            "opus",
+            "CLAUDE-OPUS-4-6",
+            "my-custom-model",
+            " claude-opus-5-5 ",
+        ] {
+            let workflow = parse(&with_model(name));
+
+            assert_eq!(workflow.steps()[0].model().as_str(), name);
         }
     }
 
@@ -682,25 +704,33 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     #[test]
-    fn rejects_unknown_models() {
-        for model in ["gpt-4", "opus", "CLAUDE-OPUS-4-6"] {
-            let violations = violations(&format!(
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"{model}\"\n"
-            ));
+    fn rejects_blank_models() {
+        for name in ["", "   ", "\\t"] {
+            let violations = violations(&with_model(name));
 
             assert_eq!(
                 violations,
-                [Violation::UnknownModel {
+                [Violation::InvalidModel {
                     step: at(1, "a"),
-                    error: ParseModelError::new(model.to_owned()),
-                }]
+                    error: ParseModelError::Blank,
+                }],
+                "{name:?}"
             );
-            let message = violations[0].to_string();
-            assert!(message.contains("step #1 'a'"), "{message}");
-            assert!(message.contains(model), "{message}");
-            for &known in Model::ALL {
-                assert!(message.contains(known.as_str()), "{message}");
-            }
+            assert_eq!(
+                violations[0].to_string(),
+                "step #1 'a': model must contain a non-whitespace character"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_models() {
+        for value in ["4", "true", "[\"opus\"]"] {
+            let message = parse_error(&format!(
+                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = {value}\n"
+            ));
+
+            assert!(message.contains("invalid type"), "{value}: {message}");
         }
     }
 
@@ -718,10 +748,11 @@ dependencies = ["write_prd", "setup_environment"]
                     error: ParseEffortError::new(effort.to_owned()),
                 }]
             );
-            assert!(
-                violations[0]
-                    .to_string()
-                    .contains("low, medium, high, xhigh, max")
+            assert_eq!(
+                violations[0].to_string(),
+                format!(
+                    "step #1 'a': invalid effort '{effort}': expected one of low, medium, high, xhigh, max"
+                )
             );
         }
     }
