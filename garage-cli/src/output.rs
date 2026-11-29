@@ -31,7 +31,7 @@ pub struct TaskJson<'a> {
     status: &'static str,
     target_step: Option<&'a str>,
     passed_steps: &'a [String],
-    metadata: Option<&'a Value>,
+    properties: Option<&'a Value>,
     created_at: i64,
     updated_at: i64,
 }
@@ -45,7 +45,7 @@ impl<'a> From<&'a Task> for TaskJson<'a> {
             status: task.status.as_str(),
             target_step: task.target_step.as_deref(),
             passed_steps: &task.passed_steps,
-            metadata: task.metadata.as_ref(),
+            properties: task.properties.as_ref(),
             created_at: task.created_at.timestamp(),
             updated_at: task.updated_at.timestamp(),
         }
@@ -98,7 +98,7 @@ mod tests {
     }
 
     #[test]
-    fn task_keys_are_ordered_and_metadata_is_embedded() {
+    fn task_keys_are_ordered_and_properties_are_embedded() {
         let task = Task {
             id: 3,
             project_id: 2,
@@ -106,7 +106,7 @@ mod tests {
             status: TaskStatus::Active,
             target_step: Some("write_code".to_owned()),
             passed_steps: vec!["create_worktree".to_owned(), "checkout_branch".to_owned()],
-            metadata: Some(json!({"git_branch": "feature-1"})),
+            properties: Some(json!({"git_branch": "feature-1"})),
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
             updated_at: DateTime::from_timestamp(1_700_000_060, 0).unwrap(),
         };
@@ -116,7 +116,7 @@ mod tests {
             concat!(
                 r#"{"id":3,"project_id":2,"name":"Code review","status":"ACTIVE","target_step":"write_code","#,
                 r#""passed_steps":["create_worktree","checkout_branch"],"#,
-                r#""metadata":{"git_branch":"feature-1"},"created_at":1700000000,"updated_at":1700000060}"#
+                r#""properties":{"git_branch":"feature-1"},"created_at":1700000000,"updated_at":1700000060}"#
             )
         );
     }
@@ -130,7 +130,7 @@ mod tests {
             status: TaskStatus::Draft,
             target_step: None,
             passed_steps: Vec::new(),
-            metadata: None,
+            properties: None,
             created_at: DateTime::from_timestamp(0, 0).unwrap(),
             updated_at: DateTime::from_timestamp(0, 0).unwrap(),
         };
@@ -139,7 +139,7 @@ mod tests {
             serde_json::to_string(&TaskJson::from(&task)).unwrap(),
             concat!(
                 r#"{"id":1,"project_id":1,"name":null,"status":"DRAFT","target_step":null,"passed_steps":[],"#,
-                r#""metadata":null,"created_at":0,"updated_at":0}"#
+                r#""properties":null,"created_at":0,"updated_at":0}"#
             )
         );
     }

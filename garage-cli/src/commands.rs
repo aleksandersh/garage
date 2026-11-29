@@ -4,7 +4,9 @@ use std::str::FromStr;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Subcommand};
-use garage_common::{NamedEnum, NewTask, TaskFilter, TaskProperty, TaskStatus, TaskUpdate};
+use garage_common::{
+    NamedEnum, NewTask, PropertyKey, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
+};
 use serde_json::Value;
 
 #[derive(Debug, Subcommand)]
@@ -31,8 +33,8 @@ pub enum TaskCommand {
     Add(AddTaskArgs),
     #[command(about = "Update the given fields of a task")]
     Update(UpdateTaskArgs),
-    #[command(about = "Set one top-level property of the task metadata, keeping the others")]
-    AddProperty(AddTaskPropertyArgs),
+    #[command(about = "Set one task property, keeping the others")]
+    SetProperty(SetTaskPropertyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -53,8 +55,8 @@ pub struct AddTaskArgs {
     pub target_step: Option<String>,
     #[arg(long, value_parser = status_parser(), default_value_t, help = "Current status of the task")]
     pub status: TaskStatus,
-    #[arg(long, value_parser = Value::from_str, help = "Task metadata as JSON")]
-    pub metadata: Option<Value>,
+    #[arg(long, value_parser = Value::from_str, help = "Task properties as JSON")]
+    pub properties: Option<Value>,
 }
 
 #[derive(Debug, Args)]
@@ -75,8 +77,12 @@ pub struct UpdateTaskArgs {
     pub passed_steps: Option<StepNames>,
     #[arg(long, value_parser = status_parser(), help = "New status of the task")]
     pub status: Option<TaskStatus>,
-    #[arg(long, value_parser = Value::from_str, help = "New task metadata as JSON, replaces the old one")]
-    pub metadata: Option<Value>,
+    #[arg(
+        long,
+        value_parser = Value::from_str,
+        help = "New task properties as JSON, replaces the old ones"
+    )]
+    pub properties: Option<Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -91,11 +97,15 @@ impl FromStr for StepNames {
 }
 
 #[derive(Debug, Args)]
-pub struct AddTaskPropertyArgs {
+pub struct SetTaskPropertyArgs {
     #[arg(long, help = "ID of the task to update")]
     pub id: i64,
-    #[arg(long, help = "Top-level key of the metadata property")]
-    pub key: String,
+    #[arg(
+        long,
+        value_parser = PropertyKey::from_str,
+        help = "Key of the property, dots separate nested object keys, e.g. specs.proposal_path"
+    )]
+    pub key: PropertyKey,
     #[arg(help = "Value of the property, stored as a string")]
     pub value: String,
 }
@@ -132,7 +142,7 @@ impl From<AddTaskArgs> for NewTask {
             name: args.name,
             target_step: args.target_step,
             status: Some(args.status),
-            metadata: args.metadata,
+            properties: args.properties,
         }
     }
 }
@@ -146,13 +156,13 @@ impl From<UpdateTaskArgs> for TaskUpdate {
             target_step: args.target_step,
             passed_steps: args.passed_steps.map(|s| s.0),
             status: args.status,
-            metadata: args.metadata,
+            properties: args.properties,
         }
     }
 }
 
-impl From<AddTaskPropertyArgs> for TaskProperty {
-    fn from(args: AddTaskPropertyArgs) -> Self {
+impl From<SetTaskPropertyArgs> for TaskProperty {
+    fn from(args: SetTaskPropertyArgs) -> Self {
         Self {
             task_id: args.id,
             key: args.key,

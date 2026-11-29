@@ -138,7 +138,7 @@ async fn execute(storage: &Storage, command: StorageCommand) -> anyhow::Result<(
             let task = storage.update_task(update).await?;
             output::print_json(&TaskJson::from(&task))
         }
-        StorageCommand::Tasks(TaskCommand::AddProperty(args)) => {
+        StorageCommand::Tasks(TaskCommand::SetProperty(args)) => {
             let property: garage_common::TaskProperty = args.into();
             let task = storage.set_task_property(property).await?;
             output::print_json(&TaskJson::from(&task))

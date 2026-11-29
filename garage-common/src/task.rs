@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use crate::named_enum::{self, NamedEnum, ParseNamedEnumError};
+use crate::property_key::PropertyKey;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TaskStatus {
@@ -53,7 +54,7 @@ pub struct Task {
     pub status: TaskStatus,
     pub target_step: Option<String>,
     pub passed_steps: Vec<String>,
-    pub metadata: Option<Value>,
+    pub properties: Option<Value>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }
@@ -64,7 +65,7 @@ pub struct NewTask {
     pub name: Option<String>,
     pub target_step: Option<String>,
     pub status: Option<TaskStatus>,
-    pub metadata: Option<Value>,
+    pub properties: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -75,7 +76,7 @@ pub struct TaskUpdate {
     pub target_step: Option<String>,
     pub passed_steps: Option<Vec<String>>,
     pub status: Option<TaskStatus>,
-    pub metadata: Option<Value>,
+    pub properties: Option<Value>,
 }
 
 impl TaskUpdate {
@@ -85,14 +86,14 @@ impl TaskUpdate {
             && self.target_step.is_none()
             && self.passed_steps.is_none()
             && self.status.is_none()
-            && self.metadata.is_none()
+            && self.properties.is_none()
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskProperty {
     pub task_id: i64,
-    pub key: String,
+    pub key: PropertyKey,
     pub value: Value,
 }
 

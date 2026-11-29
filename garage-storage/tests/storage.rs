@@ -64,7 +64,7 @@ fn update(id: i64) -> TaskUpdate {
 fn property(task_id: i64, key: &str, value: Value) -> TaskProperty {
     TaskProperty {
         task_id,
-        key: key.to_owned(),
+        key: key.parse().unwrap(),
         value,
     }
 }
@@ -118,7 +118,7 @@ async fn connect_to_missing_directory_reports_url() {
 async fn connect_sets_schema_version() {
     let f = fixture().await;
     let version = f.storage.schema_version().await.unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
 }
 
 #[tokio::test]
@@ -294,7 +294,7 @@ async fn connect_renames_step_to_target_step_and_adds_passed_steps() {
     let old = task(&storage, 1).await;
     assert_eq!(old.target_step.as_deref(), Some("write_code"));
     assert!(old.passed_steps.is_empty(), "{:?}", old.passed_steps);
-    assert_eq!(old.metadata, Some(json!({"k": 1})));
+    assert_eq!(old.properties, Some(json!({"k": 1})));
     let updated = storage
         .update_task(TaskUpdate {
             passed_steps: Some(vec!["create_worktree".to_owned()]),
@@ -305,6 +305,76 @@ async fn connect_renames_step_to_target_step_and_adds_passed_steps() {
     assert_eq!(updated.passed_steps, ["create_worktree"]);
     assert_eq!(updated.target_step.as_deref(), Some("write_code"));
     assert_eq!(task(&storage, 1).await, updated);
+}
+
+#[tokio::test]
+async fn connect_renames_metadata_to_properties_keeping_values() {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("old.db").display()),
+        ..StorageConfig::default()
+    };
+    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+        .await
+        .unwrap();
+    for statement in [
+        "CREATE TABLE projects (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT,
+            directory TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        )",
+        "CREATE TABLE tasks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            project_id INTEGER NOT NULL REFERENCES projects(id),
+            name TEXT,
+            status TEXT NOT NULL,
+            target_step TEXT,
+            passed_steps JSONB,
+            metadata JSONB,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+        )",
+        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
+        "INSERT INTO tasks (project_id, status, passed_steps, metadata, created_at, updated_at)
+         VALUES (1, 'ACTIVE', jsonb('[]'), jsonb('{\"a\": 1}'), 1700000000, 1700000000)",
+        "INSERT INTO tasks (project_id, status, passed_steps, metadata, created_at, updated_at)
+         VALUES (1, 'DRAFT', jsonb('[]'), jsonb('{\"garage\": {\"task_id\": 99}, \"specs.path\": \"old\"}'), 1700000000, 1700000000)",
+        "INSERT INTO tasks (project_id, status, passed_steps, created_at, updated_at)
+         VALUES (1, 'DRAFT', jsonb('[]'), 1700000000, 1700000000)",
+        "PRAGMA user_version = 2",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    pool.close().await;
+
+    let storage = Storage::connect(&config).await.unwrap();
+    storage.close().await;
+    let storage = Storage::connect(&config).await.unwrap();
+
+    assert_eq!(storage.schema_version().await.unwrap(), 3);
+    let tasks = all_tasks(&storage).await;
+    assert_eq!(ids(&tasks), [1, 2, 3]);
+    assert_eq!(tasks[0].properties, Some(json!({"a": 1})));
+    assert_eq!(
+        tasks[1].properties,
+        Some(json!({"garage": {"task_id": 99}, "specs.path": "old"}))
+    );
+    assert_eq!(tasks[2].properties, None);
+    let pool = SqlitePool::connect(&config.url).await.unwrap();
+    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    assert!(
+        columns.iter().any(|column| column == "properties"),
+        "{columns:?}"
+    );
+    assert!(
+        !columns.iter().any(|column| column == "metadata"),
+        "{columns:?}"
+    );
 }
 
 #[tokio::test]
@@ -455,7 +525,7 @@ async fn create_task_with_defaults() {
         "{:?}",
         created.passed_steps
     );
-    assert_eq!(created.metadata, None);
+    assert_eq!(created.properties, None);
     assert_eq!(created.created_at, created.updated_at);
     assert_recent(created.created_at);
     assert_eq!(task(&f.storage, 1).await, created);
@@ -476,7 +546,7 @@ async fn create_task_with_all_fields() {
             name: Some("Write docs".to_owned()),
             target_step: Some("review".to_owned()),
             status: Some(TaskStatus::Active),
-            metadata: Some(json!({"k": 1})),
+            properties: Some(json!({"k": 1})),
         })
         .await
         .unwrap();
@@ -486,18 +556,18 @@ async fn create_task_with_all_fields() {
     assert_eq!(stored.name.as_deref(), Some("Write docs"));
     assert_eq!(stored.status, TaskStatus::Active);
     assert_eq!(stored.target_step.as_deref(), Some("review"));
-    assert_eq!(stored.metadata, Some(json!({"k": 1})));
+    assert_eq!(stored.properties, Some(json!({"k": 1})));
 }
 
 #[tokio::test]
-async fn metadata_round_trips() {
+async fn properties_round_trip() {
     let f = fixture().await;
     f.storage
         .create_project(project("/work/test"))
         .await
         .unwrap();
 
-    for metadata in [
+    for properties in [
         json!({}),
         json!({"k": 1}),
         json!(123),
@@ -509,12 +579,15 @@ async fn metadata_round_trips() {
         let created = f
             .storage
             .create_task(NewTask {
-                metadata: Some(metadata.clone()),
+                properties: Some(properties.clone()),
                 ..new_task(1)
             })
             .await
             .unwrap();
-        assert_eq!(task(&f.storage, created.id).await.metadata, Some(metadata));
+        assert_eq!(
+            task(&f.storage, created.id).await.properties,
+            Some(properties)
+        );
     }
 }
 
@@ -688,7 +761,7 @@ async fn get_task_missing_returns_not_found() {
     assert!(matches!(err, StorageError::TaskNotFound(99)), "{err:?}");
 }
 
-async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
+async fn one_task(properties: Option<Value>) -> (Fixture, Task) {
     let f = fixture().await;
     f.storage
         .create_project(project("/work/test"))
@@ -703,7 +776,7 @@ async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
         .create_task(NewTask {
             name: Some("A".to_owned()),
             target_step: Some("s1".to_owned()),
-            metadata,
+            properties,
             ..new_task(1)
         })
         .await
@@ -729,27 +802,27 @@ async fn update_changes_only_provided_fields() {
     assert_eq!(updated.name.as_deref(), Some("A"));
     assert_eq!(updated.project_id, before.project_id);
     assert_eq!(updated.status, before.status);
-    assert_eq!(updated.metadata, before.metadata);
+    assert_eq!(updated.properties, before.properties);
     assert!(updated.updated_at >= before.updated_at);
     assert_eq!(updated.created_at, before.created_at);
     assert_eq!(task(&f.storage, 1).await, updated);
 }
 
 #[tokio::test]
-async fn update_replaces_metadata() {
+async fn update_replaces_properties() {
     let (f, _) = one_task(Some(json!({"a": 1}))).await;
 
     let updated = f
         .storage
         .update_task(TaskUpdate {
-            metadata: Some(json!({"b": 2})),
+            properties: Some(json!({"b": 2})),
             ..update(1)
         })
         .await
         .unwrap();
 
-    assert_eq!(updated.metadata, Some(json!({"b": 2})));
-    assert_eq!(task(&f.storage, 1).await.metadata, Some(json!({"b": 2})));
+    assert_eq!(updated.properties, Some(json!({"b": 2})));
+    assert_eq!(task(&f.storage, 1).await.properties, Some(json!({"b": 2})));
 }
 
 #[tokio::test]
@@ -827,12 +900,12 @@ fn invalid_status_error_includes_task_id() {
 }
 
 #[test]
-fn invalid_metadata_error_includes_task_id() {
+fn invalid_properties_error_includes_task_id() {
     let source = serde_json::from_str::<Value>("not-json").unwrap_err();
-    let err = StorageError::InvalidMetadata { id: 7, source };
+    let err = StorageError::InvalidProperties { id: 7, source };
     let message = err.to_string();
     assert!(message.contains("task 7"), "{message}");
-    assert!(message.contains("metadata"), "{message}");
+    assert!(message.contains("properties"), "{message}");
 }
 
 #[tokio::test]
@@ -1031,7 +1104,7 @@ async fn save_step_result_only_writes_status_and_passed_steps() {
     assert_eq!(saved.passed_steps, ["s1"]);
     assert_eq!(saved.name.as_deref(), Some("original-name"));
     assert_eq!(saved.target_step.as_deref(), Some("original-target"));
-    assert_eq!(saved.metadata, Some(json!({"branch": "main"})));
+    assert_eq!(saved.properties, Some(json!({"branch": "main"})));
     assert_eq!(saved.project_id, created.project_id);
 }
 
@@ -1142,7 +1215,7 @@ async fn set_property_keeps_other_keys() {
         .unwrap();
 
     assert_eq!(
-        updated.metadata,
+        updated.properties,
         Some(json!({"branch": "main", "prd_path": "/path/to/prd.md"}))
     );
     assert_eq!(updated.name, before.name);
@@ -1168,16 +1241,16 @@ async fn set_property_overwrites_existing_key() {
         .unwrap();
 
     assert_eq!(
-        updated.metadata,
+        updated.properties,
         Some(json!({"prd_path": "/new.md", "nested": {"b": 2}}))
     );
     assert_eq!(task(&f.storage, 1).await, updated);
 }
 
 #[tokio::test]
-async fn set_property_creates_missing_metadata() {
-    for metadata in [None, Some(Value::Null)] {
-        let (f, _) = one_task(metadata.clone()).await;
+async fn set_property_creates_missing_properties() {
+    for properties in [None, Some(Value::Null)] {
+        let (f, _) = one_task(properties.clone()).await;
 
         let updated = f
             .storage
@@ -1186,18 +1259,18 @@ async fn set_property_creates_missing_metadata() {
             .unwrap();
 
         assert_eq!(
-            updated.metadata,
+            updated.properties,
             Some(json!({"prd_path": "/path/to/prd.md"})),
-            "{metadata:?}"
+            "{properties:?}"
         );
         assert_eq!(task(&f.storage, 1).await, updated);
     }
 }
 
 #[tokio::test]
-async fn set_property_takes_key_literally() {
+async fn set_property_takes_characters_other_than_dots_literally() {
     let (f, _) = one_task(Some(json!({"a": {"b": 1}}))).await;
-    let keys = ["a.b", "a[0]", r#"say "hi""#, r"back\slash", "$", "é", ""];
+    let keys = ["a[0]", r#"say "hi""#, r"back\slash", "$", "é", " "];
 
     for key in keys {
         f.storage
@@ -1210,7 +1283,255 @@ async fn set_property_takes_key_literally() {
     for key in keys {
         expected[key] = json!(key);
     }
-    assert_eq!(task(&f.storage, 1).await.metadata, Some(expected));
+    assert_eq!(task(&f.storage, 1).await.properties, Some(expected));
+}
+
+#[tokio::test]
+async fn set_property_with_dotted_key_sets_nested_value_keeping_siblings() {
+    let (f, before) = one_task(Some(json!({"specs": {"author": "me"}, "x": 1}))).await;
+
+    let updated = f
+        .storage
+        .set_task_property(property(
+            1,
+            "specs.proposal_path",
+            json!("./proposals/1.md"),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        updated.properties,
+        Some(json!({"specs": {"author": "me", "proposal_path": "./proposals/1.md"}, "x": 1}))
+    );
+    assert_eq!(updated.name, before.name);
+    assert_eq!(updated.target_step, before.target_step);
+    assert_eq!(updated.status, before.status);
+    assert_eq!(updated.created_at, before.created_at);
+    assert!(updated.updated_at >= before.updated_at);
+    assert_eq!(task(&f.storage, 1).await, updated);
+}
+
+#[tokio::test]
+async fn set_property_creates_missing_objects_on_the_path() {
+    let cases = [
+        (
+            Some(json!({"x": 1})),
+            json!({"x": 1, "a": {"b": {"c": "v"}}}),
+        ),
+        (
+            Some(json!({"a": {"y": 2}})),
+            json!({"a": {"y": 2, "b": {"c": "v"}}}),
+        ),
+        (None, json!({"a": {"b": {"c": "v"}}})),
+        (Some(Value::Null), json!({"a": {"b": {"c": "v"}}})),
+    ];
+
+    for (properties, expected) in cases {
+        let (f, _) = one_task(properties.clone()).await;
+
+        let updated = f
+            .storage
+            .set_task_property(property(1, "a.b.c", json!("v")))
+            .await
+            .unwrap();
+
+        assert_eq!(updated.properties, Some(expected), "{properties:?}");
+        assert_eq!(task(&f.storage, 1).await, updated);
+    }
+}
+
+#[tokio::test]
+async fn set_property_replaces_existing_nested_value_of_any_type() {
+    for existing in [json!("old"), json!({"deep": 1}), json!([1]), Value::Null] {
+        let (f, _) = one_task(Some(json!({"specs": {"path": existing, "keep": true}}))).await;
+
+        let updated = f
+            .storage
+            .set_task_property(property(1, "specs.path", json!("new")))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            updated.properties,
+            Some(json!({"specs": {"path": "new", "keep": true}})),
+            "{existing}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn set_property_through_a_non_object_fails_and_keeps_task() {
+    let cases = [
+        (json!({"specs": "x"}), "specs.proposal_path", "specs"),
+        (json!({"specs": [1]}), "specs.proposal_path", "specs"),
+        (json!({"specs": null}), "specs.proposal_path", "specs"),
+        (json!({"a": {"b": 5}}), "a.b.c", "a.b"),
+        (json!({"a": {"b": "x"}}), "a.b.c.d", "a.b"),
+    ];
+
+    for (properties, key, blocked) in cases {
+        let (f, before) = one_task(Some(properties.clone())).await;
+
+        let err = f
+            .storage
+            .set_task_property(property(1, key, json!("v")))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, StorageError::PropertyNotObject { id: 1, key } if key == blocked),
+            "{properties} {key}: {err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("property '{blocked}' of task 1 is not a JSON object")
+        );
+        assert_eq!(task(&f.storage, 1).await, before);
+    }
+}
+
+#[tokio::test]
+async fn set_property_with_reserved_key_fails_and_keeps_task() {
+    for key in ["garage", "garage.key", "garage.task_id"] {
+        let (f, before) = one_task(Some(json!({"a": 1}))).await;
+
+        let err = f
+            .storage
+            .set_task_property(property(1, key, json!("v")))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, StorageError::ReservedProperty),
+            "{key}: {err:?}"
+        );
+        assert_eq!(err.to_string(), "property 'garage' is reserved for Garage");
+        assert_eq!(task(&f.storage, 1).await, before);
+    }
+}
+
+async fn store_legacy_properties(f: &Fixture, id: i64, properties: &Value) {
+    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
+    sqlx::query("UPDATE tasks SET properties = jsonb(?1) WHERE id = ?2")
+        .bind(properties.to_string())
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn set_property_keeps_legacy_garage_and_dotted_keys() {
+    let (f, _) = one_task(None).await;
+    store_legacy_properties(&f, 1, &json!({"garage": {"task_id": 99}})).await;
+
+    let updated = f
+        .storage
+        .set_task_property(property(1, "a", json!("v")))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        updated.properties,
+        Some(json!({"garage": {"task_id": 99}, "a": "v"}))
+    );
+
+    store_legacy_properties(&f, 1, &json!({"specs.proposal_path": "old"})).await;
+
+    let updated = f
+        .storage
+        .set_task_property(property(1, "specs.proposal_path", json!("new")))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        updated.properties,
+        Some(json!({"specs.proposal_path": "old", "specs": {"proposal_path": "new"}}))
+    );
+}
+
+#[tokio::test]
+async fn create_task_with_reserved_property_fails_without_creating_it() {
+    let f = fixture().await;
+    f.storage
+        .create_project(project("/work/test"))
+        .await
+        .unwrap();
+
+    for properties in [
+        json!({"garage": {"task_id": 5}}),
+        json!({"a": 1, "garage": 1}),
+    ] {
+        let err = f
+            .storage
+            .create_task(NewTask {
+                properties: Some(properties.clone()),
+                ..new_task(1)
+            })
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(err, StorageError::ReservedProperty),
+            "{properties}: {err:?}"
+        );
+    }
+    let tasks = all_tasks(&f.storage).await;
+    assert!(tasks.is_empty(), "{tasks:?}");
+}
+
+#[tokio::test]
+async fn update_task_with_reserved_property_fails_and_keeps_task() {
+    let (f, before) = one_task(Some(json!({"a": 1}))).await;
+
+    let err = f
+        .storage
+        .update_task(TaskUpdate {
+            properties: Some(json!({"garage": 1})),
+            name: Some("renamed".to_owned()),
+            ..update(1)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, StorageError::ReservedProperty), "{err:?}");
+    assert_eq!(task(&f.storage, 1).await, before);
+}
+
+#[tokio::test]
+async fn nested_garage_keys_and_git_are_ordinary_properties() {
+    let (f, _) = one_task(None).await;
+
+    let created = f
+        .storage
+        .create_task(NewTask {
+            properties: Some(json!({"a": {"garage": 1}})),
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            properties: Some(json!({"git": {"branch": "x"}})),
+            ..update(1)
+        })
+        .await
+        .unwrap();
+    let nested = f
+        .storage
+        .set_task_property(property(1, "git.garage", json!("y")))
+        .await
+        .unwrap();
+
+    assert_eq!(created.properties, Some(json!({"a": {"garage": 1}})));
+    assert_eq!(updated.properties, Some(json!({"git": {"branch": "x"}})));
+    assert_eq!(
+        nested.properties,
+        Some(json!({"git": {"branch": "x", "garage": "y"}}))
+    );
 }
 
 #[tokio::test]
@@ -1228,9 +1549,9 @@ async fn set_property_on_missing_task_fails_with_not_found() {
 }
 
 #[tokio::test]
-async fn set_property_on_non_object_metadata_fails_and_keeps_task() {
-    for metadata in [json!([1, 2]), json!("text"), json!(42), json!(true)] {
-        let (f, before) = one_task(Some(metadata.clone())).await;
+async fn set_property_on_non_object_properties_fails_and_keeps_task() {
+    for properties in [json!([1, 2]), json!("text"), json!(42), json!(true)] {
+        let (f, before) = one_task(Some(properties.clone())).await;
 
         let err = f
             .storage
@@ -1239,8 +1560,8 @@ async fn set_property_on_non_object_metadata_fails_and_keeps_task() {
             .unwrap_err();
 
         assert!(
-            matches!(err, StorageError::MetadataNotObject(1)),
-            "{metadata}: {err:?}"
+            matches!(err, StorageError::PropertiesNotObject(1)),
+            "{properties}: {err:?}"
         );
         assert_eq!(task(&f.storage, 1).await, before);
     }

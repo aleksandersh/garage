@@ -43,12 +43,17 @@ garage projects add --name "my project" --directory /path/to/repo
 garage tasks add --project_id 1 --name "my task" --target_step prd --status ACTIVE
 garage tasks get --project_id 1
 garage tasks update --id 1 --status FINISHED
+garage tasks set-property --id 1 --key specs.proposal_path ./proposals/1.md
 ```
+
+Each task carries free-form JSON **properties**. `tasks add --properties` and
+`tasks update --properties` set the whole object. `tasks set-property` sets one property as a
+string and keeps the others. A dot in `--key` addresses nested objects.
 
 ### Workflow configuration
 
 Workflows are TOML files defining steps with prompts, dependencies, and execution parameters.
-Step prompts are `minijinja` templates with task metadata as variables.
+Step prompts are `minijinja` templates with task properties as variables.
 
 ```toml
 [[steps]]
@@ -66,22 +71,22 @@ Each step supports `name`, `prompt`, `model`, `effort`, and `dependencies`.
 
 #### Template variables
 
-Each top-level key of the task metadata is available as a template variable, e.g.
+Each top-level key of the task properties is available as a template variable, e.g.
 `{{ git.branch }}`. A missing variable makes the task `DRAFT`.
 
-These predefined variables are always available, regardless of the task metadata:
+Garage provides the reserved `garage` object, always available regardless of the task properties:
 
 | Variable            | Description                      |
 |---------------------|----------------------------------|
-| `garage_task_id`    | ID of the task being run         |
-| `garage_project_id` | ID of the project the task is in |
+| `garage.task_id`    | ID of the task being run         |
+| `garage.project_id` | ID of the project the task is in |
 
-They take precedence over metadata keys with the same name.
+A `garage` key stored in the task properties is ignored for templates.
 
 ```toml
 [[steps]]
 name = "report"
-prompt = "Summarize task {{ garage_task_id }} of project {{ garage_project_id }}"
+prompt = "Summarize task {{ garage.task_id }} of project {{ garage.project_id }}"
 ```
 
 ## Configuration

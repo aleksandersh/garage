@@ -3,10 +3,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use garage_common::{
-    NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig,
-    Task, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
+    NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, PropertyKey,
+    RESERVED_PROPERTY, StorageConfig, Task, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
+    has_reserved_property,
 };
-use serde_json::Value;
+use serde_json::{Map, Value};
 use sqlx::Acquire;
 use sqlx::error::ErrorKind;
 use sqlx::sqlite::{
@@ -27,7 +28,7 @@ const SCHEMA: [&str; 3] = [
         status TEXT NOT NULL,
         target_step TEXT,
         passed_steps JSONB,
-        metadata JSONB,
+        properties JSONB,
         created_at INTEGER NOT NULL,
         updated_at INTEGER NOT NULL
     )",
@@ -72,6 +73,12 @@ const RENAMED_COLUMNS: [RenamedColumn; 2] = [
     },
 ];
 
+const PROPERTIES_RENAME: RenamedColumn = RenamedColumn {
+    table: "tasks",
+    old_column: "metadata",
+    statement: "ALTER TABLE tasks RENAME COLUMN metadata TO properties",
+};
+
 macro_rules! project_columns {
     () => {
         "id, name, directory, created_at"
@@ -81,7 +88,7 @@ macro_rules! project_columns {
 macro_rules! task_columns {
     () => {
         "id, project_id, name, status, target_step, json(passed_steps) AS passed_steps, \
-         json(metadata) AS metadata, created_at, updated_at"
+         json(properties) AS properties, created_at, updated_at"
     };
 }
 
@@ -115,12 +122,16 @@ pub enum StorageError {
         #[source]
         source: ParseTaskStatusError,
     },
-    #[error("metadata of task {0} is not a JSON object")]
-    MetadataNotObject(i64),
+    #[error("properties of task {0} are not a JSON object")]
+    PropertiesNotObject(i64),
+    #[error("property '{key}' of task {id} is not a JSON object")]
+    PropertyNotObject { id: i64, key: String },
+    #[error("property '{RESERVED_PROPERTY}' is reserved for Garage")]
+    ReservedProperty,
     #[error("stored passed steps of task {0} are not a JSON array of strings")]
     InvalidPassedSteps(i64),
-    #[error("stored metadata of task {id} is not valid JSON")]
-    InvalidMetadata {
+    #[error("stored properties of task {id} are not valid JSON")]
+    InvalidProperties {
         id: i64,
         #[source]
         source: serde_json::Error,
@@ -214,6 +225,18 @@ impl Storage {
                 .await?;
         }
 
+        if version < 3 {
+            let mut tx = conn.begin().await?;
+            let col = &PROPERTIES_RENAME;
+            if column_exists(&mut tx, col.table, col.old_column).await? {
+                sqlx::query(col.statement).execute(&mut *tx).await?;
+            }
+            sqlx::query("PRAGMA user_version = 3")
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        }
+
         Ok(())
     }
 
@@ -259,10 +282,11 @@ impl Storage {
     }
 
     pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
+        reject_reserved_property(task.properties.as_ref())?;
         let now = now();
         let row: TaskRow = sqlx::query_as(concat!(
             "INSERT INTO tasks (
-                project_id, name, status, target_step, passed_steps, metadata, created_at, updated_at
+                project_id, name, status, target_step, passed_steps, properties, created_at, updated_at
              )
              VALUES (?, ?, ?, ?, jsonb('[]'), jsonb(?), ?, ?)
              RETURNING ",
@@ -272,7 +296,7 @@ impl Storage {
         .bind(task.name)
         .bind(task.status.unwrap_or_default().as_str())
         .bind(task.target_step)
-        .bind(task.metadata.map(|metadata| metadata.to_string()))
+        .bind(task.properties.map(|properties| properties.to_string()))
         .bind(now)
         .bind(now)
         .fetch_one(&self.pool)
@@ -322,6 +346,7 @@ impl Storage {
 
     pub async fn update_task(&self, update: TaskUpdate) -> Result<Task, StorageError> {
         let id = update.id;
+        reject_reserved_property(update.properties.as_ref())?;
         if update.is_empty() {
             return self.get_task(id).await;
         }
@@ -334,7 +359,7 @@ impl Storage {
                 target_step = COALESCE(?3, target_step),
                 passed_steps = COALESCE(jsonb(?4), passed_steps),
                 status = COALESCE(?5, status),
-                metadata = COALESCE(jsonb(?6), metadata),
+                properties = COALESCE(jsonb(?6), properties),
                 updated_at = ?7
              WHERE id = ?8
              RETURNING ",
@@ -349,7 +374,7 @@ impl Storage {
                 .map(|passed_steps| Value::from(passed_steps).to_string()),
         )
         .bind(update.status.map(TaskStatus::as_str))
-        .bind(update.metadata.map(|metadata| metadata.to_string()))
+        .bind(update.properties.map(|properties| properties.to_string()))
         .bind(now())
         .bind(id)
         .fetch_optional(&self.pool)
@@ -369,47 +394,18 @@ impl Storage {
     ) -> Result<SaveStepResult, StorageError> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
-
         let result = save_step_result_inner(&mut conn, id, decide).await;
-
-        if result.is_ok() {
-            sqlx::query("COMMIT").execute(&mut *conn).await?;
-        } else {
-            let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
-        }
-
-        result
+        finish_transaction(&mut conn, result).await
     }
 
     pub async fn set_task_property(&self, property: TaskProperty) -> Result<Task, StorageError> {
-        let id = property.task_id;
-        let path = format!("$.{}", Value::String(property.key));
-        let row: Option<TaskRow> = sqlx::query_as(concat!(
-            "UPDATE tasks SET
-                metadata = jsonb_set(
-                    IIF(json_type(metadata) = 'object', metadata, jsonb_object()),
-                    ?1,
-                    jsonb(?2)
-                ),
-                updated_at = ?3
-             WHERE id = ?4
-               AND (metadata IS NULL OR json_type(metadata) IN ('object', 'null'))
-             RETURNING ",
-            task_columns!()
-        ))
-        .bind(path)
-        .bind(property.value.to_string())
-        .bind(now())
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await?;
-
-        if let Some(row) = row {
-            row.try_into()
-        } else {
-            self.get_task(id).await?;
-            Err(StorageError::MetadataNotObject(id))
+        if property.key.is_reserved() {
+            return Err(StorageError::ReservedProperty);
         }
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result = set_task_property_inner(&mut conn, property).await;
+        finish_transaction(&mut conn, result).await
     }
 
     pub async fn schema_version(&self) -> Result<i64, StorageError> {
@@ -420,11 +416,19 @@ impl Storage {
     }
 }
 
-async fn save_step_result_inner(
+async fn finish_transaction<T>(
     conn: &mut SqliteConnection,
-    id: i64,
-    decide: impl FnOnce(&Task) -> Option<StepResultUpdate>,
-) -> Result<SaveStepResult, StorageError> {
+    result: Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    if result.is_ok() {
+        sqlx::query("COMMIT").execute(&mut *conn).await?;
+    } else {
+        let _ = sqlx::query("ROLLBACK").execute(&mut *conn).await;
+    }
+    result
+}
+
+async fn select_task(conn: &mut SqliteConnection, id: i64) -> Result<Task, StorageError> {
     let row: Option<TaskRow> = sqlx::query_as(concat!(
         "SELECT ",
         task_columns!(),
@@ -434,7 +438,15 @@ async fn save_step_result_inner(
     .fetch_optional(&mut *conn)
     .await?;
 
-    let task: Task = row.ok_or(StorageError::TaskNotFound(id))?.try_into()?;
+    row.ok_or(StorageError::TaskNotFound(id))?.try_into()
+}
+
+async fn save_step_result_inner(
+    conn: &mut SqliteConnection,
+    id: i64,
+    decide: impl FnOnce(&Task) -> Option<StepResultUpdate>,
+) -> Result<SaveStepResult, StorageError> {
+    let task = select_task(conn, id).await?;
 
     if task.status != TaskStatus::Active {
         return Ok(SaveStepResult::Unchanged(task));
@@ -461,6 +473,66 @@ async fn save_step_result_inner(
     .await?;
 
     Ok(SaveStepResult::Saved(row.try_into()?))
+}
+
+async fn set_task_property_inner(
+    conn: &mut SqliteConnection,
+    property: TaskProperty,
+) -> Result<Task, StorageError> {
+    let id = property.task_id;
+    let task = select_task(conn, id).await?;
+    let properties = with_property(id, task.properties, &property.key, property.value)?;
+
+    let row: TaskRow = sqlx::query_as(concat!(
+        "UPDATE tasks SET
+            properties = jsonb(?1),
+            updated_at = ?2
+         WHERE id = ?3
+         RETURNING ",
+        task_columns!()
+    ))
+    .bind(properties.to_string())
+    .bind(now())
+    .bind(id)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    row.try_into()
+}
+
+fn with_property(
+    id: i64,
+    properties: Option<Value>,
+    key: &PropertyKey,
+    value: Value,
+) -> Result<Value, StorageError> {
+    let mut root = match properties {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(properties)) => properties,
+        Some(_) => return Err(StorageError::PropertiesNotObject(id)),
+    };
+    let mut object = &mut root;
+    for (depth, parent) in key.parents().iter().enumerate() {
+        let child = object
+            .entry(parent.as_str())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(child) = child else {
+            return Err(StorageError::PropertyNotObject {
+                id,
+                key: key.parent_path(depth + 1),
+            });
+        };
+        object = child;
+    }
+    object.insert(key.name().to_owned(), value);
+    Ok(Value::Object(root))
+}
+
+fn reject_reserved_property(properties: Option<&Value>) -> Result<(), StorageError> {
+    if properties.is_some_and(has_reserved_property) {
+        return Err(StorageError::ReservedProperty);
+    }
+    Ok(())
 }
 
 async fn column_exists(
@@ -529,7 +601,7 @@ struct TaskRow {
     status: String,
     target_step: Option<String>,
     passed_steps: Option<String>,
-    metadata: Option<String>,
+    properties: Option<String>,
     created_at: i64,
     updated_at: i64,
 }
@@ -544,12 +616,12 @@ impl TryFrom<TaskRow> for Task {
             .parse()
             .map_err(|source| StorageError::InvalidStatus { id, source })?;
         let passed_steps = parse_passed_steps(row.passed_steps.as_deref(), id)?;
-        let metadata: Option<Value> = row
-            .metadata
+        let properties: Option<Value> = row
+            .properties
             .as_deref()
             .map(serde_json::from_str)
             .transpose()
-            .map_err(|source| StorageError::InvalidMetadata { id, source })?;
+            .map_err(|source| StorageError::InvalidProperties { id, source })?;
 
         Ok(Self {
             id,
@@ -558,7 +630,7 @@ impl TryFrom<TaskRow> for Task {
             status,
             target_step: row.target_step,
             passed_steps,
-            metadata,
+            properties,
             created_at: timestamp(row.created_at)?,
             updated_at: timestamp(row.updated_at)?,
         })

@@ -57,7 +57,7 @@ const DEFAULT_ARGS: &str = "-p --model claude-opus-5-5 --effort xhigh --permissi
 
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "matches the Option<Value> metadata signature used by Fixture::task"
+    reason = "matches the Option<Value> properties signature used by Fixture::task"
 )]
 fn alex() -> Option<Value> {
     Some(json!({"user_name": "Alex"}))
@@ -65,7 +65,7 @@ fn alex() -> Option<Value> {
 
 #[expect(
     clippy::unnecessary_wraps,
-    reason = "matches the Option<Value> metadata signature used by Fixture::task"
+    reason = "matches the Option<Value> properties signature used by Fixture::task"
 )]
 fn feature() -> Option<Value> {
     Some(json!({"feature_name": "feat-x", "prd_file": "prd/feat-x.md"}))
@@ -293,7 +293,7 @@ async fn runs_task_through_every_step_until_finished() {
             name: Some("Say hi".to_owned()),
             target_step: Some("farewell".to_owned()),
             status: Some(TaskStatus::Active),
-            metadata: alex(),
+            properties: alex(),
         })
         .await;
     let server = f.spawn_with_interval(60, &[]);
@@ -306,7 +306,7 @@ async fn runs_task_through_every_step_until_finished() {
     assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
     assert_eq!(finished.name, task.name);
     assert_eq!(finished.project_id, task.project_id);
-    assert_eq!(finished.metadata, task.metadata);
+    assert_eq!(finished.properties, task.properties);
 }
 
 #[tokio::test]
@@ -351,7 +351,7 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
     let fable_medium = "-p --model claude-fable-5-1 --effort medium --permission-mode auto";
     assert_eq!(f.runs(), [fable_medium, fable_medium]);
     assert_eq!(f.prompts(), [GREETING, FAREWELL]);
-    assert_eq!(finished.metadata, task.metadata);
+    assert_eq!(finished.properties, task.properties);
 }
 
 #[tokio::test]
@@ -414,14 +414,14 @@ async fn invalid_override_drafts_task_without_starting_claude() {
         ),
     ];
     let mut tasks = Vec::new();
-    for (step, metadata, _) in &cases {
-        tasks.push(f.task(Some(step), Some(metadata.clone())).await);
+    for (step, properties, _) in &cases {
+        tasks.push(f.task(Some(step), Some(properties.clone())).await);
     }
     let server = f.spawn_with_interval(1, &[]);
 
     for (task, (step, _, _)) in tasks.iter().zip(&cases) {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, step).await;
-        assert_eq!(drafted.metadata, task.metadata);
+        assert_eq!(drafted.properties, task.properties);
     }
 
     let stderr = stderr(&server.stop().await);
@@ -514,7 +514,7 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
         f.cwds(),
         [f.work_dir(), f.work_dir(), f.work_dir(), f.work_dir()]
     );
-    assert_eq!(finished.metadata, worktree.metadata);
+    assert_eq!(finished.properties, worktree.properties);
 }
 
 #[tokio::test]
@@ -534,14 +534,14 @@ async fn invalid_git_worktree_drafts_task_without_starting_claude() {
     ];
     let mut tasks = Vec::new();
     for (worktree, _) in &cases {
-        let metadata = json!({"user_name": "Alex", "git_worktree": worktree});
-        tasks.push(f.task(Some("greeting"), Some(metadata)).await);
+        let properties = json!({"user_name": "Alex", "git_worktree": worktree});
+        tasks.push(f.task(Some("greeting"), Some(properties)).await);
     }
     let server = f.spawn_with_interval(1, &[]);
 
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
-        assert_eq!(drafted.metadata, task.metadata);
+        assert_eq!(drafted.properties, task.properties);
         assert!(
             drafted.passed_steps.is_empty(),
             "{:?}",
@@ -592,7 +592,7 @@ async fn runs_dependencies_in_order_before_target_step() {
         ]
     );
     assert_eq!(finished.passed_steps, PIPELINE_STEPS);
-    assert_eq!(finished.metadata, task.metadata);
+    assert_eq!(finished.properties, task.properties);
     let runs = f.runs();
     assert!(runs[0].contains("--model claude-haiku-5-5"), "{runs:?}");
     assert!(runs[1].contains("--model claude-opus-5-5"), "{runs:?}");
@@ -787,7 +787,7 @@ async fn finished_task_reruns_toward_new_target_step() {
 }
 
 #[tokio::test]
-async fn renders_nested_metadata() {
+async fn renders_nested_properties() {
     let f = Fixture::new("").await;
     f.workflow(&step("review", "Review {{ git.branch }}"));
     let task = f
@@ -802,27 +802,145 @@ async fn renders_nested_metadata() {
 }
 
 #[tokio::test]
-async fn renders_task_and_project_ids() {
+async fn renders_task_and_project_ids_from_the_garage_object() {
     let f = Fixture::new("").await;
     f.workflow(&step(
         "review",
-        "{{ branch }} {{ garage_task_id }} {{ garage_project_id }}",
+        "{{ garage.task_id }}/{{ garage.project_id }}",
     ));
-    let task = f
-        .task(
-            Some("review"),
-            Some(json!({"branch": "feat-x", "garage_task_id": "fake"})),
-        )
+    f.add_project(&f.work_dir()).await;
+    let project_id = f.add_project(&f.work_dir()).await;
+    for _ in 0..6 {
+        f.add_task(NewTask {
+            project_id: f.project_id,
+            ..NewTask::default()
+        })
         .await;
+    }
+    let task = f
+        .add_task(NewTask {
+            project_id,
+            target_step: Some("review".to_owned()),
+            status: Some(TaskStatus::Active),
+            ..NewTask::default()
+        })
+        .await;
+    assert_eq!((task.id, project_id), (7, 3));
     let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "review").await;
 
     server.stop().await;
+    assert_eq!(f.prompts(), ["7/3"]);
+}
+
+#[tokio::test]
+async fn stored_garage_property_does_not_shadow_the_garage_object() {
+    let f = Fixture::new("").await;
+    f.workflow(&step("review", "{{ garage.task_id }} {{ branch }}"));
+    let task = f
+        .task(Some("review"), Some(json!({"branch": "feat-x"})))
+        .await;
+    let pool = sqlx::SqlitePool::connect(&sqlite_url(&f.path("garage.db")))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tasks SET properties = jsonb(?1) WHERE id = ?2")
+        .bind(json!({"garage": {"task_id": 99}, "branch": "feat-x"}).to_string())
+        .bind(task.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    server.stop().await;
+    assert_eq!(f.prompts(), [format!("{} feat-x", task.id)]);
     assert_eq!(
-        f.prompts(),
-        [format!("feat-x {} {}", task.id, f.project_id)]
+        finished.properties,
+        Some(json!({"garage": {"task_id": 99}, "branch": "feat-x"}))
     );
+}
+
+#[tokio::test]
+async fn old_garage_variables_draft_the_task() {
+    let f = Fixture::new("").await;
+    f.workflow(concat!(
+        "[[steps]]\nname = \"task\"\nprompt = \"{{ garage_task_id }}\"\n\n",
+        "[[steps]]\nname = \"project\"\nprompt = \"{{ garage_project_id }}\"\n",
+    ));
+    let by_task = f.task(Some("task"), Some(json!({}))).await;
+    let by_project = f.task(Some("project"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(by_task.id, TaskStatus::Draft, "task").await;
+    f.wait_for(by_project.id, TaskStatus::Draft, "project")
+        .await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(!f.started());
+    assert!(stderr.contains("garage_task_id"), "{stderr}");
+    assert!(stderr.contains("garage_project_id"), "{stderr}");
+}
+
+#[tokio::test]
+async fn property_set_with_dotted_key_renders_in_prompt() {
+    let f = Fixture::new("").await;
+    f.workflow(&step("review", "Review {{ specs.proposal_path }}"));
+    let task = f.task(Some("review"), None).await;
+    let id = task.id.to_string();
+    let output = f
+        .command()
+        .args([
+            "tasks",
+            "set-property",
+            "--id",
+            &id,
+            "--key",
+            "specs.proposal_path",
+            "./p.md",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    server.stop().await;
+    assert_eq!(f.prompts(), ["Review ./p.md"]);
+    assert_eq!(
+        finished.properties,
+        Some(json!({"specs": {"proposal_path": "./p.md"}}))
+    );
+}
+
+#[tokio::test]
+async fn git_properties_set_by_client_render_in_prompt() {
+    let f = Fixture::new("").await;
+    f.workflow(&step("review", "Review {{ git.branch }}"));
+    let task = f.task(Some("review"), Some(json!({"a": 1}))).await;
+    let id = task.id.to_string();
+    let output = f
+        .command()
+        .args([
+            "tasks",
+            "update",
+            "--id",
+            &id,
+            "--properties",
+            r#"{"git": {"branch": "x"}}"#,
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "review").await;
+
+    server.stop().await;
+    assert_eq!(f.prompts(), ["Review x"]);
 }
 
 #[tokio::test]
@@ -889,7 +1007,7 @@ async fn never_runs_inactive_tasks() {
                 project_id: f.project_id,
                 target_step: Some("greeting".to_owned()),
                 status: Some(status),
-                metadata: alex(),
+                properties: alex(),
                 ..NewTask::default()
             })
             .await;
@@ -964,19 +1082,19 @@ async fn runs_one_claude_at_a_time_with_concurrency_one() {
 async fn missing_variable_drafts_task_without_starting_claude() {
     let f = Fixture::new("").await;
     let mut tasks = Vec::new();
-    for metadata in [
+    for properties in [
         None,
         Some(json!({})),
         Some(Value::Null),
         Some(json!([1, 2])),
     ] {
-        tasks.push(f.task(Some("greeting"), metadata).await);
+        tasks.push(f.task(Some("greeting"), properties).await);
     }
     let server = f.spawn_with_interval(1, &[]);
 
     for task in &tasks {
         let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
-        assert_eq!(drafted.metadata, task.metadata);
+        assert_eq!(drafted.properties, task.properties);
     }
 
     let stderr = stderr(&server.stop().await);
@@ -992,7 +1110,7 @@ async fn missing_variable_drafts_task_without_starting_claude() {
 }
 
 #[tokio::test]
-async fn runs_prompt_without_variables_when_metadata_is_missing() {
+async fn runs_prompt_without_variables_when_properties_are_missing() {
     let f = Fixture::new("").await;
     let task = f.task(Some("farewell"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -1461,7 +1579,7 @@ async fn step_self_drafts_during_execution() {
 }
 
 #[tokio::test]
-async fn step_updates_metadata_during_execution() {
+async fn step_updates_properties_during_execution() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let task = f.task(Some("farewell"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -1470,7 +1588,7 @@ async fn step_updates_metadata_during_execution() {
     f.storage
         .update_task(TaskUpdate {
             id: task.id,
-            metadata: Some(json!({"enriched": true})),
+            properties: Some(json!({"enriched": true})),
             ..TaskUpdate::default()
         })
         .await
@@ -1480,7 +1598,7 @@ async fn step_updates_metadata_during_execution() {
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     server.stop().await;
-    assert_eq!(finished.metadata, Some(json!({"enriched": true})));
+    assert_eq!(finished.properties, Some(json!({"enriched": true})));
     assert_eq!(finished.passed_steps, ["farewell"]);
 }
 
@@ -1489,7 +1607,7 @@ async fn undecodable_task_row_does_not_block_other_tasks() {
     let f = Fixture::new("").await;
     let db_path = f.path("garage.db");
     let sql = format!(
-        "INSERT INTO tasks (project_id, name, status, target_step, passed_steps, metadata, created_at, updated_at) \
+        "INSERT INTO tasks (project_id, name, status, target_step, passed_steps, properties, created_at, updated_at) \
          VALUES ({}, 'bad', 'ACTIVE', 'greeting', '\"not-an-array\"', NULL, 0, 0)",
         f.project_id
     );
@@ -1511,9 +1629,9 @@ async fn undecodable_task_row_does_not_block_other_tasks() {
 async fn large_prompt_is_passed_via_stdin() {
     let f = Fixture::new("").await;
     let big_value = "x".repeat(256 * 1024);
-    let metadata = json!({"user_name": big_value});
+    let properties = json!({"user_name": big_value});
     f.workflow("[[steps]]\nname = \"greeting\"\nprompt = \"{{ user_name }}\"\n");
-    let task = f.task(Some("greeting"), Some(metadata)).await;
+    let task = f.task(Some("greeting"), Some(properties)).await;
     let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "greeting").await;

@@ -192,12 +192,12 @@ impl Fixture {
         self.storage.create_task(task).await.unwrap()
     }
 
-    pub async fn task(&self, target_step: Option<&str>, metadata: Option<Value>) -> Task {
+    pub async fn task(&self, target_step: Option<&str>, properties: Option<Value>) -> Task {
         self.add_task(NewTask {
             project_id: self.project_id,
             target_step: target_step.map(str::to_owned),
             status: Some(TaskStatus::Active),
-            metadata,
+            properties,
             ..NewTask::default()
         })
         .await

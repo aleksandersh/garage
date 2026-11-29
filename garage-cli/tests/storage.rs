@@ -1,10 +1,11 @@
 mod support;
 
 use std::fs;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
-use support::{fails, run_cli, succeeds};
+use support::{fails, run_cli, sqlite_url, succeeds};
 use tempfile::TempDir;
 
 const PROJECT_KEYS: [&str; 4] = ["id", "name", "directory", "created_at"];
@@ -15,7 +16,7 @@ const TASK_KEYS: [&str; 9] = [
     "status",
     "target_step",
     "passed_steps",
-    "metadata",
+    "properties",
     "created_at",
     "updated_at",
 ];
@@ -57,6 +58,56 @@ impl Db {
 
     fn all_tasks(&self) -> Value {
         self.ok(&["tasks", "get"])
+    }
+
+    fn set_property(&self, key: &str, value: &str) -> Value {
+        self.ok(&["tasks", "set-property", "--id", "1", "--key", key, value])
+    }
+
+    fn properties(&self, id: i64) -> Value {
+        self.task(id)["properties"].clone()
+    }
+
+    async fn store_legacy_tasks(&self, properties: &[Value]) {
+        let url = format!(
+            "{}?mode=rwc",
+            sqlite_url(&self.dir.path().join("garage.db"))
+        );
+        let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
+        for statement in [
+            "CREATE TABLE projects (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT,
+                directory TEXT NOT NULL,
+                created_at INTEGER NOT NULL
+            )",
+            "CREATE TABLE tasks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL REFERENCES projects(id),
+                name TEXT,
+                status TEXT NOT NULL,
+                target_step TEXT,
+                passed_steps JSONB,
+                metadata JSONB,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            )",
+            "INSERT INTO projects (directory, created_at) VALUES ('/work/old', 1700000000)",
+            "PRAGMA user_version = 2",
+        ] {
+            sqlx::query(statement).execute(&pool).await.unwrap();
+        }
+        for properties in properties {
+            sqlx::query(
+                "INSERT INTO tasks (project_id, status, passed_steps, metadata, created_at, updated_at)
+                 VALUES (1, 'DRAFT', jsonb('[]'), jsonb(?1), 1700000000, 1700000000)",
+            )
+            .bind(properties.to_string())
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        pool.close().await;
     }
 }
 
@@ -120,7 +171,7 @@ fn three_tasks() -> Db {
     db
 }
 
-fn one_task(metadata: &str) -> (Db, Value) {
+fn one_task(properties: &str) -> (Db, Value) {
     let db = two_projects();
     let task = db.ok(&[
         "tasks",
@@ -131,8 +182,8 @@ fn one_task(metadata: &str) -> (Db, Value) {
         "A",
         "--target_step",
         "s1",
-        "--metadata",
-        metadata,
+        "--properties",
+        properties,
     ]);
     (db, task)
 }
@@ -164,7 +215,7 @@ fn example_user_flow() {
         "Code review",
         "--target_step",
         "git_code_review",
-        "--metadata",
+        "--properties",
         r#"{"git_branch": "feature-1"}"#,
     ]);
     assert_eq!(
@@ -176,7 +227,7 @@ fn example_user_flow() {
             "status": "DRAFT",
             "target_step": "git_code_review",
             "passed_steps": [],
-            "metadata": {"git_branch": "feature-1"},
+            "properties": {"git_branch": "feature-1"},
         })
     );
 
@@ -190,7 +241,7 @@ fn example_user_flow() {
             "status": "ACTIVE",
             "target_step": "git_code_review",
             "passed_steps": [],
-            "metadata": {"git_branch": "feature-1"},
+            "properties": {"git_branch": "feature-1"},
         })
     );
 }
@@ -200,7 +251,7 @@ fn objects_have_exactly_the_contract_keys() {
     let (db, task) = one_task(r#"{"git_branch": "feature-1"}"#);
 
     assert_keys(&task, &TASK_KEYS);
-    assert_eq!(task["metadata"]["git_branch"], "feature-1");
+    assert_eq!(task["properties"]["git_branch"], "feature-1");
     for task in db.all_tasks().as_array().unwrap() {
         assert_keys(task, &TASK_KEYS);
     }
@@ -382,7 +433,7 @@ fn add_task_with_defaults() {
             "status": "DRAFT",
             "target_step": null,
             "passed_steps": [],
-            "metadata": null,
+            "properties": null,
         })
     );
     assert_eq!(task["created_at"], task["updated_at"]);
@@ -449,15 +500,15 @@ fn status_is_case_sensitive() {
 }
 
 #[test]
-fn add_task_with_invalid_metadata_is_usage_error() {
+fn add_task_with_invalid_properties_is_usage_error() {
     let db = two_projects();
 
     let stderr = db.fails(
         2,
-        &["tasks", "add", "--project_id", "1", "--metadata", "{bad"],
+        &["tasks", "add", "--project_id", "1", "--properties", "{bad"],
     );
 
-    assert!(stderr.contains("--metadata"), "{stderr}");
+    assert!(stderr.contains("--properties"), "{stderr}");
     assert_eq!(db.all_tasks(), json!([]));
 }
 
@@ -478,10 +529,10 @@ fn ids_must_be_integers() {
 }
 
 #[test]
-fn metadata_round_trips_as_json_value() {
+fn properties_round_trip_as_json_value() {
     let db = two_projects();
 
-    for metadata in [
+    for properties in [
         json!({}),
         json!({"git_branch": "feature-1"}),
         json!([1, "two", null]),
@@ -493,13 +544,13 @@ fn metadata_round_trips_as_json_value() {
             "add",
             "--project_id",
             "1",
-            "--metadata",
-            &metadata.to_string(),
+            "--properties",
+            &properties.to_string(),
         ]);
-        assert_eq!(created["metadata"], metadata);
+        assert_eq!(created["properties"], properties);
         assert_eq!(
-            db.task(created["id"].as_i64().unwrap())["metadata"],
-            metadata
+            db.task(created["id"].as_i64().unwrap())["properties"],
+            properties
         );
     }
 }
@@ -515,7 +566,7 @@ fn update_changes_only_given_fields() {
     assert_eq!(updated["name"], "A");
     assert_eq!(updated["project_id"], before["project_id"]);
     assert_eq!(updated["status"], before["status"]);
-    assert_eq!(updated["metadata"], before["metadata"]);
+    assert_eq!(updated["properties"], before["properties"]);
     assert_eq!(updated["created_at"], before["created_at"]);
     assert!(updated["updated_at"].as_i64() >= before["updated_at"].as_i64());
     assert_eq!(db.task(1), updated);
@@ -598,13 +649,20 @@ fn step_option_is_gone_and_add_takes_no_passed_steps() {
 }
 
 #[test]
-fn update_replaces_metadata() {
+fn update_replaces_properties() {
     let (db, _) = one_task(r#"{"a": 1}"#);
 
-    let updated = db.ok(&["tasks", "update", "--id", "1", "--metadata", r#"{"b": 2}"#]);
+    let updated = db.ok(&[
+        "tasks",
+        "update",
+        "--id",
+        "1",
+        "--properties",
+        r#"{"b": 2}"#,
+    ]);
 
-    assert_eq!(updated["metadata"], json!({"b": 2}));
-    assert_eq!(db.task(1)["metadata"], json!({"b": 2}));
+    assert_eq!(updated["properties"], json!({"b": 2}));
+    assert_eq!(db.task(1)["properties"], json!({"b": 2}));
 }
 
 #[test]
@@ -679,12 +737,12 @@ fn update_to_missing_project_fails_and_keeps_task() {
 }
 
 #[test]
-fn add_property_keeps_other_keys() {
+fn set_property_keeps_other_keys() {
     let (db, before) = one_task(r#"{"branch": "main"}"#);
 
     let updated = db.ok(&[
         "tasks",
-        "add-property",
+        "set-property",
         "--id",
         "1",
         "--key",
@@ -694,7 +752,7 @@ fn add_property_keeps_other_keys() {
 
     assert_keys(&updated, &TASK_KEYS);
     assert_eq!(
-        updated["metadata"],
+        updated["properties"],
         json!({"branch": "main", "prd_path": "/path/to/prd.md"})
     );
     assert_eq!(updated["name"], before["name"]);
@@ -707,12 +765,12 @@ fn add_property_keeps_other_keys() {
 }
 
 #[test]
-fn add_property_overwrites_existing_key() {
+fn set_property_overwrites_existing_key() {
     let (db, _) = one_task(r#"{"prd_path": "/old.md"}"#);
 
     let updated = db.ok(&[
         "tasks",
-        "add-property",
+        "set-property",
         "--id",
         "1",
         "--key",
@@ -720,18 +778,18 @@ fn add_property_overwrites_existing_key() {
         "/new.md",
     ]);
 
-    assert_eq!(updated["metadata"], json!({"prd_path": "/new.md"}));
+    assert_eq!(updated["properties"], json!({"prd_path": "/new.md"}));
     assert_eq!(db.task(1), updated);
 }
 
 #[test]
-fn add_property_creates_missing_metadata() {
+fn set_property_creates_missing_properties() {
     let db = two_projects();
     db.ok(&["tasks", "add", "--project_id", "1"]);
 
     let updated = db.ok(&[
         "tasks",
-        "add-property",
+        "set-property",
         "--id",
         "1",
         "--key",
@@ -739,28 +797,31 @@ fn add_property_creates_missing_metadata() {
         "/path/to/prd.md",
     ]);
 
-    assert_eq!(updated["metadata"], json!({"prd_path": "/path/to/prd.md"}));
+    assert_eq!(
+        updated["properties"],
+        json!({"prd_path": "/path/to/prd.md"})
+    );
     assert_eq!(db.task(1), updated);
 }
 
 #[test]
-fn add_property_stores_value_as_string() {
+fn set_property_stores_value_as_string() {
     let (db, _) = one_task("{}");
 
     for value in ["42", "true", "null", r#"{"a": 1}"#, ""] {
-        let updated = db.ok(&["tasks", "add-property", "--id", "1", "--key", "k", value]);
+        let updated = db.ok(&["tasks", "set-property", "--id", "1", "--key", "k", value]);
 
-        assert_eq!(updated["metadata"], json!({"k": value}), "{value:?}");
+        assert_eq!(updated["properties"], json!({"k": value}), "{value:?}");
     }
 }
 
 #[test]
-fn add_property_to_missing_task_fails() {
+fn set_property_to_missing_task_fails() {
     let (db, before) = one_task("{}");
 
     let stderr = db.fails(
         1,
-        &["tasks", "add-property", "--id", "999", "--key", "k", "v"],
+        &["tasks", "set-property", "--id", "999", "--key", "k", "v"],
     );
 
     assert!(stderr.contains("error: task 999 not found"), "{stderr}");
@@ -768,33 +829,33 @@ fn add_property_to_missing_task_fails() {
 }
 
 #[test]
-fn add_property_to_non_object_metadata_fails() {
+fn set_property_to_non_object_properties_fails() {
     let (db, before) = one_task("[1, 2]");
 
     let stderr = db.fails(
         1,
-        &["tasks", "add-property", "--id", "1", "--key", "k", "v"],
+        &["tasks", "set-property", "--id", "1", "--key", "k", "v"],
     );
 
     assert!(
-        stderr.contains("error: metadata of task 1 is not a JSON object"),
+        stderr.contains("error: properties of task 1 are not a JSON object"),
         "{stderr}"
     );
     assert_eq!(db.task(1), before);
 }
 
 #[test]
-fn add_property_without_id_key_or_value_is_usage_error() {
+fn set_property_without_id_key_or_value_is_usage_error() {
     let (db, before) = one_task("{}");
     let commands: [(&[&str], &str); 4] = [
-        (&["tasks", "add-property", "--key", "k", "v"], "--id"),
-        (&["tasks", "add-property", "--id", "1", "v"], "--key"),
+        (&["tasks", "set-property", "--key", "k", "v"], "--id"),
+        (&["tasks", "set-property", "--id", "1", "v"], "--key"),
         (
-            &["tasks", "add-property", "--id", "1", "--key", "k"],
+            &["tasks", "set-property", "--id", "1", "--key", "k"],
             "<VALUE>",
         ),
         (
-            &["tasks", "add-property", "--id", "x", "--key", "k", "v"],
+            &["tasks", "set-property", "--id", "x", "--key", "k", "v"],
             "--id",
         ),
     ];
@@ -805,4 +866,325 @@ fn add_property_without_id_key_or_value_is_usage_error() {
         assert!(stderr.contains(missing), "{command:?}: {stderr}");
     }
     assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn metadata_option_is_gone() {
+    let (db, before) = one_task("{}");
+
+    for args in [
+        &["tasks", "add", "--project_id", "1", "--metadata", "{}"][..],
+        &["tasks", "update", "--id", "1", "--metadata", "{}"],
+    ] {
+        let stderr = db.fails(2, args);
+
+        assert!(stderr.contains("unexpected argument"), "{args:?}: {stderr}");
+    }
+    assert_eq!(db.all_tasks(), json!([before]));
+}
+
+#[test]
+fn add_property_command_is_gone() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    let stderr = db.fails(
+        2,
+        &["tasks", "add-property", "--id", "1", "--key", "k", "v"],
+    );
+
+    assert!(stderr.contains("unrecognized subcommand"), "{stderr}");
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn add_task_with_properties() {
+    let db = two_projects();
+
+    let task = db.ok(&[
+        "tasks",
+        "add",
+        "--project_id",
+        "1",
+        "--properties",
+        r#"{"a": 1}"#,
+    ]);
+
+    assert_eq!(task["properties"], json!({"a": 1}));
+    assert_eq!(db.properties(1), json!({"a": 1}));
+}
+
+#[test]
+fn help_uses_properties_wording() {
+    let db = Db::new();
+    let commands: [&[&str]; 3] = [
+        &["tasks", "add", "--help"],
+        &["tasks", "update", "--help"],
+        &["tasks", "set-property", "--help"],
+    ];
+
+    for command in commands {
+        let output = run_cli(db.dir.path(), &[], command);
+        let help = support::stdout(&output);
+
+        assert_eq!(output.status.code(), Some(0), "{command:?}");
+        assert!(help.contains("propert"), "{command:?}: {help}");
+        assert!(
+            !help.to_lowercase().contains("metadata"),
+            "{command:?}: {help}"
+        );
+    }
+}
+
+#[test]
+fn set_property_with_dotted_key_sets_nested_value() {
+    let (db, before) = one_task(r#"{"specs": {"author": "me"}}"#);
+
+    let updated = db.set_property("specs.proposal_path", "./proposals/1.md");
+
+    assert_keys(&updated, &TASK_KEYS);
+    assert_eq!(
+        updated["properties"],
+        json!({"specs": {"author": "me", "proposal_path": "./proposals/1.md"}})
+    );
+    assert_eq!(updated["name"], before["name"]);
+    assert_eq!(updated["status"], before["status"]);
+    assert_eq!(db.task(1), updated);
+}
+
+#[test]
+fn set_property_creates_missing_nested_objects() {
+    let (db, _) = one_task(r#"{"x": 1}"#);
+
+    let updated = db.set_property("a.b.c", "v");
+
+    assert_eq!(
+        updated["properties"],
+        json!({"x": 1, "a": {"b": {"c": "v"}}})
+    );
+    assert_eq!(db.properties(1), updated["properties"]);
+}
+
+#[test]
+fn set_property_creates_nested_objects_without_properties() {
+    let db = two_projects();
+    db.ok(&["tasks", "add", "--project_id", "1"]);
+
+    let updated = db.set_property("specs.path", "p.md");
+
+    assert_eq!(updated["properties"], json!({"specs": {"path": "p.md"}}));
+}
+
+#[test]
+fn set_property_replaces_existing_nested_value() {
+    let (db, _) = one_task(r#"{"specs": {"path": "old"}}"#);
+
+    let updated = db.set_property("specs.path", "new");
+
+    assert_eq!(updated["properties"], json!({"specs": {"path": "new"}}));
+    assert_eq!(db.properties(1), json!({"specs": {"path": "new"}}));
+}
+
+#[test]
+fn set_property_replaces_an_existing_object() {
+    let (db, _) = one_task(r#"{"specs": {"path": {"deep": 1}}}"#);
+
+    let updated = db.set_property("specs", "flat");
+
+    assert_eq!(updated["properties"], json!({"specs": "flat"}));
+}
+
+#[test]
+fn set_property_through_a_non_object_fails_and_keeps_task() {
+    let (db, before) = one_task(r#"{"specs": "x"}"#);
+    thread::sleep(Duration::from_millis(1100));
+
+    let stderr = db.fails(
+        1,
+        &[
+            "tasks",
+            "set-property",
+            "--id",
+            "1",
+            "--key",
+            "specs.proposal_path",
+            "v",
+        ],
+    );
+
+    assert!(
+        stderr.contains("error: property 'specs' of task 1 is not a JSON object"),
+        "{stderr}"
+    );
+    let after = db.task(1);
+    assert_eq!(after, before);
+    assert_eq!(after["updated_at"], before["updated_at"]);
+}
+
+#[test]
+fn set_property_with_empty_key_part_is_usage_error() {
+    let (db, before) = one_task(r#"{"specs": {"path": "p"}}"#);
+
+    for key in ["specs.", ".specs", "specs..path", ""] {
+        let stderr = db.fails(
+            2,
+            &["tasks", "set-property", "--id", "1", "--key", key, "v"],
+        );
+
+        assert!(stderr.contains("--key"), "{key:?}: {stderr}");
+        assert!(stderr.contains("must be non-empty"), "{key:?}: {stderr}");
+    }
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn set_property_with_reserved_garage_key_fails() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    for key in ["garage", "garage.key"] {
+        let stderr = db.fails(
+            1,
+            &["tasks", "set-property", "--id", "1", "--key", key, "v"],
+        );
+
+        assert!(
+            stderr.contains("error: property 'garage' is reserved for Garage"),
+            "{key}: {stderr}"
+        );
+    }
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn git_is_not_reserved() {
+    let (db, _) = one_task(r#"{"a": 1}"#);
+
+    let updated = db.set_property("git.branch", "feat");
+
+    assert_eq!(
+        updated["properties"],
+        json!({"a": 1, "git": {"branch": "feat"}})
+    );
+
+    let replaced = db.ok(&[
+        "tasks",
+        "update",
+        "--id",
+        "1",
+        "--properties",
+        r#"{"git": {"branch": "x"}}"#,
+    ]);
+    assert_eq!(replaced["properties"], json!({"git": {"branch": "x"}}));
+}
+
+#[test]
+fn add_task_with_reserved_garage_property_fails() {
+    let db = two_projects();
+
+    let stderr = db.fails(
+        1,
+        &[
+            "tasks",
+            "add",
+            "--project_id",
+            "1",
+            "--properties",
+            r#"{"garage": {"task_id": 5}}"#,
+        ],
+    );
+
+    assert!(
+        stderr.contains("error: property 'garage' is reserved for Garage"),
+        "{stderr}"
+    );
+    assert_eq!(db.all_tasks(), json!([]));
+}
+
+#[test]
+fn update_task_with_reserved_garage_property_fails() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    let stderr = db.fails(
+        1,
+        &[
+            "tasks",
+            "update",
+            "--id",
+            "1",
+            "--properties",
+            r#"{"garage": 1}"#,
+        ],
+    );
+
+    assert!(
+        stderr.contains("error: property 'garage' is reserved for Garage"),
+        "{stderr}"
+    );
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn nested_garage_key_in_properties_is_accepted() {
+    let db = two_projects();
+
+    let created = db.ok(&[
+        "tasks",
+        "add",
+        "--project_id",
+        "1",
+        "--properties",
+        r#"{"a": {"garage": 1}}"#,
+    ]);
+    let updated = db.ok(&[
+        "tasks",
+        "update",
+        "--id",
+        "1",
+        "--properties",
+        r#"{"b": {"garage": 2}}"#,
+    ]);
+
+    assert_eq!(created["properties"], json!({"a": {"garage": 1}}));
+    assert_eq!(updated["properties"], json!({"b": {"garage": 2}}));
+}
+
+#[tokio::test]
+async fn legacy_metadata_is_shown_as_properties() {
+    let db = Db::new();
+    db.store_legacy_tasks(&[json!({"a": 1}), json!({"garage": {"task_id": 99}})])
+        .await;
+
+    let first = db.task(1);
+    let second = db.task(2);
+
+    assert_keys(&first, &TASK_KEYS);
+    assert_eq!(first["properties"], json!({"a": 1}));
+    assert_eq!(second["properties"], json!({"garage": {"task_id": 99}}));
+}
+
+#[tokio::test]
+async fn set_property_keeps_legacy_garage_key() {
+    let db = Db::new();
+    db.store_legacy_tasks(&[json!({"garage": {"task_id": 99}})])
+        .await;
+
+    let updated = db.set_property("a", "v");
+
+    assert_eq!(
+        updated["properties"],
+        json!({"garage": {"task_id": 99}, "a": "v"})
+    );
+}
+
+#[tokio::test]
+async fn set_property_keeps_legacy_flat_dotted_key() {
+    let db = Db::new();
+    db.store_legacy_tasks(&[json!({"specs.proposal_path": "old"})])
+        .await;
+
+    let updated = db.set_property("specs.proposal_path", "new");
+
+    assert_eq!(
+        updated["properties"],
+        json!({"specs.proposal_path": "old", "specs": {"proposal_path": "new"}})
+    );
 }

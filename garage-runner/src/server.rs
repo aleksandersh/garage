@@ -7,22 +7,20 @@ use std::sync::{self, Arc};
 use std::time::Duration;
 
 use anyhow::Context;
-use garage_common::{ProjectFilter, Task, TaskFilter, TaskStatus};
+use garage_common::{ProjectFilter, RESERVED_PROPERTY, Task, TaskFilter, TaskStatus};
 use garage_executor::{Executor, ExitStatus, Output, Request};
 use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
 use garage_workflow::Workflow;
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
-use crate::metadata::TaskMetadata;
 use crate::pool::{ReloadResult, Shutdown, StopRequester, Worker};
+use crate::properties::TaskProperties;
 
-const TASK_ID: &str = "garage_task_id";
-const PROJECT_ID: &str = "garage_project_id";
 const MAX_ATTEMPTS: u32 = 5;
 
 fn task_label(id: i64, name: Option<&str>) -> String {
@@ -160,17 +158,17 @@ impl Server {
         dir: PathBuf,
         workflow: &Workflow,
     ) -> anyhow::Result<Request> {
-        let metadata = TaskMetadata::parse(task.metadata.as_ref(), workflow)?;
+        let properties = TaskProperties::parse(task.properties.as_ref(), workflow)?;
         let prompt = self
             .templates
-            .render(&step.prompt, task, &metadata.variables)
+            .render(&step.prompt, task, &properties.variables)
             .context("failed to render prompt")?;
         Ok(Request {
             prompt,
-            model: metadata.model_for(&step.name, step.model),
-            effort: metadata.effort_for(&step.name, step.effort),
+            model: properties.model_for(&step.name, step.model),
+            effort: properties.effort_for(&step.name, step.effort),
             dir,
-            worktree: metadata.worktree,
+            worktree: properties.worktree,
         })
     }
 
@@ -447,11 +445,13 @@ impl Templates {
         &self,
         template: &str,
         task: &Task,
-        metadata: &Map<String, Value>,
+        properties: &Map<String, Value>,
     ) -> Result<String, minijinja::Error> {
-        let mut variables = metadata.clone();
-        variables.insert(TASK_ID.to_owned(), Value::from(task.id));
-        variables.insert(PROJECT_ID.to_owned(), Value::from(task.project_id));
+        let mut variables = properties.clone();
+        variables.insert(
+            RESERVED_PROPERTY.to_owned(),
+            json!({"task_id": task.id, "project_id": task.project_id}),
+        );
         self.0.render_str(template, Serde(variables))
     }
 }
@@ -512,11 +512,10 @@ fn next_state(
 #[cfg(test)]
 mod tests {
     use chrono::DateTime;
-    use serde_json::json;
 
     use super::*;
 
-    fn render(template: &str, metadata: Option<Value>) -> Result<String, minijinja::Error> {
+    fn render(template: &str, properties: Option<Value>) -> Result<String, minijinja::Error> {
         let toml = "[[steps]]\nname = \"greeting\"\nprompt = \"Hi\"\n";
         let workflow = Workflow::from_toml_str(toml).unwrap();
         let task = Task {
@@ -526,12 +525,12 @@ mod tests {
             status: TaskStatus::Active,
             target_step: Some("greeting".to_owned()),
             passed_steps: Vec::new(),
-            metadata,
+            properties,
             created_at: DateTime::default(),
             updated_at: DateTime::default(),
         };
-        let metadata = TaskMetadata::parse(task.metadata.as_ref(), &workflow).unwrap();
-        Templates::new().render(template, &task, &metadata.variables)
+        let properties = TaskProperties::parse(task.properties.as_ref(), &workflow).unwrap();
+        Templates::new().render(template, &task, &properties.variables)
     }
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -559,7 +558,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_metadata_keys_as_variables() {
+    fn renders_properties_keys_as_variables() {
         let rendered = render(
             "My name is {{ user_name }}. What is yours?",
             Some(json!({"user_name": "Alex"})),
@@ -569,7 +568,7 @@ mod tests {
     }
 
     #[test]
-    fn renders_nested_metadata_with_attribute_syntax() {
+    fn renders_nested_properties_with_attribute_syntax() {
         let rendered = render(
             "Review {{ git.branch }}",
             Some(json!({"git": {"branch": "feat-x"}})),
@@ -608,8 +607,8 @@ mod tests {
             ("{% if user_name %}hi{% endif %}", json!({})),
         ];
 
-        for (template, metadata) in cases {
-            let err = render(template, Some(metadata)).unwrap_err();
+        for (template, properties) in cases {
+            let err = render(template, Some(properties)).unwrap_err();
 
             assert_eq!(
                 err.kind(),
@@ -620,8 +619,8 @@ mod tests {
     }
 
     #[test]
-    fn metadata_other_than_an_object_gives_no_variables() {
-        for metadata in [
+    fn properties_other_than_an_object_give_no_variables() {
+        for properties in [
             None,
             Some(Value::Null),
             Some(json!([1, 2])),
@@ -629,16 +628,16 @@ mod tests {
             Some(json!({})),
         ] {
             assert!(
-                render("{{ user_name }}", metadata.clone()).is_err(),
-                "{metadata:?}"
+                render("{{ user_name }}", properties.clone()).is_err(),
+                "{properties:?}"
             );
-            assert_eq!(render("OK, bye!", metadata).unwrap(), "OK, bye!");
+            assert_eq!(render("OK, bye!", properties).unwrap(), "OK, bye!");
         }
     }
 
     #[test]
     fn override_keys_are_not_template_variables() {
-        let metadata = json!({
+        let properties = json!({
             "model": "claude-fable-5-1",
             "effort": "low",
             "name": "Alice",
@@ -646,11 +645,11 @@ mod tests {
         });
 
         assert_eq!(
-            render("Hello {{ name }}", Some(metadata.clone())).unwrap(),
+            render("Hello {{ name }}", Some(properties.clone())).unwrap(),
             "Hello Alice"
         );
         assert_eq!(
-            render("{{ greeting.tone }}", Some(metadata.clone())).unwrap(),
+            render("{{ greeting.tone }}", Some(properties.clone())).unwrap(),
             "warm"
         );
         for template in [
@@ -659,7 +658,7 @@ mod tests {
             "{{ greeting.model }}",
             "{{ greeting.effort }}",
         ] {
-            let err = render(template, Some(metadata.clone())).unwrap_err();
+            let err = render(template, Some(properties.clone())).unwrap_err();
 
             assert_eq!(
                 err.kind(),
@@ -680,40 +679,55 @@ mod tests {
     }
 
     #[test]
-    fn renders_task_and_project_ids() {
-        for metadata in [
+    fn renders_task_and_project_ids_from_the_garage_object() {
+        for properties in [
             None,
             Some(Value::Null),
             Some(json!([1, 2])),
             Some(json!({})),
         ] {
             let rendered = render(
-                "{{ garage_task_id }} {{ garage_project_id }}",
-                metadata.clone(),
+                "{{ garage.task_id }}/{{ garage.project_id }}",
+                properties.clone(),
             );
 
-            assert_eq!(rendered.unwrap(), "42 7", "{metadata:?}");
+            assert_eq!(rendered.unwrap(), "42/7", "{properties:?}");
         }
     }
 
     #[test]
-    fn task_and_project_ids_override_metadata() {
-        let rendered = render(
-            "{{ garage_task_id }} {{ garage_project_id }}",
-            Some(json!({"garage_task_id": "fake", "garage_project_id": 1})),
-        );
+    fn stored_garage_key_is_ignored_for_templates() {
+        let properties = Some(json!({"garage": {"task_id": 99, "extra": "x"}}));
 
-        assert_eq!(rendered.unwrap(), "42 7");
+        assert_eq!(
+            render("{{ garage.task_id }}", properties.clone()).unwrap(),
+            "42"
+        );
+        let err = render("{{ garage.extra }}", properties).unwrap_err();
+        assert_eq!(err.kind(), minijinja::ErrorKind::UndefinedError);
     }
 
     #[test]
-    fn task_and_project_ids_coexist_with_metadata_variables() {
+    fn garage_object_coexists_with_properties_variables() {
         let rendered = render(
-            "{{ branch }} {{ garage_task_id }}",
+            "{{ branch }} {{ garage.task_id }}",
             Some(json!({"branch": "feat-x"})),
         );
 
         assert_eq!(rendered.unwrap(), "feat-x 42");
+    }
+
+    #[test]
+    fn old_garage_variables_are_not_predefined() {
+        for template in ["{{ garage_task_id }}", "{{ garage_project_id }}"] {
+            let err = render(template, Some(json!({}))).unwrap_err();
+
+            assert_eq!(
+                err.kind(),
+                minijinja::ErrorKind::UndefinedError,
+                "{template}"
+            );
+        }
     }
 
     #[test]
