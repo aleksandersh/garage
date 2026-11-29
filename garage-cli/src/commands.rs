@@ -4,7 +4,7 @@ use std::str::FromStr;
 
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Subcommand};
-use garage_common::{NewTask, TaskFilter, TaskProperty, TaskStatus, TaskUpdate};
+use garage_common::{NamedEnum, NewTask, TaskFilter, TaskProperty, TaskStatus, TaskUpdate};
 use serde_json::Value;
 
 #[derive(Debug, Subcommand)]
@@ -86,7 +86,7 @@ impl FromStr for StepNames {
     type Err = serde_json::Error;
 
     fn from_str(json: &str) -> Result<Self, Self::Err> {
-        serde_json::from_str(json).map(StepNames)
+        serde_json::from_str(json).map(Self)
     }
 }
 
@@ -101,7 +101,7 @@ pub struct AddTaskPropertyArgs {
 }
 
 fn status_parser() -> impl TypedValueParser<Value = TaskStatus> {
-    PossibleValuesParser::new(TaskStatus::ALL.map(TaskStatus::as_str))
+    PossibleValuesParser::new(TaskStatus::ALL.iter().map(|s| s.as_str()))
         .try_map(|status| status.parse::<TaskStatus>())
 }
 
@@ -117,7 +117,7 @@ fn canonical_directory(path: &str) -> io::Result<String> {
 
 impl From<GetTasksArgs> for TaskFilter {
     fn from(args: GetTasksArgs) -> Self {
-        TaskFilter {
+        Self {
             project_id: args.project_id,
             id: args.id,
             status: None,
@@ -127,7 +127,7 @@ impl From<GetTasksArgs> for TaskFilter {
 
 impl From<AddTaskArgs> for NewTask {
     fn from(args: AddTaskArgs) -> Self {
-        NewTask {
+        Self {
             project_id: args.project_id,
             name: args.name,
             target_step: args.target_step,
@@ -139,7 +139,7 @@ impl From<AddTaskArgs> for NewTask {
 
 impl From<UpdateTaskArgs> for TaskUpdate {
     fn from(args: UpdateTaskArgs) -> Self {
-        TaskUpdate {
+        Self {
             id: args.id,
             project_id: args.project_id,
             name: args.name,
@@ -153,7 +153,7 @@ impl From<UpdateTaskArgs> for TaskUpdate {
 
 impl From<AddTaskPropertyArgs> for TaskProperty {
     fn from(args: AddTaskPropertyArgs) -> Self {
-        TaskProperty {
+        Self {
             task_id: args.id,
             key: args.key,
             value: Value::String(args.value),

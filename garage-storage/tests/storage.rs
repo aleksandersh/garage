@@ -819,7 +819,7 @@ fn invalid_status_error_includes_task_id() {
 
     let err = StorageError::InvalidStatus {
         id: 42,
-        source: ParseTaskStatusError("BOGUS".to_owned()),
+        source: ParseTaskStatusError::new("BOGUS".to_owned()),
     };
     let message = err.to_string();
     assert!(message.contains("task 42"), "{message}");

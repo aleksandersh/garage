@@ -116,14 +116,19 @@ fn runner_does_not_handle_unix_signals() {
 
 #[test]
 fn runner_public_api_requires_storage_config_and_event_source() {
-    let lib_rs = workspace_root().join("garage-runner/src/lib.rs");
-    let content = fs::read_to_string(&lib_rs).unwrap();
+    let root = workspace_root();
+    let sources = rust_sources(&root.join("garage-runner"));
+    let combined: String = sources
+        .iter()
+        .map(|f| fs::read_to_string(f).unwrap())
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(
-        content.contains("storage_config: StorageConfig"),
+        combined.contains("storage_config: StorageConfig"),
         "garage-runner::run() must accept StorageConfig as a parameter"
     );
     assert!(
-        content.contains("impl EventSource"),
+        combined.contains("impl EventSource"),
         "garage-runner::run() must accept an EventSource parameter"
     );
 }

@@ -42,7 +42,7 @@ impl Keyboard {
                 .name("keyboard".to_owned())
                 .spawn(move || read_keys(sender))?;
         }
-        Ok(Keyboard {
+        Ok(Self {
             presses,
             double_press: DoublePress::default(),
             _terminal: terminal,
@@ -53,7 +53,7 @@ impl Keyboard {
         while let Some(press) = self.presses.recv().await {
             match press {
                 KeyPress::Esc(at) => {
-                    if self.double_press.press(at) {
+                    if self.double_press.press(at) == PressResult::Double {
                         return KeyEvent::Exit;
                     }
                     eprintln!("{HINT}");
@@ -65,7 +65,10 @@ impl Keyboard {
     }
 }
 
-#[allow(clippy::needless_pass_by_value)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "sender is consumed by the reader thread"
+)]
 fn read_keys(sender: UnboundedSender<KeyPress>) {
     let mut stdin = io::stdin().lock();
     let mut buffer = [0; 64];
@@ -131,18 +134,26 @@ fn r_presses(bytes: &[u8]) -> usize {
         .count()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PressResult {
+    Single,
+    Double,
+}
+
 #[derive(Debug, Default)]
 struct DoublePress {
     first: Option<Instant>,
 }
 
 impl DoublePress {
-    fn press(&mut self, at: Instant) -> bool {
+    fn press(&mut self, at: Instant) -> PressResult {
         match self.first.take() {
-            Some(first) if at.saturating_duration_since(first) <= DOUBLE_PRESS_WINDOW => true,
+            Some(first) if at.saturating_duration_since(first) <= DOUBLE_PRESS_WINDOW => {
+                PressResult::Double
+            }
             _ => {
                 self.first = Some(at);
-                false
+                PressResult::Single
             }
         }
     }
@@ -164,7 +175,7 @@ impl TerminalMode {
         keys.special_codes[termios::SpecialCodeIndex::VMIN] = 1;
         keys.special_codes[termios::SpecialCodeIndex::VTIME] = 0;
         termios::tcsetattr(stdin, termios::OptionalActions::Now, &keys).ok()?;
-        Some(TerminalMode { original })
+        Some(Self { original })
     }
 }
 
@@ -235,8 +246,11 @@ mod tests {
         let start = Instant::now();
         let mut double_press = DoublePress::default();
 
-        assert!(!double_press.press(start));
-        assert!(double_press.press(start + Duration::from_millis(300)));
+        assert_eq!(double_press.press(start), PressResult::Single);
+        assert_eq!(
+            double_press.press(start + Duration::from_millis(300)),
+            PressResult::Double
+        );
     }
 
     #[test]
@@ -244,8 +258,11 @@ mod tests {
         let start = Instant::now();
         let mut double_press = DoublePress::default();
 
-        assert!(!double_press.press(start));
-        assert!(double_press.press(start + DOUBLE_PRESS_WINDOW));
+        assert_eq!(double_press.press(start), PressResult::Single);
+        assert_eq!(
+            double_press.press(start + DOUBLE_PRESS_WINDOW),
+            PressResult::Double
+        );
     }
 
     #[test]
@@ -254,9 +271,12 @@ mod tests {
         let late = start + DOUBLE_PRESS_WINDOW + Duration::from_millis(1);
         let mut double_press = DoublePress::default();
 
-        assert!(!double_press.press(start));
-        assert!(!double_press.press(late));
-        assert!(double_press.press(late + Duration::from_millis(100)));
+        assert_eq!(double_press.press(start), PressResult::Single);
+        assert_eq!(double_press.press(late), PressResult::Single);
+        assert_eq!(
+            double_press.press(late + Duration::from_millis(100)),
+            PressResult::Double
+        );
     }
 
     #[test]
@@ -264,9 +284,18 @@ mod tests {
         let start = Instant::now();
         let mut double_press = DoublePress::default();
 
-        assert!(!double_press.press(start));
-        assert!(double_press.press(start + Duration::from_millis(100)));
-        assert!(!double_press.press(start + Duration::from_millis(200)));
-        assert!(double_press.press(start + Duration::from_millis(300)));
+        assert_eq!(double_press.press(start), PressResult::Single);
+        assert_eq!(
+            double_press.press(start + Duration::from_millis(100)),
+            PressResult::Double
+        );
+        assert_eq!(
+            double_press.press(start + Duration::from_millis(200)),
+            PressResult::Single
+        );
+        assert_eq!(
+            double_press.press(start + Duration::from_millis(300)),
+            PressResult::Double
+        );
     }
 }

@@ -125,30 +125,17 @@ struct StepEntry {
 }
 
 impl Workflow {
-    pub fn load(path: impl AsRef<Path>) -> Result<Workflow, WorkflowError> {
+    pub fn load(path: impl AsRef<Path>) -> Result<Self, WorkflowError> {
         let path = path.as_ref();
         let source = fs::read_to_string(path).map_err(|source| WorkflowError::Read {
             path: path.to_owned(),
             source,
         })?;
-        let file: WorkflowFile =
-            toml::from_str(&source).map_err(|source| WorkflowError::Parse {
-                path: path.to_owned(),
-                source,
-            })?;
-        validate(&file.steps).map_err(|violations| WorkflowError::Invalid {
-            path: path.to_owned(),
-            violations,
-        })
+        parse_and_validate(&source, path)
     }
 
-    pub fn from_toml_str(source: &str) -> Result<Workflow, WorkflowError> {
-        let path = PathBuf::from("<string>");
-        let file: WorkflowFile = toml::from_str(source).map_err(|source| WorkflowError::Parse {
-            path: path.clone(),
-            source,
-        })?;
-        validate(&file.steps).map_err(|violations| WorkflowError::Invalid { path, violations })
+    pub fn from_toml_str(source: &str) -> Result<Self, WorkflowError> {
+        parse_and_validate(source, Path::new("<string>"))
     }
 
     pub fn steps(&self) -> &[Step] {
@@ -181,6 +168,17 @@ impl Workflow {
             }
         }
     }
+}
+
+fn parse_and_validate(source: &str, path: &Path) -> Result<Workflow, WorkflowError> {
+    let file: WorkflowFile = toml::from_str(source).map_err(|source| WorkflowError::Parse {
+        path: path.to_owned(),
+        source,
+    })?;
+    validate(&file.steps).map_err(|violations| WorkflowError::Invalid {
+        path: path.to_owned(),
+        violations,
+    })
 }
 
 fn validate(entries: &[StepEntry]) -> Result<Workflow, Vec<Violation>> {
@@ -304,14 +302,21 @@ fn dfs_dependencies(
 ) {
     color[node] = Color::Gray;
     path.push(node);
-    for dep_name in &entries[node].dependencies {
-        if let Some(&dep_index) = first_by_name.get(dep_name.as_str()) {
-            match color[dep_index] {
+    for dependency_name in &entries[node].dependencies {
+        if let Some(&dependency_index) = first_by_name.get(dependency_name.as_str()) {
+            match color[dependency_index] {
                 Color::White => {
-                    dfs_dependencies(entries, first_by_name, dep_index, color, path, cycles);
+                    dfs_dependencies(
+                        entries,
+                        first_by_name,
+                        dependency_index,
+                        color,
+                        path,
+                        cycles,
+                    );
                 }
                 Color::Gray => {
-                    if let Some(cycle_start) = path.iter().position(|&i| i == dep_index) {
+                    if let Some(cycle_start) = path.iter().position(|&i| i == dependency_index) {
                         cycles.push(
                             path[cycle_start..]
                                 .iter()
@@ -369,6 +374,7 @@ fn cycle_path(names: &[String]) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
+    use garage_common::NamedEnum;
     use tempfile::TempDir;
 
     use super::*;
@@ -610,8 +616,8 @@ dependencies = ["write_prd", "setup_environment"]
 
     #[test]
     fn accepts_every_known_model_and_effort() {
-        for model in Model::ALL {
-            for effort in Effort::ALL {
+        for &model in Model::ALL {
+            for &effort in Effort::ALL {
                 let workflow = parse(&format!(
                     "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"{model}\"\neffort = \"{effort}\"\n"
                 ));
@@ -686,13 +692,13 @@ dependencies = ["write_prd", "setup_environment"]
                 violations,
                 [Violation::UnknownModel {
                     step: at(1, "a"),
-                    error: ParseModelError(model.to_owned()),
+                    error: ParseModelError::new(model.to_owned()),
                 }]
             );
             let message = violations[0].to_string();
             assert!(message.contains("step #1 'a'"), "{message}");
             assert!(message.contains(model), "{message}");
-            for known in Model::ALL {
+            for &known in Model::ALL {
                 assert!(message.contains(known.as_str()), "{message}");
             }
         }
@@ -709,7 +715,7 @@ dependencies = ["write_prd", "setup_environment"]
                 violations,
                 [Violation::UnknownEffort {
                     step: at(1, "a"),
-                    error: ParseEffortError(effort.to_owned()),
+                    error: ParseEffortError::new(effort.to_owned()),
                 }]
             );
             assert!(
@@ -871,7 +877,7 @@ dependencies = ["write_prd", "setup_environment"]
                 },
                 Violation::UnknownEffort {
                     step: at(3, "work"),
-                    error: ParseEffortError("extreme".to_owned()),
+                    error: ParseEffortError::new("extreme".to_owned()),
                 },
                 Violation::UnknownDependency {
                     step: at(3, "work"),

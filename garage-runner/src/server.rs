@@ -3,11 +3,11 @@ use std::fmt;
 use std::io;
 use std::path::PathBuf;
 use std::pin::pin;
-use std::sync;
+use std::sync::{self, Arc};
 use std::time::Duration;
 
 use anyhow::Context;
-use garage_common::{ProjectFilter, Task, TaskFilter, TaskStatus, format_error};
+use garage_common::{ProjectFilter, Task, TaskFilter, TaskStatus};
 use garage_executor::{Executor, ExitStatus, Output, Request};
 use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
 use garage_workflow::Workflow;
@@ -19,11 +19,11 @@ use tokio::sync::Mutex;
 use tracing::{error, info, warn};
 
 use crate::metadata::TaskMetadata;
-use crate::pool::{Shutdown, StopRequester, Worker};
+use crate::pool::{ReloadResult, Shutdown, StopRequester, Worker};
 
 const TASK_ID: &str = "garage_task_id";
 const PROJECT_ID: &str = "garage_project_id";
-const MAX_RETRIES: u32 = 5;
+const MAX_ATTEMPTS: u32 = 5;
 
 fn task_label(id: i64, name: Option<&str>) -> String {
     match name {
@@ -33,7 +33,7 @@ fn task_label(id: i64, name: Option<&str>) -> String {
 }
 
 pub struct Server {
-    workflow: sync::Mutex<Workflow>,
+    workflow: sync::Mutex<Arc<Workflow>>,
     workflow_path: PathBuf,
     storage: Storage,
     templates: Templates,
@@ -47,7 +47,7 @@ pub struct Job {
     step: StepSpec,
     target: StepSpec,
     dir: PathBuf,
-    workflow: Workflow,
+    workflow: Arc<Workflow>,
 }
 
 struct StepSpec {
@@ -59,7 +59,7 @@ struct StepSpec {
 
 impl StepSpec {
     fn from_step(step: &garage_workflow::Step) -> Self {
-        StepSpec {
+        Self {
             name: step.name().to_owned(),
             prompt: step.prompt().to_owned(),
             model: step.model(),
@@ -68,10 +68,16 @@ impl StepSpec {
     }
 }
 
+enum SaveOutcome {
+    RunEnded,
+    RunContinues,
+    NotSaved,
+}
+
 impl Server {
     pub fn new(workflow: Workflow, workflow_path: PathBuf, storage: Storage) -> Self {
-        Server {
-            workflow: sync::Mutex::new(workflow),
+        Self {
+            workflow: sync::Mutex::new(Arc::new(workflow)),
             workflow_path,
             storage,
             templates: Templates::new(),
@@ -86,21 +92,29 @@ impl Server {
     }
 
     async fn find_jobs(&self, running: &HashSet<i64>, limit: usize) -> anyhow::Result<Vec<Job>> {
-        let workflow = self.workflow.lock().unwrap().clone();
+        let workflow = Arc::clone(&self.workflow.lock().expect("workflow lock"));
         let active = TaskFilter {
             status: Some(TaskStatus::Active),
             ..TaskFilter::default()
         };
         let tasks = self.storage.get_tasks(active).await?;
-        let candidates: Vec<_> = tasks
-            .into_iter()
-            .filter(|task| !running.contains(&task.id))
-            .filter_map(|task| {
-                let target = workflow.step(task.target_step.as_deref()?)?;
-                Some((task, target))
-            })
-            .take(limit)
-            .collect();
+        let mut candidates = Vec::new();
+        for task in tasks {
+            if running.contains(&task.id) {
+                continue;
+            }
+            let Some(target) = task
+                .target_step
+                .as_deref()
+                .and_then(|name| workflow.step(name))
+            else {
+                continue;
+            };
+            candidates.push((task, target));
+            if candidates.len() >= limit {
+                break;
+            }
+        }
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
@@ -133,7 +147,7 @@ impl Server {
                     step: StepSpec::from_step(step),
                     target: StepSpec::from_step(target),
                     dir,
-                    workflow: workflow.clone(),
+                    workflow: Arc::clone(&workflow),
                 })
             })
             .collect()
@@ -214,10 +228,10 @@ impl Server {
         step: &StepSpec,
         outcome: &Outcome,
         stopper: &StopRequester,
-    ) -> bool {
+    ) -> SaveOutcome {
         let fallback_label = task_label(task.id, task.name.as_deref());
         let mut delay = Duration::from_millis(100);
-        for attempt in 0..=MAX_RETRIES {
+        for attempt in 1..=MAX_ATTEMPTS {
             let step_name = step.name.clone();
             let result = self
                 .storage
@@ -241,9 +255,9 @@ impl Server {
                         TaskStatus::Draft => {
                             info!("{label}: finished, now DRAFT: step '{}' failed", step.name);
                         }
-                        _ => return false,
+                        _ => return SaveOutcome::RunContinues,
                     }
-                    return true;
+                    return SaveOutcome::RunEnded;
                 }
                 Ok(SaveStepResult::Unchanged(fresh)) => {
                     let label = task_label(task.id, fresh.name.as_deref());
@@ -259,42 +273,43 @@ impl Server {
                             fresh.status, step.name
                         );
                     }
-                    return true;
+                    return SaveOutcome::RunEnded;
                 }
                 Err(err) => {
                     let step_finished =
                         format!("{fallback_label}: step '{}' finished: {outcome}", step.name);
-                    if attempt < MAX_RETRIES {
+                    if attempt < MAX_ATTEMPTS {
                         warn!(
-                            "{step_finished}, failed to save (attempt {}/{}): {}",
-                            attempt + 1,
-                            MAX_RETRIES,
-                            format_error(&err)
+                            "{step_finished}, failed to save (attempt {attempt}/{MAX_ATTEMPTS}): {}",
+                            garage_common::format_error(&err)
                         );
                         tokio::time::sleep(delay).await;
                         delay = (delay * 2).min(Duration::from_secs(5));
                     } else {
                         error!(
-                            "{step_finished}, failed to save the result after {} attempts: {}",
-                            MAX_RETRIES + 1,
-                            format_error(&err)
+                            "{step_finished}, failed to save the result after {MAX_ATTEMPTS} attempts: {}",
+                            garage_common::format_error(&err)
                         );
                         error!(
                             "server stopping: failed to save the result of {}: {}",
                             fallback_label,
-                            format_error(&err)
+                            garage_common::format_error(&err)
                         );
                         stopper.request_stop();
                     }
                 }
             }
         }
-        false
+        SaveOutcome::NotSaved
     }
 
     async fn draft_crashed(&self, id: i64, stopper: &StopRequester) {
-        let step_name = self.running_steps.lock().unwrap().remove(&id);
-        self.open_runs.lock().unwrap().remove(&id);
+        let step_name = self
+            .running_steps
+            .lock()
+            .expect("running_steps lock")
+            .remove(&id);
+        self.open_runs.lock().expect("open_runs lock").remove(&id);
         match self
             .storage
             .save_step_result(id, |fresh| {
@@ -329,12 +344,12 @@ impl Server {
             Err(err) => {
                 error!(
                     "task {id}: crashed, failed to read the task: {}",
-                    format_error(&err)
+                    garage_common::format_error(&err)
                 );
                 error!(
                     "server stopping: failed to save the result of {}: {}",
                     task_label(id, None),
-                    format_error(&err)
+                    garage_common::format_error(&err)
                 );
                 stopper.request_stop();
             }
@@ -352,7 +367,10 @@ impl Worker for Server {
 
     async fn next_jobs(&self, running: &HashSet<i64>, limit: usize) -> Vec<Job> {
         self.find_jobs(running, limit).await.unwrap_or_else(|err| {
-            error!("failed to read tasks: {}", format_error(err.as_ref()));
+            error!(
+                "failed to read tasks: {}",
+                garage_common::format_error(err.as_ref())
+            );
             Vec::new()
         })
     }
@@ -368,9 +386,13 @@ impl Worker for Server {
         let label = task_label(task.id, task.name.as_deref());
         self.running_steps
             .lock()
-            .unwrap()
+            .expect("running_steps lock")
             .insert(task.id, step.name.clone());
-        let first_step = self.open_runs.lock().unwrap().insert(task.id);
+        let first_step = self
+            .open_runs
+            .lock()
+            .expect("open_runs lock")
+            .insert(task.id);
         if first_step {
             info!("{label}: started, target step '{}'", target.name);
         }
@@ -380,27 +402,33 @@ impl Worker for Server {
             Ok(request) => self.execute(&label, &step.name, request, shutdown).await,
             Err(err) => Outcome::Failed(err),
         };
-        let run_ended = self.save_with_retry(&task, &step, &outcome, &stop).await;
-        if run_ended {
-            self.open_runs.lock().unwrap().remove(&task.id);
+        let save_outcome = self.save_with_retry(&task, &step, &outcome, &stop).await;
+        if matches!(save_outcome, SaveOutcome::RunEnded) {
+            self.open_runs
+                .lock()
+                .expect("open_runs lock")
+                .remove(&task.id);
         }
-        self.running_steps.lock().unwrap().remove(&task.id);
+        self.running_steps
+            .lock()
+            .expect("running_steps lock")
+            .remove(&task.id);
     }
 
     async fn job_crashed(&self, id: i64, stop: StopRequester) {
         self.draft_crashed(id, &stop).await;
     }
 
-    fn reload(&self) -> bool {
+    fn reload(&self) -> ReloadResult {
         match Workflow::load(&self.workflow_path) {
             Ok(new) => {
-                *self.workflow.lock().unwrap() = new;
+                *self.workflow.lock().expect("workflow lock") = Arc::new(new);
                 info!("workflow '{}' loaded", self.workflow_path.display());
-                true
+                ReloadResult::Applied
             }
             Err(err) => {
-                error!("{}", format_error(&err));
-                false
+                error!("{}", garage_common::format_error(&err));
+                ReloadResult::Failed
             }
         }
     }
@@ -412,7 +440,7 @@ impl Templates {
     fn new() -> Self {
         let mut environment = Environment::new();
         environment.set_undefined_behavior(UndefinedBehavior::Strict);
-        Templates(environment)
+        Self(environment)
     }
 
     fn render(
@@ -437,19 +465,19 @@ enum Outcome {
 
 impl Outcome {
     fn succeeded(&self) -> bool {
-        matches!(self, Outcome::Exited(ExitStatus::Code(0)))
+        matches!(self, Self::Exited(ExitStatus::Code(0)))
     }
 }
 
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Outcome::Exited(ExitStatus::Code(0)) => f.write_str("success"),
-            Outcome::Exited(ExitStatus::Code(code)) => write!(f, "exit code {code}"),
-            Outcome::Exited(ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
-            Outcome::Exited(ExitStatus::Unknown) => f.write_str("unknown exit status"),
-            Outcome::Interrupted => f.write_str("interrupted"),
-            Outcome::Failed(err) => f.write_str(&format_error(err.as_ref())),
+            Self::Exited(ExitStatus::Code(0)) => f.write_str("success"),
+            Self::Exited(ExitStatus::Code(code)) => write!(f, "exit code {code}"),
+            Self::Exited(ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
+            Self::Exited(ExitStatus::Unknown) => f.write_str("unknown exit status"),
+            Self::Interrupted => f.write_str("interrupted"),
+            Self::Failed(err) => f.write_str(&garage_common::format_error(err.as_ref())),
         }
     }
 }

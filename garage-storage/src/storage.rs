@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use garage_common::{
-    NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig, Task,
-    TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
+    NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, StorageConfig,
+    Task, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
 };
 use serde_json::Value;
 use sqlx::Acquire;
@@ -512,7 +512,7 @@ impl TryFrom<ProjectRow> for Project {
     type Error = StorageError;
 
     fn try_from(row: ProjectRow) -> Result<Self, Self::Error> {
-        Ok(Project {
+        Ok(Self {
             id: row.id,
             name: row.name,
             directory: row.directory,
@@ -551,7 +551,7 @@ impl TryFrom<TaskRow> for Task {
             .transpose()
             .map_err(|source| StorageError::InvalidMetadata { id, source })?;
 
-        Ok(Task {
+        Ok(Self {
             id,
             project_id: row.project_id,
             name: row.name,

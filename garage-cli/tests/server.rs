@@ -53,14 +53,20 @@ const WRITE_PRD: &str = "/prd prd/feat-x.md";
 const SETUP_ENVIRONMENT: &str = "run init.sh script to set up environment.";
 const WRITE_CODE: &str = "Implement prd/feat-x.md PRD.";
 
-const DEFAULT_ARGS: &str = "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto";
+const DEFAULT_ARGS: &str = "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto";
 
-#[allow(clippy::unnecessary_wraps)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Option<Value> metadata signature used by Fixture::task"
+)]
 fn alex() -> Option<Value> {
     Some(json!({"user_name": "Alex"}))
 }
 
-#[allow(clippy::unnecessary_wraps)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches the Option<Value> metadata signature used by Fixture::task"
+)]
 fn feature() -> Option<Value> {
     Some(json!({"feature_name": "feat-x", "prd_file": "prd/feat-x.md"}))
 }
@@ -497,8 +503,8 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
     assert_eq!(
         f.runs(),
         [
-            "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x",
-            "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto -w feat-x",
+            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto -w feat-x",
+            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto -w feat-x",
             DEFAULT_ARGS,
             DEFAULT_ARGS,
         ]
@@ -589,7 +595,7 @@ async fn runs_dependencies_in_order_before_target_step() {
     assert_eq!(finished.metadata, task.metadata);
     let runs = f.runs();
     assert!(runs[0].contains("--model claude-haiku-5-5"), "{runs:?}");
-    assert!(runs[1].contains("--model claude-opus-4-6"), "{runs:?}");
+    assert!(runs[1].contains("--model claude-opus-5-5"), "{runs:?}");
     assert!(
         stripped.starts_with(concat!(
             "server started\n",
@@ -928,7 +934,10 @@ async fn picks_up_newly_activated_task_within_interval() {
         .unwrap();
     f.wait_for(draft.id, TaskStatus::Finished, "farewell").await;
 
-    assert!(activated.elapsed() < Duration::from_millis(3500));
+    assert!(
+        activated.elapsed() < Duration::from_millis(3500),
+        "task should run within one poll interval after becoming ACTIVE"
+    );
     aps.stop().await;
 }
 
@@ -1129,7 +1138,10 @@ async fn exits_at_once_on_signal_when_idle() {
         let output = aps.finish().await;
 
         assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-        assert!(signalled.elapsed() < Duration::from_secs(1), "{signal}");
+        assert!(
+            signalled.elapsed() < Duration::from_secs(1),
+            "server should exit promptly after {signal} when no tasks are running"
+        );
     }
 }
 
@@ -1220,7 +1232,10 @@ async fn double_esc_exits_at_once_when_idle() {
     let output = aps.finish().await;
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    assert!(pressed.elapsed() < Duration::from_secs(1));
+    assert!(
+        pressed.elapsed() < Duration::from_secs(1),
+        "server should exit promptly after double-Esc when no tasks are running"
+    );
     let stderr = stderr(&output);
     assert!(
         stderr.contains("task 1: step 'farewell' started"),
@@ -1790,7 +1805,10 @@ async fn sigusr1_reloads_workflow_and_wakes_idle_server() {
     aps.signal(libc::SIGUSR1);
     f.wait_for(task.id, TaskStatus::Finished, "custom").await;
 
-    assert!(reloaded.elapsed() < Duration::from_secs(5));
+    assert!(
+        reloaded.elapsed() < Duration::from_secs(5),
+        "successful reload while idle should wake the poll loop and run the new task promptly"
+    );
     let stderr = stderr(&aps.stop().await);
     assert!(
         stderr.contains("workflow 'garage_workflow.toml' loaded"),

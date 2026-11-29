@@ -199,7 +199,7 @@ Step properties:
 
 - `name` (required)
 - `prompt` (required)
-- `model` (opt, default `claude-opus-4-6`)
+- `model` (opt, default `claude-opus-5-5`)
 - `effort` (opt, default `xhigh`)
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
 

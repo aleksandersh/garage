@@ -26,7 +26,7 @@ struct Db {
 
 impl Db {
     fn new() -> Self {
-        Db {
+        Self {
             dir: TempDir::new().unwrap(),
         }
     }

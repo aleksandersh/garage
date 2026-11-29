@@ -24,17 +24,18 @@ pub struct Request {
 }
 
 impl Request {
-    pub fn new(prompt: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
-        Request {
-            prompt: prompt.into(),
+    pub fn new(prompt: String, dir: PathBuf) -> Self {
+        Self {
+            prompt,
             model: Model::default(),
             effort: Effort::default(),
-            dir: dir.into(),
+            dir,
             worktree: None,
         }
     }
 
     fn claude_args(&self) -> Vec<&str> {
+        use garage_common::NamedEnum;
         let mut args = vec![
             "-p",
             "--model",
@@ -61,10 +62,10 @@ pub enum ExitStatus {
 impl From<process::ExitStatus> for ExitStatus {
     fn from(status: process::ExitStatus) -> Self {
         match status.signal() {
-            Some(signal) => ExitStatus::Signal(signal),
+            Some(signal) => Self::Signal(signal),
             None => match status.code() {
-                Some(code) => ExitStatus::Code(code),
-                None => ExitStatus::Unknown,
+                Some(code) => Self::Code(code),
+                None => Self::Unknown,
             },
         }
     }
@@ -110,8 +111,8 @@ impl CancelSignal {
 
     fn to_signal(self) -> Signal {
         match self {
-            CancelSignal::Interrupt => Signal::INT,
-            CancelSignal::Terminate => Signal::TERM,
+            Self::Interrupt => Signal::INT,
+            Self::Terminate => Signal::TERM,
         }
     }
 }
@@ -148,7 +149,7 @@ impl Executor {
 
     fn with_program(program: impl Into<OsString>, request: Request) -> Self {
         let (sender, signals) = mpsc::unbounded_channel();
-        Executor {
+        Self {
             program: program.into(),
             request,
             cancel: CancelHandle(sender),
@@ -267,7 +268,7 @@ mod tests {
             fs::write(&program, format!("#!/bin/sh\ndir=${{0%/*}}\n{script}\n")).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
             let work = TempDir::new().unwrap();
-            Stub { dir, work }
+            Self { dir, work }
         }
 
         fn path(&self, name: &str) -> PathBuf {
@@ -275,7 +276,7 @@ mod tests {
         }
 
         fn request(&self, prompt: &str) -> Request {
-            Request::new(prompt, self.work.path())
+            Request::new(prompt.to_owned(), self.work.path().to_owned())
         }
 
         fn executor(&self, request: Request) -> Executor {
@@ -297,7 +298,10 @@ mod tests {
         panic!("{} did not appear", path.display());
     }
 
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "sigaction requires unsafe to query signal disposition"
+    )]
     fn disposition(signal: libc::c_int) -> libc::sighandler_t {
         let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
         assert_eq!(
@@ -310,8 +314,8 @@ mod tests {
     #[test]
     fn new_request_uses_defaults() {
         let dir = TempDir::new().unwrap();
-        let request = Request::new("hi", dir.path());
-        assert_eq!(request.model, Model::ClaudeOpus4_6);
+        let request = Request::new("hi".to_owned(), dir.path().to_owned());
+        assert_eq!(request.model, Model::ClaudeOpus5_5);
         assert_eq!(request.effort, Effort::Xhigh);
         assert_eq!(request.dir, dir.path());
         assert_eq!(request.worktree, None);
@@ -383,7 +387,7 @@ mod tests {
 
         assert_eq!(
             defaults.stdout,
-            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n"
+            b"-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n"
         );
         assert_eq!(
             explicit.stdout,
@@ -423,7 +427,7 @@ mod tests {
 
         assert_eq!(
             output.stdout,
-            b"-p\n--model\nclaude-opus-4-6\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n"
+            b"-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n"
         );
     }
 
@@ -501,8 +505,10 @@ mod tests {
     async fn missing_claude_is_a_spawn_error() {
         let dir = TempDir::new().unwrap();
         let work = TempDir::new().unwrap();
-        let executor =
-            Executor::with_program(dir.path().join(PROGRAM), Request::new("hi", work.path()));
+        let executor = Executor::with_program(
+            dir.path().join(PROGRAM),
+            Request::new("hi".to_owned(), work.path().to_owned()),
+        );
 
         let err = executor.run().await.unwrap_err();
 

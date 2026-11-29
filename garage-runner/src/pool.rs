@@ -11,6 +11,12 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::{self, JoinSet};
 use tracing::{error, info};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReloadResult {
+    Applied,
+    Failed,
+}
+
 pub trait Worker: Send + Sync + 'static {
     type Id: Copy + Eq + Hash + Display + Send + Sync + 'static;
     type Job: Send + 'static;
@@ -27,8 +33,8 @@ pub trait Worker: Send + Sync + 'static {
 
     fn job_crashed(&self, id: Self::Id, stop: StopRequester) -> impl Future<Output = ()> + Send;
 
-    fn reload(&self) -> bool {
-        false
+    fn reload(&self) -> ReloadResult {
+        ReloadResult::Failed
     }
 }
 
@@ -56,7 +62,7 @@ pub struct Pool {
 
 impl Pool {
     pub fn new(concurrency: NonZeroUsize, interval: Duration) -> Self {
-        Pool {
+        Self {
             concurrency,
             interval,
         }
@@ -75,7 +81,7 @@ impl Pool {
                     biased;
                     event = events.recv() => match event {
                         Event::Stop(stop) => break 'dispatch stop,
-                        Event::Reload => { worker.reload(); }
+                        Event::Reload => { let _ = worker.reload(); }
                     },
                     Some(()) = stop_rx.recv() => {
                         save_failed = true;
@@ -90,7 +96,7 @@ impl Pool {
                     biased;
                     event = events.recv() => match event {
                         Event::Stop(stop) => break 'dispatch stop,
-                        Event::Reload => { worker.reload(); }
+                        Event::Reload => { let _ = worker.reload(); }
                     },
                     Some(()) = stop_rx.recv() => {
                         save_failed = true;
@@ -107,7 +113,7 @@ impl Pool {
                         event = events.recv() => match event {
                             Event::Stop(stop) => break 'dispatch stop,
                             Event::Reload => {
-                                if worker.reload() {
+                                if worker.reload() == ReloadResult::Applied {
                                     break;
                                 }
                             }
@@ -244,7 +250,7 @@ struct RunningJobs<W: Worker> {
 
 impl<W: Worker> RunningJobs<W> {
     fn new(worker: Arc<W>, stop_requester: StopRequester) -> Self {
-        RunningJobs {
+        Self {
             worker,
             tasks: JoinSet::new(),
             ids: HashMap::new(),
@@ -322,7 +328,7 @@ mod tests {
         active: Arc<Mutex<Vec<u32>>>,
         released: watch::Receiver<HashSet<u32>>,
         actions: UnboundedSender<Action>,
-        reload_result: bool,
+        reload_result: ReloadResult,
         crash_requests_stop: bool,
     }
 
@@ -366,7 +372,7 @@ mod tests {
                     () = async {
                         let _ = released.wait_for(|ids| ids.contains(&job)).await;
                     } => {
-                        self.active.lock().unwrap().retain(|&id| id != job);
+                        self.active.lock().expect("active lock").retain(|&id| id != job);
                         if job == STOP_REQUESTING {
                             shutdown.stop_requester().request_stop();
                         }
@@ -391,7 +397,7 @@ mod tests {
             std::future::ready(())
         }
 
-        fn reload(&self) -> bool {
+        fn reload(&self) -> ReloadResult {
             self.send(Action::Reloaded);
             self.reload_result
         }
@@ -435,7 +441,7 @@ mod tests {
         }
 
         fn add_task(&self, id: u32) {
-            self.active.lock().unwrap().push(id);
+            self.active.lock().expect("active lock").push(id);
         }
 
         fn stop(&self, stop: Stop) {
@@ -450,7 +456,7 @@ mod tests {
     async fn run_pool(
         concurrency: usize,
         active: &[u32],
-        reload_result: bool,
+        reload_result: ReloadResult,
         script: impl AsyncFnOnce(&mut Harness),
     ) -> (bool, Vec<Action>) {
         run_pool_ext(concurrency, active, reload_result, false, script).await
@@ -459,7 +465,7 @@ mod tests {
     async fn run_pool_ext(
         concurrency: usize,
         active: &[u32],
-        reload_result: bool,
+        reload_result: ReloadResult,
         crash_requests_stop: bool,
         script: impl AsyncFnOnce(&mut Harness),
     ) -> (bool, Vec<Action>) {
@@ -499,7 +505,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn runs_up_to_concurrency_jobs_at_once() {
-        let (save_failed, rest) = run_pool(2, &[1, 2, 3], false, async |h| {
+        let (save_failed, rest) = run_pool(2, &[1, 2, 3], ReloadResult::Failed, async |h| {
             assert_eq!(h.next_action().await, Action::Started(1));
             assert_eq!(h.next_action().await, Action::Started(2));
             h.assert_quiet().await;
@@ -521,7 +527,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn does_not_start_a_running_job_again() {
-        let (_, rest) = run_pool(3, &[1], false, async |h| {
+        let (_, rest) = run_pool(3, &[1], ReloadResult::Failed, async |h| {
             assert_eq!(h.next_action().await, Action::Started(1));
             h.assert_quiet().await;
             h.release(1);
@@ -535,7 +541,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn graceful_stop_lets_running_jobs_finish_and_starts_no_new_ones() {
-        let (save_failed, rest) = run_pool(1, &[1, 2], false, async |h| {
+        let (save_failed, rest) = run_pool(1, &[1, 2], ReloadResult::Failed, async |h| {
             assert_eq!(h.next_action().await, Action::Started(1));
             h.stop(Stop::Graceful);
             h.assert_quiet().await;
@@ -549,7 +555,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn cancel_signals_every_running_job() {
-        let (_, rest) = run_pool(2, &[1, 2, 3], false, async |h| {
+        let (_, rest) = run_pool(2, &[1, 2, 3], ReloadResult::Failed, async |h| {
             assert_eq!(h.next_action().await, Action::Started(1));
             assert_eq!(h.next_action().await, Action::Started(2));
             h.stop(Stop::Cancel(CancelSignal::Terminate));
@@ -563,7 +569,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn signals_after_stop_reach_running_jobs() {
-        let (_, rest) = run_pool(1, &[1], false, async |h| {
+        let (_, rest) = run_pool(1, &[1], ReloadResult::Failed, async |h| {
             assert_eq!(h.next_action().await, Action::Started(1));
             h.stop(Stop::Graceful);
             h.assert_quiet().await;
@@ -581,7 +587,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn crashed_job_is_reported_once_and_not_run_again() {
-        let (_, rest) = run_pool(2, &[CRASHING], false, async |h| {
+        let (_, rest) = run_pool(2, &[CRASHING], ReloadResult::Failed, async |h| {
             assert_eq!(h.next_action().await, Action::Started(CRASHING));
             assert_eq!(h.next_action().await, Action::Crashed(CRASHING));
             h.assert_quiet().await;
@@ -594,7 +600,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn successful_reload_while_idle_wakes_pool() {
-        let (_, rest) = run_pool(2, &[], true, async |h| {
+        let (_, rest) = run_pool(2, &[], ReloadResult::Applied, async |h| {
             h.assert_quiet().await;
             h.add_task(1);
             h.reload();
@@ -611,7 +617,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn failed_reload_while_idle_keeps_waiting() {
-        let (_, rest) = run_pool(2, &[], false, async |h| {
+        let (_, rest) = run_pool(2, &[], ReloadResult::Failed, async |h| {
             h.assert_quiet().await;
             h.add_task(1);
             h.reload();
@@ -625,14 +631,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_request_from_job_drains_and_returns_true() {
-        let (save_failed, rest) = run_pool(2, &[1, STOP_REQUESTING, 3], false, async |h| {
-            assert_eq!(h.next_action().await, Action::Started(1));
-            assert_eq!(h.next_action().await, Action::Started(STOP_REQUESTING));
-            h.release(STOP_REQUESTING);
-            assert_eq!(h.next_action().await, Action::Finished(STOP_REQUESTING));
-            h.assert_quiet().await;
-            h.release(1);
-        })
+        let (save_failed, rest) = run_pool(
+            2,
+            &[1, STOP_REQUESTING, 3],
+            ReloadResult::Failed,
+            async |h| {
+                assert_eq!(h.next_action().await, Action::Started(1));
+                assert_eq!(h.next_action().await, Action::Started(STOP_REQUESTING));
+                h.release(STOP_REQUESTING);
+                assert_eq!(h.next_action().await, Action::Finished(STOP_REQUESTING));
+                h.assert_quiet().await;
+                h.release(1);
+            },
+        )
         .await;
 
         assert!(save_failed);
@@ -641,14 +652,15 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_request_from_crash_handler_drains_and_returns_true() {
-        let (save_failed, rest) = run_pool_ext(2, &[1, CRASHING], false, true, async |h| {
-            assert_eq!(h.next_action().await, Action::Started(1));
-            assert_eq!(h.next_action().await, Action::Started(CRASHING));
-            assert_eq!(h.next_action().await, Action::Crashed(CRASHING));
-            h.assert_quiet().await;
-            h.release(1);
-        })
-        .await;
+        let (save_failed, rest) =
+            run_pool_ext(2, &[1, CRASHING], ReloadResult::Failed, true, async |h| {
+                assert_eq!(h.next_action().await, Action::Started(1));
+                assert_eq!(h.next_action().await, Action::Started(CRASHING));
+                assert_eq!(h.next_action().await, Action::Crashed(CRASHING));
+                h.assert_quiet().await;
+                h.release(1);
+            })
+            .await;
 
         assert!(save_failed);
         assert_eq!(rest, [Action::Finished(1)]);
@@ -656,13 +668,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn stop_request_starts_no_queued_job() {
-        let (save_failed, rest) = run_pool(1, &[STOP_REQUESTING, 2], false, async |h| {
-            assert_eq!(h.next_action().await, Action::Started(STOP_REQUESTING));
-            h.release(STOP_REQUESTING);
-            assert_eq!(h.next_action().await, Action::Finished(STOP_REQUESTING));
-            h.assert_quiet().await;
-        })
-        .await;
+        let (save_failed, rest) =
+            run_pool(1, &[STOP_REQUESTING, 2], ReloadResult::Failed, async |h| {
+                assert_eq!(h.next_action().await, Action::Started(STOP_REQUESTING));
+                h.release(STOP_REQUESTING);
+                assert_eq!(h.next_action().await, Action::Finished(STOP_REQUESTING));
+                h.assert_quiet().await;
+            })
+            .await;
 
         assert!(save_failed);
         assert!(rest.is_empty(), "{rest:?}");
@@ -670,7 +683,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn reload_while_running_does_not_interrupt() {
-        let (_, rest) = run_pool(1, &[1], true, async |h| {
+        let (_, rest) = run_pool(1, &[1], ReloadResult::Applied, async |h| {
             assert_eq!(h.next_action().await, Action::Started(1));
             h.reload();
             assert_eq!(h.next_action().await, Action::Reloaded);

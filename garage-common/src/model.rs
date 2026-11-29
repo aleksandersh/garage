@@ -1,32 +1,38 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::named_enum::{self, NamedEnum, ParseNamedEnumError};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Model {
-    #[default]
     ClaudeOpus4_6,
     ClaudeFable5_1,
+    #[default]
     ClaudeOpus5_5,
     ClaudeSonnet5_5,
     ClaudeHaiku5_5,
+    ClaudeFable5_2,
 }
 
-impl Model {
-    pub const ALL: [Model; 5] = [
-        Model::ClaudeOpus4_6,
-        Model::ClaudeFable5_1,
-        Model::ClaudeOpus5_5,
-        Model::ClaudeSonnet5_5,
-        Model::ClaudeHaiku5_5,
+impl NamedEnum for Model {
+    const ALL: &[Self] = &[
+        Self::ClaudeOpus4_6,
+        Self::ClaudeFable5_1,
+        Self::ClaudeOpus5_5,
+        Self::ClaudeSonnet5_5,
+        Self::ClaudeHaiku5_5,
+        Self::ClaudeFable5_2,
     ];
+    const KIND: &str = "model";
 
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
-            Model::ClaudeOpus4_6 => "claude-opus-4-6",
-            Model::ClaudeFable5_1 => "claude-fable-5-1",
-            Model::ClaudeOpus5_5 => "claude-opus-5-5",
-            Model::ClaudeSonnet5_5 => "claude-sonnet-5-5",
-            Model::ClaudeHaiku5_5 => "claude-haiku-5-5",
+            Self::ClaudeOpus4_6 => "claude-opus-4-6",
+            Self::ClaudeFable5_1 => "claude-fable-5-1",
+            Self::ClaudeOpus5_5 => "claude-opus-5-5",
+            Self::ClaudeSonnet5_5 => "claude-sonnet-5-5",
+            Self::ClaudeHaiku5_5 => "claude-haiku-5-5",
+            Self::ClaudeFable5_2 => "claude-fable-5-2",
         }
     }
 }
@@ -38,32 +44,14 @@ impl fmt::Display for Model {
 }
 
 impl FromStr for Model {
-    type Err = ParseModelError;
+    type Err = ParseNamedEnumError<Self>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Model::ALL
-            .into_iter()
-            .find(|model| model.as_str() == s)
-            .ok_or_else(|| ParseModelError(s.to_owned()))
+        named_enum::parse_named_enum(s)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseModelError(pub String);
-
-impl fmt::Display for ParseModelError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let allowed: Vec<&str> = Model::ALL.iter().map(|m| m.as_str()).collect();
-        write!(
-            f,
-            "invalid model '{}': expected one of {}",
-            self.0,
-            allowed.join(", ")
-        )
-    }
-}
-
-impl std::error::Error for ParseModelError {}
+pub type ParseModelError = ParseNamedEnumError<Model>;
 
 #[cfg(test)]
 mod tests {
@@ -71,7 +59,7 @@ mod tests {
 
     #[test]
     fn model_round_trips_through_strings() {
-        for model in Model::ALL {
+        for &model in Model::ALL {
             assert_eq!(model.as_str().parse::<Model>(), Ok(model));
             assert_eq!(model.to_string(), model.as_str());
         }
@@ -80,13 +68,11 @@ mod tests {
     #[test]
     fn unknown_model_lists_allowed_values() {
         let err = "gpt-4".parse::<Model>().unwrap_err();
-        assert_eq!(err, ParseModelError("gpt-4".to_owned()));
+        assert_eq!(err, ParseModelError::new("gpt-4".to_owned()));
         let message = err.to_string();
         assert!(message.contains("'gpt-4'"), "{message}");
-        assert!(
-            message.ends_with(&Model::ALL.map(Model::as_str).join(", ")),
-            "{message}"
-        );
+        let all: Vec<&str> = Model::ALL.iter().map(|m| m.as_str()).collect();
+        assert!(message.ends_with(&all.join(", ")), "{message}");
     }
 
     #[test]
@@ -103,7 +89,7 @@ mod tests {
     }
 
     #[test]
-    fn default_model_is_claude_opus_4_6() {
-        assert_eq!(Model::default().as_str(), "claude-opus-4-6");
+    fn default_model_is_claude_opus_5_5() {
+        assert_eq!(Model::default().as_str(), "claude-opus-5-5");
     }
 }

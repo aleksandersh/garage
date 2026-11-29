@@ -12,7 +12,7 @@ struct Db {
 
 impl Db {
     fn new() -> Self {
-        let db = Db {
+        let db = Self {
             dir: TempDir::new().unwrap(),
         };
         let work = db.dir.path().join("work");

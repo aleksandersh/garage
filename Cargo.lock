@@ -430,7 +430,6 @@ dependencies = [
 name = "garage-executor"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "garage-common",
  "libc",
  "rustix",
@@ -476,11 +475,9 @@ dependencies = [
 name = "garage-workflow"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "garage-common",
  "minijinja",
  "serde",
- "serde_json",
  "tempfile",
  "thiserror",
  "toml",

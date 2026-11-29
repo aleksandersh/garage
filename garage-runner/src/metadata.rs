@@ -43,7 +43,7 @@ pub enum MetadataError {
 impl TaskMetadata {
     pub fn parse(metadata: Option<&Value>, workflow: &Workflow) -> Result<Self, MetadataError> {
         let Some(Value::Object(properties)) = metadata else {
-            return Ok(TaskMetadata::default());
+            return Ok(Self::default());
         };
         let mut variables = properties.clone();
         let task = Overrides::take(&mut variables, "")?;
@@ -55,7 +55,7 @@ impl TaskMetadata {
             }
         }
         let worktree = read_worktree(&variables)?;
-        Ok(TaskMetadata {
+        Ok(Self {
             variables,
             worktree,
             task,
@@ -86,7 +86,7 @@ impl Overrides {
     fn take(properties: &mut Map<String, Value>, prefix: &str) -> Result<Self, MetadataError> {
         let model = properties
             .remove(MODEL)
-            .map(|value| parse(value, ParseModelError))
+            .map(|value| parse(value, ParseModelError::new))
             .transpose()
             .map_err(|error| MetadataError::Model {
                 key: format!("{prefix}{MODEL}"),
@@ -94,13 +94,13 @@ impl Overrides {
             })?;
         let effort = properties
             .remove(EFFORT)
-            .map(|value| parse(value, ParseEffortError))
+            .map(|value| parse(value, ParseEffortError::new))
             .transpose()
             .map_err(|error| MetadataError::Effort {
                 key: format!("{prefix}{EFFORT}"),
                 error,
             })?;
-        Ok(Overrides { model, effort })
+        Ok(Self { model, effort })
     }
 }
 
@@ -305,14 +305,14 @@ effort = "high"
             error(&json!({"model": "gpt-4"})),
             MetadataError::Model {
                 key: "model".to_owned(),
-                error: ParseModelError("gpt-4".to_owned()),
+                error: ParseModelError::new("gpt-4".to_owned()),
             }
         );
         assert_eq!(
             error(&json!({"effort": "extreme"})),
             MetadataError::Effort {
                 key: "effort".to_owned(),
-                error: ParseEffortError("extreme".to_owned()),
+                error: ParseEffortError::new("extreme".to_owned()),
             }
         );
     }
@@ -323,14 +323,14 @@ effort = "high"
             error(&json!({"code": {"model": "CLAUDE-OPUS-4-6"}})),
             MetadataError::Model {
                 key: "code.model".to_owned(),
-                error: ParseModelError("CLAUDE-OPUS-4-6".to_owned()),
+                error: ParseModelError::new("CLAUDE-OPUS-4-6".to_owned()),
             }
         );
         assert_eq!(
             error(&json!({"prd": {"effort": "HIGH"}})),
             MetadataError::Effort {
                 key: "prd.effort".to_owned(),
-                error: ParseEffortError("HIGH".to_owned()),
+                error: ParseEffortError::new("HIGH".to_owned()),
             }
         );
     }
@@ -343,7 +343,7 @@ effort = "high"
             err,
             MetadataError::Model {
                 key: "model".to_owned(),
-                error: ParseModelError("gpt-4".to_owned()),
+                error: ParseModelError::new("gpt-4".to_owned()),
             }
         );
     }
@@ -363,13 +363,13 @@ effort = "high"
             let err = error(&metadata);
 
             assert!(
-                matches!(&err, MetadataError::Model { error, .. } if error.0 == shown),
+                matches!(&err, MetadataError::Model { error, .. } if error.value == shown),
                 "{err:?}"
             );
         }
         assert!(matches!(
             error(&json!({"effort": {"prd": "low"}})),
-            MetadataError::Effort { error, .. } if error.0 == "{\"prd\":\"low\"}"
+            MetadataError::Effort { error, .. } if error.value == "{\"prd\":\"low\"}"
         ));
     }
 

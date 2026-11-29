@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![expect(
+    dead_code,
+    reason = "shared test helpers are not all used in every test file"
+)]
 
 use std::env;
 use std::ffi::OsString;
@@ -68,7 +71,7 @@ impl Fixture {
             directory: canonical(&work),
         };
         let project_id = storage.create_project(project).await.unwrap().id;
-        Fixture {
+        Self {
             dir,
             storage,
             project_id,
@@ -233,10 +236,13 @@ impl Aps {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        Aps { child: Some(child) }
+        Self { child: Some(child) }
     }
 
-    #[allow(unsafe_code)]
+    #[expect(
+        unsafe_code,
+        reason = "libc::kill requires unsafe to send a signal to a process"
+    )]
     pub fn signal(&self, signal: libc::c_int) {
         let pid = self.child.as_ref().unwrap().id() as libc::pid_t;
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
@@ -303,7 +309,10 @@ pub async fn wait_until(mut condition: impl FnMut() -> bool) {
     }
 }
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "libc::kill with signal 0 is the standard way to check if a process exists"
+)]
 pub fn is_running(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }

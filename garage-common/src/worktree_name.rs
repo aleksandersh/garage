@@ -25,7 +25,7 @@ impl FromStr for WorktreeName {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         check(s)
-            .map(|()| WorktreeName(s.to_owned()))
+            .map(|()| Self(s.to_owned()))
             .map_err(|rule| ParseWorktreeNameError {
                 name: s.to_owned(),
                 rule,
@@ -48,21 +48,19 @@ pub enum WorktreeNameRule {
 impl fmt::Display for WorktreeNameRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            WorktreeNameRule::NonEmpty => f.write_str("must not be empty"),
-            WorktreeNameRule::MaxLength => write!(f, "must be {MAX_LENGTH} characters or fewer"),
-            WorktreeNameRule::NoLeadingDash => f.write_str("must not start with '-'"),
-            WorktreeNameRule::NoDotSegments => f.write_str("must not contain '.' or '..' segments"),
-            WorktreeNameRule::NoGitSegment => {
+            Self::NonEmpty => f.write_str("must not be empty"),
+            Self::MaxLength => write!(f, "must be {MAX_LENGTH} characters or fewer"),
+            Self::NoLeadingDash => f.write_str("must not start with '-'"),
+            Self::NoDotSegments => f.write_str("must not contain '.' or '..' segments"),
+            Self::NoGitSegment => {
                 write!(f, "must not contain a '{RESERVED_SEGMENT}' segment")
             }
-            WorktreeNameRule::SegmentCharacters => f.write_str(
+            Self::SegmentCharacters => f.write_str(
                 "each '/'-separated segment must be non-empty and contain only letters, digits, \
                  dots, underscores and dashes",
             ),
-            WorktreeNameRule::NoDoubleDot => f.write_str("must not contain '..'"),
-            WorktreeNameRule::NoTrailingDotOrLock => {
-                f.write_str("must not end with '.' or '.lock'")
-            }
+            Self::NoDoubleDot => f.write_str("must not contain '..'"),
+            Self::NoTrailingDotOrLock => f.write_str("must not end with '.' or '.lock'"),
         }
     }
 }

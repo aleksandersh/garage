@@ -1,12 +1,13 @@
+mod commands;
 mod keyboard;
 mod output;
 mod stop;
-mod storage;
 
 use std::env::{self, VarError};
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::str::FromStr;
 use std::time::Duration;
 
 use clap::{Parser, Subcommand};
@@ -14,8 +15,8 @@ use garage_common::{NewProject, ProjectFilter, StorageConfig};
 use garage_runner::RunnerConfig;
 use garage_storage::Storage;
 
-use crate::output::{ProjectJson, TaskJson, print_json};
-use crate::storage::{ProjectCommand, TaskCommand};
+use crate::commands::{ProjectCommand, TaskCommand};
+use crate::output::{ProjectJson, TaskJson};
 
 const INTERVAL_VAR: &str = "GARAGE_RUNNER_INTERVAL";
 const CONCURRENCY_VAR: &str = "GARAGE_RUNNER_CONCURRENCY";
@@ -39,6 +40,11 @@ enum Command {
     #[command(subcommand, about = "Create and list projects")]
     Projects(ProjectCommand),
     #[command(subcommand, about = "Create, update and list tasks")]
+    Tasks(TaskCommand),
+}
+
+enum StorageCommand {
+    Projects(ProjectCommand),
     Tasks(TaskCommand),
 }
 
@@ -68,7 +74,8 @@ async fn main() -> ExitCode {
 async fn run(command: Command) -> anyhow::Result<()> {
     match command {
         Command::Run(args) => run_server(args).await,
-        command => run_storage(command).await,
+        Command::Projects(cmd) => run_storage(StorageCommand::Projects(cmd)).await,
+        Command::Tasks(cmd) => run_storage(StorageCommand::Tasks(cmd)).await,
     }
 }
 
@@ -78,21 +85,25 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .with_target(false)
         .with_level(false)
         .init();
-    let interval = parse_env_u64(INTERVAL_VAR, DEFAULT_INTERVAL)?;
-    let concurrency = parse_env_usize(CONCURRENCY_VAR, DEFAULT_CONCURRENCY)?;
+    let interval = parse_env::<NonZeroU64>(
+        INTERVAL_VAR,
+        NonZeroU64::new(DEFAULT_INTERVAL).expect("default is non-zero"),
+    )?;
+    let concurrency = parse_env::<NonZeroUsize>(
+        CONCURRENCY_VAR,
+        NonZeroUsize::new(DEFAULT_CONCURRENCY).expect("default is non-zero"),
+    )?;
     let storage_config = read_storage_config()?;
     let config = RunnerConfig {
         workflow: args.workflow,
-        interval: Duration::from_secs(interval),
-        concurrency: NonZeroUsize::new(concurrency).ok_or_else(|| {
-            anyhow::anyhow!("{CONCURRENCY_VAR} must be a positive integer, got '0'")
-        })?,
+        interval: Duration::from_secs(interval.get()),
+        concurrency,
     };
-    let events = stop::StopRequests::listen()?;
-    garage_runner::run(config, storage_config, events).await
+    let events = stop::ControlEvents::listen()?;
+    Ok(garage_runner::run(config, storage_config, events).await?)
 }
 
-async fn run_storage(command: Command) -> anyhow::Result<()> {
+async fn run_storage(command: StorageCommand) -> anyhow::Result<()> {
     let config = read_storage_config()?;
     let storage = Storage::connect(&config).await?;
     let result = execute(&storage, command).await;
@@ -100,39 +111,38 @@ async fn run_storage(command: Command) -> anyhow::Result<()> {
     result
 }
 
-async fn execute(storage: &Storage, command: Command) -> anyhow::Result<()> {
+async fn execute(storage: &Storage, command: StorageCommand) -> anyhow::Result<()> {
     match command {
-        Command::Projects(ProjectCommand::Get { id }) => {
+        StorageCommand::Projects(ProjectCommand::Get { id }) => {
             let projects = storage.get_projects(ProjectFilter { id }).await?;
-            print_json(&projects.iter().map(ProjectJson::from).collect::<Vec<_>>())
+            output::print_json(&projects.iter().map(ProjectJson::from).collect::<Vec<_>>())
         }
-        Command::Projects(ProjectCommand::Add { name, directory }) => {
+        StorageCommand::Projects(ProjectCommand::Add { name, directory }) => {
             let project = storage
                 .create_project(NewProject { name, directory })
                 .await?;
-            print_json(&ProjectJson::from(&project))
+            output::print_json(&ProjectJson::from(&project))
         }
-        Command::Tasks(TaskCommand::Get(args)) => {
+        StorageCommand::Tasks(TaskCommand::Get(args)) => {
             let filter: garage_common::TaskFilter = args.into();
             let tasks = storage.get_tasks(filter).await?;
-            print_json(&tasks.iter().map(TaskJson::from).collect::<Vec<_>>())
+            output::print_json(&tasks.iter().map(TaskJson::from).collect::<Vec<_>>())
         }
-        Command::Tasks(TaskCommand::Add(args)) => {
+        StorageCommand::Tasks(TaskCommand::Add(args)) => {
             let new_task: garage_common::NewTask = args.into();
             let task = storage.create_task(new_task).await?;
-            print_json(&TaskJson::from(&task))
+            output::print_json(&TaskJson::from(&task))
         }
-        Command::Tasks(TaskCommand::Update(args)) => {
+        StorageCommand::Tasks(TaskCommand::Update(args)) => {
             let update: garage_common::TaskUpdate = args.into();
             let task = storage.update_task(update).await?;
-            print_json(&TaskJson::from(&task))
+            output::print_json(&TaskJson::from(&task))
         }
-        Command::Tasks(TaskCommand::AddProperty(args)) => {
+        StorageCommand::Tasks(TaskCommand::AddProperty(args)) => {
             let property: garage_common::TaskProperty = args.into();
             let task = storage.set_task_property(property).await?;
-            print_json(&TaskJson::from(&task))
+            output::print_json(&TaskJson::from(&task))
         }
-        Command::Run(_) => unreachable!(),
     }
 }
 
@@ -146,10 +156,10 @@ fn read_storage_config() -> anyhow::Result<StorageConfig> {
         }
     }
     match env::var(StorageConfig::MAX_CONNECTIONS_VAR) {
-        Ok(val) => {
-            config.max_connections = val.parse::<NonZeroU32>().map_err(|_| {
+        Ok(value) => {
+            config.max_connections = value.parse::<NonZeroU32>().map_err(|_| {
                 anyhow::anyhow!(
-                    "{} must be a positive integer, got '{val}'",
+                    "{} must be a positive integer, got '{value}'",
                     StorageConfig::MAX_CONNECTIONS_VAR
                 )
             })?;
@@ -165,33 +175,11 @@ fn read_storage_config() -> anyhow::Result<StorageConfig> {
     Ok(config)
 }
 
-fn parse_env_u64(name: &str, default: u64) -> anyhow::Result<u64> {
+fn parse_env<T: FromStr>(name: &str, default: T) -> anyhow::Result<T> {
     match env::var(name) {
-        Ok(val) => {
-            let value: u64 = val
-                .parse()
-                .map_err(|_| anyhow::anyhow!("{name} must be a positive integer, got '{val}'"))?;
-            if value == 0 {
-                anyhow::bail!("{name} must be a positive integer, got '0'");
-            }
-            Ok(value)
-        }
-        Err(VarError::NotPresent) => Ok(default),
-        Err(VarError::NotUnicode(_)) => anyhow::bail!("{name} is not valid Unicode"),
-    }
-}
-
-fn parse_env_usize(name: &str, default: usize) -> anyhow::Result<usize> {
-    match env::var(name) {
-        Ok(val) => {
-            let value: usize = val
-                .parse()
-                .map_err(|_| anyhow::anyhow!("{name} must be a positive integer, got '{val}'"))?;
-            if value == 0 {
-                anyhow::bail!("{name} must be a positive integer, got '0'");
-            }
-            Ok(value)
-        }
+        Ok(value) => value
+            .parse()
+            .map_err(|_| anyhow::anyhow!("{name} must be a positive integer, got '{value}'")),
         Err(VarError::NotPresent) => Ok(default),
         Err(VarError::NotUnicode(_)) => anyhow::bail!("{name} is not valid Unicode"),
     }

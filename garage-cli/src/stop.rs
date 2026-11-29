@@ -4,14 +4,14 @@ use tokio::signal::unix::{self, Signal, SignalKind};
 
 use crate::keyboard::{KeyEvent, Keyboard};
 
-pub struct StopRequests {
+pub struct ControlEvents {
     interrupts: Signal,
     terminations: Signal,
     usr1: Signal,
     keyboard: Keyboard,
 }
 
-impl StopRequests {
+impl ControlEvents {
     pub fn listen() -> anyhow::Result<Self> {
         let interrupts =
             unix::signal(SignalKind::interrupt()).context("failed to listen for signals")?;
@@ -20,7 +20,7 @@ impl StopRequests {
         let usr1 =
             unix::signal(SignalKind::user_defined1()).context("failed to listen for signals")?;
         let keyboard = Keyboard::listen().context("failed to listen for keys")?;
-        Ok(StopRequests {
+        Ok(Self {
             interrupts,
             terminations,
             usr1,
@@ -29,7 +29,7 @@ impl StopRequests {
     }
 }
 
-impl EventSource for StopRequests {
+impl EventSource for ControlEvents {
     async fn recv(&mut self) -> Event {
         tokio::select! {
             biased;

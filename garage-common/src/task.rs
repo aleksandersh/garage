@@ -4,6 +4,8 @@ use std::str::FromStr;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
+use crate::named_enum::{self, NamedEnum, ParseNamedEnumError};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum TaskStatus {
     #[default]
@@ -13,20 +15,16 @@ pub enum TaskStatus {
     Cancelled,
 }
 
-impl TaskStatus {
-    pub const ALL: [TaskStatus; 4] = [
-        TaskStatus::Draft,
-        TaskStatus::Active,
-        TaskStatus::Finished,
-        TaskStatus::Cancelled,
-    ];
+impl NamedEnum for TaskStatus {
+    const ALL: &[Self] = &[Self::Draft, Self::Active, Self::Finished, Self::Cancelled];
+    const KIND: &str = "task status";
 
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
-            TaskStatus::Draft => "DRAFT",
-            TaskStatus::Active => "ACTIVE",
-            TaskStatus::Finished => "FINISHED",
-            TaskStatus::Cancelled => "CANCELLED",
+            Self::Draft => "DRAFT",
+            Self::Active => "ACTIVE",
+            Self::Finished => "FINISHED",
+            Self::Cancelled => "CANCELLED",
         }
     }
 }
@@ -38,32 +36,14 @@ impl fmt::Display for TaskStatus {
 }
 
 impl FromStr for TaskStatus {
-    type Err = ParseTaskStatusError;
+    type Err = ParseNamedEnumError<Self>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        TaskStatus::ALL
-            .into_iter()
-            .find(|status| status.as_str() == s)
-            .ok_or_else(|| ParseTaskStatusError(s.to_owned()))
+        named_enum::parse_named_enum(s)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseTaskStatusError(pub String);
-
-impl fmt::Display for ParseTaskStatusError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let allowed: Vec<&str> = TaskStatus::ALL.iter().map(|s| s.as_str()).collect();
-        write!(
-            f,
-            "invalid task status '{}': expected one of {}",
-            self.0,
-            allowed.join(", ")
-        )
-    }
-}
-
-impl std::error::Error for ParseTaskStatusError {}
+pub type ParseTaskStatusError = ParseNamedEnumError<TaskStatus>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Task {
@@ -129,7 +109,7 @@ mod tests {
 
     #[test]
     fn status_round_trips_through_strings() {
-        for status in TaskStatus::ALL {
+        for &status in TaskStatus::ALL {
             assert_eq!(status.as_str().parse::<TaskStatus>(), Ok(status));
             assert_eq!(status.to_string(), status.as_str());
         }
@@ -138,7 +118,7 @@ mod tests {
     #[test]
     fn unknown_status_lists_allowed_values() {
         let err = "DONE".parse::<TaskStatus>().unwrap_err();
-        assert_eq!(err, ParseTaskStatusError("DONE".to_owned()));
+        assert_eq!(err, ParseTaskStatusError::new("DONE".to_owned()));
         assert!(
             err.to_string()
                 .contains("DRAFT, ACTIVE, FINISHED, CANCELLED")

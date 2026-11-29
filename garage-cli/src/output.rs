@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use garage_common::{Project, Task};
+use garage_common::{NamedEnum, Project, Task};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -14,7 +14,7 @@ pub struct ProjectJson<'a> {
 
 impl<'a> From<&'a Project> for ProjectJson<'a> {
     fn from(project: &'a Project) -> Self {
-        ProjectJson {
+        Self {
             id: project.id,
             name: project.name.as_deref(),
             directory: &project.directory,
@@ -38,7 +38,7 @@ pub struct TaskJson<'a> {
 
 impl<'a> From<&'a Task> for TaskJson<'a> {
     fn from(task: &'a Task) -> Self {
-        TaskJson {
+        Self {
             id: task.id,
             project_id: task.project_id,
             name: task.name.as_deref(),

@@ -1,6 +1,8 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::named_enum::{self, NamedEnum, ParseNamedEnumError};
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub enum Effort {
     Low,
@@ -11,22 +13,17 @@ pub enum Effort {
     Max,
 }
 
-impl Effort {
-    pub const ALL: [Effort; 5] = [
-        Effort::Low,
-        Effort::Medium,
-        Effort::High,
-        Effort::Xhigh,
-        Effort::Max,
-    ];
+impl NamedEnum for Effort {
+    const ALL: &[Self] = &[Self::Low, Self::Medium, Self::High, Self::Xhigh, Self::Max];
+    const KIND: &str = "effort";
 
-    pub fn as_str(self) -> &'static str {
+    fn as_str(self) -> &'static str {
         match self {
-            Effort::Low => "low",
-            Effort::Medium => "medium",
-            Effort::High => "high",
-            Effort::Xhigh => "xhigh",
-            Effort::Max => "max",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Xhigh => "xhigh",
+            Self::Max => "max",
         }
     }
 }
@@ -38,32 +35,14 @@ impl fmt::Display for Effort {
 }
 
 impl FromStr for Effort {
-    type Err = ParseEffortError;
+    type Err = ParseNamedEnumError<Self>;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Effort::ALL
-            .into_iter()
-            .find(|effort| effort.as_str() == s)
-            .ok_or_else(|| ParseEffortError(s.to_owned()))
+        named_enum::parse_named_enum(s)
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParseEffortError(pub String);
-
-impl fmt::Display for ParseEffortError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let allowed: Vec<&str> = Effort::ALL.iter().map(|e| e.as_str()).collect();
-        write!(
-            f,
-            "invalid effort '{}': expected one of {}",
-            self.0,
-            allowed.join(", ")
-        )
-    }
-}
-
-impl std::error::Error for ParseEffortError {}
+pub type ParseEffortError = ParseNamedEnumError<Effort>;
 
 #[cfg(test)]
 mod tests {
@@ -71,7 +50,7 @@ mod tests {
 
     #[test]
     fn effort_round_trips_through_strings() {
-        for effort in Effort::ALL {
+        for &effort in Effort::ALL {
             assert_eq!(effort.as_str().parse::<Effort>(), Ok(effort));
             assert_eq!(effort.to_string(), effort.as_str());
         }
@@ -80,7 +59,7 @@ mod tests {
     #[test]
     fn unknown_effort_lists_allowed_values() {
         let err = "extreme".parse::<Effort>().unwrap_err();
-        assert_eq!(err, ParseEffortError("extreme".to_owned()));
+        assert_eq!(err, ParseEffortError::new("extreme".to_owned()));
         assert!(err.to_string().contains("low, medium, high, xhigh, max"));
     }
 
