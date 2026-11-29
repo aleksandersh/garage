@@ -64,8 +64,8 @@ impl Fixture {
         };
         let storage = Storage::connect(&config).await.unwrap();
         let project = NewProject {
-            directory: Some(canonical(&work)),
-            ..NewProject::default()
+            name: None,
+            directory: canonical(&work),
         };
         let project_id = storage.create_project(project).await.unwrap().id;
         Fixture {
@@ -172,10 +172,10 @@ impl Fixture {
         self.spawn(args).finish().await
     }
 
-    pub async fn add_project(&self, directory: Option<&str>) -> i64 {
+    pub async fn add_project(&self, directory: &str) -> i64 {
         let project = NewProject {
-            directory: directory.map(str::to_owned),
-            ..NewProject::default()
+            name: None,
+            directory: directory.to_owned(),
         };
         self.storage.create_project(project).await.unwrap().id
     }

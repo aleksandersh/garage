@@ -46,7 +46,7 @@ pub struct Job {
     task: Task,
     step: StepSpec,
     target: StepSpec,
-    dir: Option<PathBuf>,
+    dir: PathBuf,
     workflow: Workflow,
 }
 
@@ -104,7 +104,7 @@ impl Server {
         if candidates.is_empty() {
             return Ok(Vec::new());
         }
-        let directories: HashMap<i64, Option<String>> = self
+        let directories: HashMap<i64, String> = self
             .storage
             .get_projects(ProjectFilter::default())
             .await?
@@ -116,9 +116,8 @@ impl Server {
             .map(|(task, target)| {
                 let dir = directories
                     .get(&task.project_id)
-                    .ok_or(StorageError::ProjectNotFound(task.project_id))?
-                    .as_deref()
-                    .map(PathBuf::from);
+                    .ok_or(StorageError::ProjectNotFound(task.project_id))
+                    .map(PathBuf::from)?;
                 let step = workflow
                     .dependencies(target)
                     .into_iter()
@@ -144,7 +143,7 @@ impl Server {
         &self,
         task: &Task,
         step: &StepSpec,
-        dir: Option<PathBuf>,
+        dir: PathBuf,
         workflow: &Workflow,
     ) -> anyhow::Result<Request> {
         let metadata = TaskMetadata::parse(task.metadata.as_ref(), workflow)?;

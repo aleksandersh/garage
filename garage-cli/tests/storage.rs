@@ -31,6 +31,16 @@ impl Db {
         }
     }
 
+    fn subdir(&self, name: &str) -> String {
+        let path = self.dir.path().join(name);
+        fs::create_dir_all(&path).unwrap();
+        path.canonicalize()
+            .unwrap()
+            .into_os_string()
+            .into_string()
+            .unwrap()
+    }
+
     fn ok(&self, args: &[&str]) -> Value {
         succeeds(&run_cli(self.dir.path(), &[], args))
     }
@@ -95,8 +105,10 @@ fn ids(objects: &Value) -> Vec<i64> {
 
 fn two_projects() -> Db {
     let db = Db::new();
-    db.ok(&["projects", "add", "--name", "Alpha"]);
-    db.ok(&["projects", "add", "--name", "Beta"]);
+    db.subdir("alpha");
+    db.subdir("beta");
+    db.ok(&["projects", "add", "--name", "Alpha", "--directory", "alpha"]);
+    db.ok(&["projects", "add", "--name", "Beta", "--directory", "beta"]);
     db
 }
 
@@ -128,11 +140,19 @@ fn one_task(metadata: &str) -> (Db, Value) {
 #[test]
 fn example_user_flow() {
     let db = Db::new();
+    let dir = db.subdir("backend");
 
-    let project = db.ok(&["projects", "add", "--name", "Backend project"]);
+    let project = db.ok(&[
+        "projects",
+        "add",
+        "--name",
+        "Backend project",
+        "--directory",
+        "backend",
+    ]);
     assert_eq!(
         without_timestamps(&project),
-        json!({"id": 1, "name": "Backend project", "directory": null})
+        json!({"id": 1, "name": "Backend project", "directory": dir})
     );
 
     let task = db.ok(&[
@@ -187,15 +207,21 @@ fn objects_have_exactly_the_contract_keys() {
     for project in db.ok(&["projects", "get"]).as_array().unwrap() {
         assert_keys(project, &PROJECT_KEYS);
     }
-    assert_keys(&db.ok(&["projects", "add"]), &PROJECT_KEYS);
+    db.subdir("extra");
+    assert_keys(
+        &db.ok(&["projects", "add", "--directory", "extra"]),
+        &PROJECT_KEYS,
+    );
 }
 
 #[test]
 fn flag_values_can_follow_an_equals_sign() {
     let db = Db::new();
+    db.subdir("d1");
+    db.subdir("d2");
 
-    let spaced = db.ok(&["projects", "add", "--name", "Alpha"]);
-    let joined = db.ok(&["projects", "add", "--name=Alpha"]);
+    let spaced = db.ok(&["projects", "add", "--name", "Alpha", "--directory", "d1"]);
+    let joined = db.ok(&["projects", "add", "--name=Alpha", "--directory", "d2"]);
 
     assert_eq!(spaced["name"], "Alpha");
     assert_eq!(joined["name"], "Alpha");
@@ -230,14 +256,25 @@ fn get_projects_from_empty_database_returns_empty_array() {
 #[test]
 fn add_project_without_name() {
     let db = Db::new();
+    let dir = db.subdir("work");
 
-    let project = db.ok(&["projects", "add"]);
+    let project = db.ok(&["projects", "add", "--directory", "work"]);
 
     assert_keys(&project, &PROJECT_KEYS);
     assert_eq!(project["name"], Value::Null);
-    assert_eq!(project["directory"], Value::Null);
+    assert_eq!(project["directory"], dir.as_str());
     assert!(project["id"].is_i64());
     assert_recent(&project["created_at"]);
+}
+
+#[test]
+fn add_project_without_directory_is_usage_error() {
+    let db = Db::new();
+
+    let stderr = db.fails(2, &["projects", "add", "--name", "Alpha"]);
+
+    assert!(stderr.contains("--directory"), "{stderr}");
+    assert!(!db.dir.path().join("autopilot.db").exists());
 }
 
 #[test]

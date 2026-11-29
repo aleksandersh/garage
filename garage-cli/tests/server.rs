@@ -781,26 +781,6 @@ async fn finished_task_reruns_toward_new_target_step() {
 }
 
 #[tokio::test]
-async fn runs_in_server_directory_when_project_has_no_directory() {
-    let f = Fixture::new("").await;
-    let project_id = f.add_project(None).await;
-    let task = f
-        .add_task(NewTask {
-            project_id,
-            target_step: Some("farewell".to_owned()),
-            status: Some(TaskStatus::Active),
-            ..NewTask::default()
-        })
-        .await;
-    let aps = f.spawn_with_interval(1, &[]);
-
-    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
-
-    aps.stop().await;
-    assert_eq!(f.cwds(), [f.root()]);
-}
-
-#[tokio::test]
 async fn renders_nested_metadata() {
     let f = Fixture::new("").await;
     f.workflow(&step("review", "Review {{ git.branch }}"));
@@ -1038,7 +1018,7 @@ async fn non_zero_exit_drafts_task_on_its_step() {
 async fn missing_project_directory_drafts_task_without_starting_claude() {
     let f = Fixture::new("").await;
     let gone = f.path("gone");
-    let project_id = f.add_project(gone.to_str()).await;
+    let project_id = f.add_project(gone.to_str().unwrap()).await;
     let task = f
         .add_task(NewTask {
             project_id,
@@ -2217,7 +2197,9 @@ async fn name_change_during_run_is_preserved() {
 #[tokio::test]
 async fn project_change_during_run_is_preserved() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
-    let other_project = f.add_project(None).await;
+    let other_work = f.path("other_work");
+    std::fs::create_dir(&other_work).unwrap();
+    let other_project = f.add_project(other_work.to_str().unwrap()).await;
     let task = f.task(Some("farewell"), None).await;
     let aps = f.spawn_with_interval(1, &[]);
     wait_until(|| f.stub_has("ready")).await;

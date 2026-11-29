@@ -19,7 +19,7 @@ pub enum ProjectCommand {
         #[arg(long, help = "Name of the project")]
         name: Option<String>,
         #[arg(long, value_parser = canonical_directory, help = "Directory of the project, must exist")]
-        directory: Option<String>,
+        directory: String,
     },
 }
 

@@ -19,17 +19,17 @@ pub struct Request {
     pub prompt: String,
     pub model: Model,
     pub effort: Effort,
-    pub dir: Option<PathBuf>,
+    pub dir: PathBuf,
     pub worktree: Option<WorktreeName>,
 }
 
 impl Request {
-    pub fn new(prompt: impl Into<String>) -> Self {
+    pub fn new(prompt: impl Into<String>, dir: impl Into<PathBuf>) -> Self {
         Request {
             prompt: prompt.into(),
             model: Model::default(),
             effort: Effort::default(),
-            dir: None,
+            dir: dir.into(),
             worktree: None,
         }
     }
@@ -165,10 +165,8 @@ impl Executor {
             return Err(ExecutorError::EmptyPrompt);
         }
         let mut command = Command::new(&self.program);
-        if let Some(dir) = &self.request.dir {
-            check_dir(dir)?;
-            command.current_dir(dir);
-        }
+        check_dir(&self.request.dir)?;
+        command.current_dir(&self.request.dir);
         while self.signals.try_recv().is_ok() {}
         let mut child = command
             .args(self.request.claude_args())
@@ -259,6 +257,7 @@ mod tests {
 
     struct Stub {
         dir: TempDir,
+        work: TempDir,
     }
 
     impl Stub {
@@ -267,11 +266,16 @@ mod tests {
             let program = dir.path().join(PROGRAM);
             fs::write(&program, format!("#!/bin/sh\ndir=${{0%/*}}\n{script}\n")).unwrap();
             fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
-            Stub { dir }
+            let work = TempDir::new().unwrap();
+            Stub { dir, work }
         }
 
         fn path(&self, name: &str) -> PathBuf {
             self.dir.path().join(name)
+        }
+
+        fn request(&self, prompt: &str) -> Request {
+            Request::new(prompt, self.work.path())
         }
 
         fn executor(&self, request: Request) -> Executor {
@@ -305,10 +309,11 @@ mod tests {
 
     #[test]
     fn new_request_uses_defaults() {
-        let request = Request::new("hi");
+        let dir = TempDir::new().unwrap();
+        let request = Request::new("hi", dir.path());
         assert_eq!(request.model, Model::ClaudeOpus4_6);
         assert_eq!(request.effort, Effort::Xhigh);
-        assert_eq!(request.dir, None);
+        assert_eq!(request.dir, dir.path());
         assert_eq!(request.worktree, None);
     }
 
@@ -318,8 +323,8 @@ mod tests {
         let work = TempDir::new().unwrap();
 
         stub.run(Request {
-            dir: Some(work.path().to_owned()),
-            ..Request::new("hi")
+            dir: work.path().to_owned(),
+            ..stub.request("hi")
         })
         .await
         .unwrap();
@@ -342,8 +347,8 @@ mod tests {
             (file, io::ErrorKind::NotADirectory),
         ] {
             let request = Request {
-                dir: Some(dir.clone()),
-                ..Request::new("hi")
+                dir: dir.clone(),
+                ..stub.request("hi")
             };
 
             let err = stub.run(request).await.unwrap_err();
@@ -366,12 +371,12 @@ mod tests {
     async fn passes_model_effort_and_auto_permission_mode_to_claude() {
         let stub = Stub::new(r#"printf '%s\n' "$@""#);
 
-        let defaults = stub.run(Request::new("hi")).await.unwrap();
+        let defaults = stub.run(stub.request("hi")).await.unwrap();
         let explicit = stub
             .run(Request {
                 model: Model::ClaudeSonnet5_5,
                 effort: Effort::Low,
-                ..Request::new("hi")
+                ..stub.request("hi")
             })
             .await
             .unwrap();
@@ -390,7 +395,7 @@ mod tests {
     async fn passes_prompt_on_stdin() {
         let stub = Stub::new("cat");
 
-        let output = stub.run(Request::new("hello world")).await.unwrap();
+        let output = stub.run(stub.request("hello world")).await.unwrap();
 
         assert_eq!(output.stdout, b"hello world");
     }
@@ -399,7 +404,7 @@ mod tests {
     async fn passes_prompt_starting_with_dash_on_stdin() {
         let stub = Stub::new("cat");
 
-        let output = stub.run(Request::new("--help")).await.unwrap();
+        let output = stub.run(stub.request("--help")).await.unwrap();
 
         assert_eq!(output.stdout, b"--help");
     }
@@ -411,7 +416,7 @@ mod tests {
         let output = stub
             .run(Request {
                 worktree: Some("feat-x".parse().unwrap()),
-                ..Request::new("hi")
+                ..stub.request("hi")
             })
             .await
             .unwrap();
@@ -426,7 +431,7 @@ mod tests {
     async fn non_zero_exit_is_a_result() {
         let stub = Stub::new("printf out; printf err >&2; exit 3");
 
-        let output = stub.run(Request::new("hi")).await.unwrap();
+        let output = stub.run(stub.request("hi")).await.unwrap();
 
         assert_eq!(
             output,
@@ -442,7 +447,7 @@ mod tests {
     async fn reports_termination_by_signal() {
         let stub = Stub::new("printf partial; kill -KILL $$");
 
-        let output = stub.run(Request::new("hi")).await.unwrap();
+        let output = stub.run(stub.request("hi")).await.unwrap();
 
         assert_eq!(output.status, ExitStatus::Signal(libc::SIGKILL));
         assert_eq!(output.stdout, b"partial");
@@ -452,7 +457,7 @@ mod tests {
     async fn cancel_sends_signal_to_running_claude() {
         for signal in [CancelSignal::Interrupt, CancelSignal::Terminate] {
             let stub = Stub::new(r#"printf partial; touch "$dir/ready"; exec sleep 30"#);
-            let executor = stub.executor(Request::new("hi"));
+            let executor = stub.executor(stub.request("hi"));
             let cancel = executor.cancel_handle();
 
             let (output, ()) = tokio::join!(executor.run(), async {
@@ -469,7 +474,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_before_start_and_after_exit_does_nothing() {
         let stub = Stub::new("sleep 0.2; printf done");
-        let executor = stub.executor(Request::new("hi"));
+        let executor = stub.executor(stub.request("hi"));
         let cancel = executor.cancel_handle();
 
         cancel.interrupt();
@@ -486,7 +491,7 @@ mod tests {
     async fn empty_prompt_is_rejected_without_starting_claude() {
         let stub = Stub::new(r#"touch "$dir/started""#);
 
-        let err = stub.run(Request::new("")).await.unwrap_err();
+        let err = stub.run(stub.request("")).await.unwrap_err();
 
         assert!(matches!(err, ExecutorError::EmptyPrompt), "{err:?}");
         assert!(!stub.path("started").exists());
@@ -495,7 +500,9 @@ mod tests {
     #[tokio::test]
     async fn missing_claude_is_a_spawn_error() {
         let dir = TempDir::new().unwrap();
-        let executor = Executor::with_program(dir.path().join(PROGRAM), Request::new("hi"));
+        let work = TempDir::new().unwrap();
+        let executor =
+            Executor::with_program(dir.path().join(PROGRAM), Request::new("hi", work.path()));
 
         let err = executor.run().await.unwrap_err();
 
@@ -514,7 +521,7 @@ mod tests {
             "head -c 1048576 /dev/zero | tr '\\0' e >&2; head -c 1048576 /dev/zero | tr '\\0' o",
         );
 
-        let output = stub.run(Request::new("hi")).await.unwrap();
+        let output = stub.run(stub.request("hi")).await.unwrap();
 
         assert_eq!(output.status, ExitStatus::Code(0));
         assert!(output.stdout == vec![b'o'; MIB], "{}", output.stdout.len());
@@ -525,7 +532,7 @@ mod tests {
     async fn leaves_host_signal_handling_unchanged() {
         let before = [disposition(libc::SIGINT), disposition(libc::SIGTERM)];
         let stub = Stub::new(r#"touch "$dir/ready"; exec sleep 30"#);
-        let executor = stub.executor(Request::new("hi"));
+        let executor = stub.executor(stub.request("hi"));
         let cancel = executor.cancel_handle();
 
         let (output, ()) = tokio::join!(executor.run(), async {

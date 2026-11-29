@@ -146,9 +146,9 @@ using the step's model and effort (or the task overrides if present).
     - `workflow` - (opt default `garage_workflow.toml`)
 - `garage projects get --id ?`
     - `id` - (opt) get a single project by its ID
-- `garage projects add --name ? --directory`
+- `garage projects add --name ? --directory ?`
     - `name` - (opt) name of the project
-    - `directory` - (opt) directory of the project
+    - `directory` - (required) directory of the project
 - `garage tasks get --project_id ? --id ?`
     - `project_id` - (opt) filter tasks by project_id
     - `id` - (opt) get a single task by its ID
@@ -223,7 +223,7 @@ Library: `garage-storage`
 - projects
     - id: pk, bigint-integer, autoincrement
     - name: text
-    - directory: text
+    - directory: text, not null
     - created_at: datetime-integer
 - tasks
     - id: pk, bigint-integer, autoincrement

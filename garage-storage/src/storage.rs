@@ -7,6 +7,7 @@ use garage_common::{
     TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
 };
 use serde_json::Value;
+use sqlx::Acquire;
 use sqlx::error::ErrorKind;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -16,7 +17,7 @@ const SCHEMA: [&str; 3] = [
     "CREATE TABLE IF NOT EXISTS projects (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT,
-        directory TEXT,
+        directory TEXT NOT NULL,
         created_at INTEGER NOT NULL
     )",
     "CREATE TABLE IF NOT EXISTS tasks (
@@ -160,13 +161,14 @@ impl Storage {
     }
 
     async fn create_schema(&self) -> Result<(), sqlx::Error> {
-        let mut tx = self.pool.begin().await?;
+        let mut conn = self.pool.acquire().await?;
 
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut *conn)
             .await?;
 
         if version < 1 {
+            let mut tx = conn.begin().await?;
             for statement in SCHEMA {
                 sqlx::query(statement).execute(&mut *tx).await?;
             }
@@ -183,9 +185,36 @@ impl Storage {
             sqlx::query("PRAGMA user_version = 1")
                 .execute(&mut *tx)
                 .await?;
+            tx.commit().await?;
         }
 
-        tx.commit().await
+        if version < 2 {
+            sqlx::query("PRAGMA foreign_keys = OFF")
+                .execute(&mut *conn)
+                .await?;
+            let mut tx = conn.begin().await?;
+            for statement in [
+                "CREATE TABLE IF NOT EXISTS projects_new (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT,
+                    directory TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                )",
+                "INSERT OR IGNORE INTO projects_new (id, name, directory, created_at)
+                    SELECT id, name, directory, created_at FROM projects",
+                "DROP TABLE projects",
+                "ALTER TABLE projects_new RENAME TO projects",
+                "PRAGMA user_version = 2",
+            ] {
+                sqlx::query(statement).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            sqlx::query("PRAGMA foreign_keys = ON")
+                .execute(&mut *conn)
+                .await?;
+        }
+
+        Ok(())
     }
 
     pub async fn close(&self) {
@@ -199,7 +228,7 @@ impl Storage {
             project_columns!()
         ))
         .bind(project.name)
-        .bind(project.directory)
+        .bind(&project.directory)
         .bind(now())
         .fetch_one(&self.pool)
         .await?;
@@ -475,7 +504,7 @@ fn parse_passed_steps(raw: Option<&str>, task_id: i64) -> Result<Vec<String>, St
 struct ProjectRow {
     id: i64,
     name: Option<String>,
-    directory: Option<String>,
+    directory: String,
     created_at: i64,
 }
 

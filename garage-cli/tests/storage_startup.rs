@@ -63,7 +63,7 @@ async fn rerun_keeps_existing_rows() {
     let project = storage
         .create_project(NewProject {
             name: Some("Alpha".to_owned()),
-            ..NewProject::default()
+            directory: "/work/alpha".to_owned(),
         })
         .await
         .unwrap();

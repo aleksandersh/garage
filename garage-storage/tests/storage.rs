@@ -33,10 +33,17 @@ fn assert_recent(at: DateTime<Utc>) {
     assert_eq!(at.timestamp_subsec_nanos(), 0, "{at}");
 }
 
+fn project(directory: &str) -> NewProject {
+    NewProject {
+        name: None,
+        directory: directory.to_owned(),
+    }
+}
+
 fn named(name: &str) -> NewProject {
     NewProject {
         name: Some(name.to_owned()),
-        ..NewProject::default()
+        directory: "/work/test".to_owned(),
     }
 }
 
@@ -111,7 +118,7 @@ async fn connect_to_missing_directory_reports_url() {
 async fn connect_sets_schema_version() {
     let f = fixture().await;
     let version = f.storage.schema_version().await.unwrap();
-    assert_eq!(version, 1);
+    assert_eq!(version, 2);
 }
 
 #[tokio::test]
@@ -127,7 +134,7 @@ async fn connect_enables_wal_mode() {
 }
 
 #[tokio::test]
-async fn connect_adds_directory_to_old_projects_table() {
+async fn connect_migrates_old_projects_table_with_directory() {
     let dir = TempDir::new().unwrap();
     let config = StorageConfig {
         url: format!("sqlite://{}", dir.path().join("old.db").display()),
@@ -150,13 +157,21 @@ async fn connect_adds_directory_to_old_projects_table() {
         .execute(&pool)
         .await
         .unwrap();
+    sqlx::query("ALTER TABLE projects ADD COLUMN directory TEXT")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE projects SET directory = '/work/old' WHERE id = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
     pool.close().await;
 
     let storage = Storage::connect(&config).await.unwrap();
     storage
         .create_project(NewProject {
             name: Some("New".to_owned()),
-            directory: Some("/work/new".to_owned()),
+            directory: "/work/new".to_owned(),
         })
         .await
         .unwrap();
@@ -169,11 +184,11 @@ async fn connect_adds_directory_to_old_projects_table() {
         .unwrap();
     let names_and_directories: Vec<_> = projects
         .iter()
-        .map(|project| (project.name.as_deref(), project.directory.as_deref()))
+        .map(|project| (project.name.as_deref(), project.directory.as_str()))
         .collect();
     assert_eq!(
         names_and_directories,
-        [(Some("Old"), None), (Some("New"), Some("/work/new"))]
+        [(Some("Old"), "/work/old"), (Some("New"), "/work/new")]
     );
 }
 
@@ -204,7 +219,7 @@ async fn connect_renames_stage_to_target_step_in_old_tasks_table() {
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         )",
-        "INSERT INTO projects (name, created_at) VALUES ('Old', 1700000000)",
+        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
         "INSERT INTO tasks (project_id, name, status, stage, created_at, updated_at)
          VALUES (1, 'Old task', 'ACTIVE', 'review', 1700000000, 1700000000)",
     ] {
@@ -264,7 +279,7 @@ async fn connect_renames_step_to_target_step_and_adds_passed_steps() {
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
         )",
-        "INSERT INTO projects (name, created_at) VALUES ('Old', 1700000000)",
+        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
         "INSERT INTO tasks (project_id, name, status, step, metadata, created_at, updated_at)
          VALUES (1, 'Old task', 'ACTIVE', 'write_code', jsonb('{\"k\": 1}'), 1700000000, 1700000000)",
     ] {
@@ -299,7 +314,7 @@ async fn create_project_with_name() {
 
     assert_eq!(project.id, 1);
     assert_eq!(project.name.as_deref(), Some("Alpha"));
-    assert_eq!(project.directory, None);
+    assert_eq!(project.directory, "/work/test");
     assert_recent(project.created_at);
 }
 
@@ -310,13 +325,13 @@ async fn create_project_with_directory() {
     let created = f
         .storage
         .create_project(NewProject {
-            directory: Some("/work/alpha".to_owned()),
+            directory: "/work/alpha".to_owned(),
             ..named("Alpha")
         })
         .await
         .unwrap();
 
-    assert_eq!(created.directory.as_deref(), Some("/work/alpha"));
+    assert_eq!(created.directory, "/work/alpha");
     assert_eq!(
         f.storage
             .get_projects(ProjectFilter::default())
@@ -329,12 +344,13 @@ async fn create_project_with_directory() {
 #[tokio::test]
 async fn create_project_without_name() {
     let f = fixture().await;
-    let project = f
+    let p = f
         .storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/unnamed"))
         .await
         .unwrap();
-    assert_eq!(project.name, None);
+    assert_eq!(p.name, None);
+    assert_eq!(p.directory, "/work/unnamed");
 }
 
 async fn two_projects() -> (Fixture, [Project; 2]) {
@@ -342,7 +358,7 @@ async fn two_projects() -> (Fixture, [Project; 2]) {
     let alpha = f.storage.create_project(named("Alpha")).await.unwrap();
     let unnamed = f
         .storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/unnamed"))
         .await
         .unwrap();
     (f, [alpha, unnamed])
@@ -423,7 +439,7 @@ async fn get_missing_project_fails_with_not_found() {
 async fn create_task_with_defaults() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
 
@@ -449,7 +465,7 @@ async fn create_task_with_defaults() {
 async fn create_task_with_all_fields() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
 
@@ -477,7 +493,7 @@ async fn create_task_with_all_fields() {
 async fn metadata_round_trips() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
 
@@ -506,7 +522,7 @@ async fn metadata_round_trips() {
 async fn create_task_for_missing_project_fails() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
 
@@ -523,11 +539,11 @@ async fn create_task_for_missing_project_fails() {
 async fn three_tasks() -> Fixture {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     for project_id in [1, 1, 2] {
@@ -625,7 +641,7 @@ async fn get_missing_task_returns_empty() {
 async fn get_tasks_skips_undecodable_rows() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     f.storage.create_task(new_task(1)).await.unwrap();
@@ -653,7 +669,7 @@ async fn get_tasks_skips_undecodable_rows() {
 async fn get_task_returns_single_task_by_id() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     let created = f.storage.create_task(new_task(1)).await.unwrap();
@@ -675,11 +691,11 @@ async fn get_task_missing_returns_not_found() {
 async fn one_task(metadata: Option<Value>) -> (Fixture, Task) {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     let created = f
@@ -1023,7 +1039,7 @@ async fn save_step_result_only_writes_status_and_passed_steps() {
 async fn save_step_result_with_null_passed_steps() {
     let f = fixture().await;
     f.storage
-        .create_project(NewProject::default())
+        .create_project(project("/work/test"))
         .await
         .unwrap();
     let created = f

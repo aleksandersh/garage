@@ -1,5 +1,7 @@
 mod support;
 
+use std::fs;
+
 use serde_json::Value;
 use support::{run_cli, succeeds};
 use tempfile::TempDir;
@@ -13,7 +15,16 @@ impl Db {
         let db = Db {
             dir: TempDir::new().unwrap(),
         };
-        db.ok(&["projects", "add", "--name", "Test"]);
+        let work = db.dir.path().join("work");
+        fs::create_dir(&work).unwrap();
+        db.ok(&[
+            "projects",
+            "add",
+            "--name",
+            "Test",
+            "--directory",
+            work.to_str().unwrap(),
+        ]);
         db
     }
 

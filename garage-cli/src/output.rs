@@ -8,7 +8,7 @@ use serde_json::Value;
 pub struct ProjectJson<'a> {
     id: i64,
     name: Option<&'a str>,
-    directory: Option<&'a str>,
+    directory: &'a str,
     created_at: i64,
 }
 
@@ -17,7 +17,7 @@ impl<'a> From<&'a Project> for ProjectJson<'a> {
         ProjectJson {
             id: project.id,
             name: project.name.as_deref(),
-            directory: project.directory.as_deref(),
+            directory: &project.directory,
             created_at: project.created_at.timestamp(),
         }
     }
@@ -72,13 +72,13 @@ mod tests {
         let project = Project {
             id: 1,
             name: None,
-            directory: None,
+            directory: "/work/alpha".to_owned(),
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
         };
 
         assert_eq!(
             serde_json::to_string(&ProjectJson::from(&project)).unwrap(),
-            r#"{"id":1,"name":null,"directory":null,"created_at":1700000000}"#
+            r#"{"id":1,"name":null,"directory":"/work/alpha","created_at":1700000000}"#
         );
     }
 
@@ -87,7 +87,7 @@ mod tests {
         let project = Project {
             id: 2,
             name: Some("Backend".to_owned()),
-            directory: Some("/work/backend".to_owned()),
+            directory: "/work/backend".to_owned(),
             created_at: DateTime::from_timestamp(1_700_000_000, 0).unwrap(),
         };
 
