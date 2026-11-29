@@ -1,8 +1,10 @@
+mod keyboard;
 mod output;
+mod stop;
 mod storage;
 
 use std::env::{self, VarError};
-use std::num::NonZeroUsize;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -78,6 +80,7 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
         .init();
     let interval = parse_env_u64(INTERVAL_VAR, DEFAULT_INTERVAL)?;
     let concurrency = parse_env_usize(CONCURRENCY_VAR, DEFAULT_CONCURRENCY)?;
+    let storage_config = read_storage_config()?;
     let config = RunnerConfig {
         workflow: args.workflow,
         interval: Duration::from_secs(interval),
@@ -85,11 +88,12 @@ async fn run_server(args: RunArgs) -> anyhow::Result<()> {
             anyhow::anyhow!("{CONCURRENCY_VAR} must be a positive integer, got '0'")
         })?,
     };
-    garage_runner::run(config).await
+    let events = stop::StopRequests::listen()?;
+    garage_runner::run(config, storage_config, events).await
 }
 
 async fn run_storage(command: Command) -> anyhow::Result<()> {
-    let config = StorageConfig::from_env()?;
+    let config = read_storage_config()?;
     let storage = Storage::connect(&config).await?;
     let result = execute(&storage, command).await;
     storage.close().await;
@@ -130,6 +134,35 @@ async fn execute(storage: &Storage, command: Command) -> anyhow::Result<()> {
         }
         Command::Run(_) => unreachable!(),
     }
+}
+
+fn read_storage_config() -> anyhow::Result<StorageConfig> {
+    let mut config = StorageConfig::default();
+    match env::var(StorageConfig::URL_VAR) {
+        Ok(url) => config.url = url,
+        Err(VarError::NotPresent) => {}
+        Err(VarError::NotUnicode(_)) => {
+            anyhow::bail!("{} is not valid Unicode", StorageConfig::URL_VAR);
+        }
+    }
+    match env::var(StorageConfig::MAX_CONNECTIONS_VAR) {
+        Ok(val) => {
+            config.max_connections = val.parse::<NonZeroU32>().map_err(|_| {
+                anyhow::anyhow!(
+                    "{} must be a positive integer, got '{val}'",
+                    StorageConfig::MAX_CONNECTIONS_VAR
+                )
+            })?;
+        }
+        Err(VarError::NotPresent) => {}
+        Err(VarError::NotUnicode(_)) => {
+            anyhow::bail!(
+                "{} is not valid Unicode",
+                StorageConfig::MAX_CONNECTIONS_VAR
+            );
+        }
+    }
+    Ok(config)
 }
 
 fn parse_env_u64(name: &str, default: u64) -> anyhow::Result<u64> {

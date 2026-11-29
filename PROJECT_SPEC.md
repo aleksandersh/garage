@@ -16,25 +16,38 @@ The system has four parts:
   `minijinja` templates with task metadata as variables.
 - **Runner** — polls storage for active tasks, resolves the next step for each task using the
   workflow, renders and executes step prompts via the executor, and writes results back to storage.
-  Runs up to N tasks concurrently, each in its own Claude process.
+  Runs up to N tasks concurrently, each in its own Claude process. Receives storage configuration
+  and stop/reload events as explicit parameters from the CLI.
 - **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
-  operations as `projects` and `tasks` subcommands.
+  operations as `projects` and `tasks` subcommands. Reads all environment variables and owns
+  keyboard/terminal handling (raw mode, stdin reading, double-Esc and standalone `r` detection),
+  passing configuration structs and an event source to libraries.
 
 ## Applications and libraries
 
 #### Garage CLI
 
 The single `garage` binary exposes the runner as the `run` subcommand and storage operations as
-`projects` and `tasks` subcommands.
+`projects` and `tasks` subcommands. It reads all environment variables (`GARAGE_DB_URL`,
+`GARAGE_DB_MAX_CONNECTIONS`, `GARAGE_RUNNER_INTERVAL`, `GARAGE_RUNNER_CONCURRENCY`), constructs
+configuration structs, and passes them to libraries. It owns keyboard/terminal handling: switching
+to raw mode via `rustix::termios`, reading stdin on a dedicated thread, detecting double-Esc
+(standalone Esc bytes not part of escape sequences, pressed twice within a window) and standalone
+`r` presses. `SIGHUP` is not used because closing the terminal sends it to both the server and the
+running Claude. The `r` key follows the same detection as `Esc`: a standalone byte is a press, but
+the same byte inside an escape sequence (e.g. `Alt+r`) is not. It combines keyboard events with
+Unix signal listeners into an `EventSource` implementation that it passes to the runner.
 
 Binary: `garage` (crate: `garage-cli`)
 
 #### Garage runner
 
-The runner polls the storage for active tasks and runs them concurrently, oldest first.
+The runner polls the storage for active tasks and runs them concurrently, oldest first. It
+receives a `StorageConfig` and an `EventSource` from the CLI — it does not read environment
+variables, handle signals, or interact with the terminal.
 
-- Up to `GARAGE_RUNNER_CONCURRENCY` tasks run simultaneously, each in its own Claude process. The
-  single polling loop dispatches tasks and waits for a free slot when all slots are taken. A task
+- Up to N tasks run simultaneously (concurrency is set by the CLI), each in its own Claude process.
+  The single polling loop dispatches tasks and waits for a free slot when all slots are taken. A task
   that is already running is skipped.
 - For a task it runs the next step towards the task's target step (see Target step and
   dependencies). The step prompt is rendered with the task metadata and executed by Claude in the
@@ -43,18 +56,18 @@ The runner polls the storage for active tasks and runs them concurrently, oldest
   becomes `FINISHED`. On failure the task becomes `DRAFT`.
 - If running a step crashes, the task becomes `DRAFT` and is not run again until the server
   restarts.
-- SIGINT or SIGTERM stop all running Claude processes. The tasks stay `ACTIVE`.
-- Pressing `Esc` twice starts no new steps and stops the server after all running steps finish and
+- Stop and reload events arrive through the injected `EventSource` trait. The CLI implements this
+  trait by combining Unix signal listeners (SIGINT, SIGTERM for cancel; SIGUSR1 for reload) with
+  keyboard input (double-Esc for graceful stop; standalone `r` for reload).
+- Cancel events stop all running Claude processes. The tasks stay `ACTIVE`.
+- Graceful stop starts no new steps and stops the server after all running steps finish and
   their results are saved.
-- `SIGUSR1` or pressing `r` reloads the workflow file specified by `--workflow`. The file is read
-  and validated immediately, even while a step is running. On success the in-memory workflow is
-  replaced and the server logs `workflow '<path>' loaded`. On failure the errors are logged and the
-  current workflow is kept. A running step finishes with the workflow it started with; the new
-  workflow applies only to subsequent task picks. When the server is idle, a successful reload makes
-  it check for tasks right away instead of waiting the remaining poll interval; a failed reload does
-  not. `SIGHUP` is not used because closing the terminal sends it to both the server and the running
-  Claude. The `r` key follows the same detection as `Esc`: a standalone byte is a press, but the
-  same byte inside an escape sequence (e.g. `Alt+r`) is not.
+- Reload reads and validates the workflow file specified by `--workflow`. On success the in-memory
+  workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
+  logged and the current workflow is kept. A running step finishes with the workflow it started with;
+  the new workflow applies only to subsequent task picks. When the server is idle, a successful
+  reload makes it check for tasks right away instead of waiting the remaining poll interval; a failed
+  reload does not.
 
 Library: `garage-runner`
 
@@ -151,6 +164,8 @@ using the step's model and effort (or the task overrides if present).
     - last positional argument - (required) value of the property
 
 ##### Environment variables
+
+All environment variables are read by `garage-cli` and passed to libraries as configuration structs.
 
 - `GARAGE_DB_URL` - sqlite db url.
 - `GARAGE_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.

@@ -1,9 +1,8 @@
 use anyhow::Context;
-use garage_executor::CancelSignal;
+use garage_runner::{CancelSignal, Event, EventSource, Stop};
 use tokio::signal::unix::{self, Signal, SignalKind};
 
 use crate::keyboard::{KeyEvent, Keyboard};
-use crate::pool::{Event, EventSource, Stop};
 
 pub struct StopRequests {
     interrupts: Signal,

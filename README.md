@@ -5,6 +5,21 @@ Define workflows as TOML step chains with dependencies, and Garage runs each ste
 Claude in non-interactive mode — polling for work, resolving dependencies, and tracking results in
 SQLite.
 
+## Rationale
+
+In software development, writing code and covering it with tests takes up only part of the entire
+feature development lifecycle. The full process also includes: defining the task, designing,
+refactoring, working with git, creating pull requests, and so on.
+
+Intuitively, experienced developers have always structured their work as a pipeline. Sometimes it’s
+even useful to break down research stages into clear, understandable steps.
+
+This task can be solved using agent skills, but it is difficult to achieve a deterministic result
+with their help, to preserve the intermediate state, and as they grow, they become extremely
+difficult to maintain.
+
+The Garage tool allows you to describe this process in the form of a deterministic workflow.
+
 ## Usage
 
 ### Server (`garage run`)
@@ -56,10 +71,10 @@ Each top-level key of the task metadata is available as a template variable, e.g
 
 These predefined variables are always available, regardless of the task metadata:
 
-| Variable             | Description                      |
-|----------------------|----------------------------------|
-| `garage_task_id`     | ID of the task being run         |
-| `garage_project_id`  | ID of the project the task is in |
+| Variable            | Description                      |
+|---------------------|----------------------------------|
+| `garage_task_id`    | ID of the task being run         |
+| `garage_project_id` | ID of the project the task is in |
 
 They take precedence over metadata keys with the same name.
 
@@ -77,3 +92,10 @@ Set these environment variables:
 - `GARAGE_DB_MAX_CONNECTIONS` — max connections for reading SQLite database
 - `GARAGE_RUNNER_INTERVAL` — polling interval in seconds (default `10`)
 - `GARAGE_RUNNER_CONCURRENCY` — maximum number of concurrent tasks (default `5`)
+
+## Contribution
+
+At the moment, the project is being developed primarily for personal use, and it has a small
+strategy and backlog. You can use it as is, contribute your ideas and improvements. But at this
+stage, I cannot guarantee either backward compatibility of versions or that I will be able to
+quickly provide feedback. Thanks for understanding.

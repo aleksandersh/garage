@@ -17,9 +17,10 @@ garage-runner.workspace = true
 garage-storage.workspace = true
 anyhow.workspace = true
 clap.workspace = true
+rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal", "sync"] }
 tracing-subscriber.workspace = true
 
 [dev-dependencies]

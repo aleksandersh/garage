@@ -10,7 +10,7 @@ pub use effort::{Effort, ParseEffortError};
 pub use error::format_error;
 pub use model::{Model, ParseModelError};
 pub use project::{NewProject, Project, ProjectFilter};
-pub use storage_config::{StorageConfig, StorageConfigError};
+pub use storage_config::StorageConfig;
 pub use task::{
     NewTask, ParseTaskStatusError, Task, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
 };
