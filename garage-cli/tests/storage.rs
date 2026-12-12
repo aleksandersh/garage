@@ -73,38 +73,17 @@ impl Db {
     }
 
     async fn store_legacy_tasks(&self, properties: &[Value]) {
-        let url = format!(
-            "{}?mode=rwc",
-            sqlite_url(&self.dir.path().join("garage.db"))
-        );
+        let directory = self.subdir("old");
+        self.ok(&["projects", "add", "--directory", &directory]);
+        let url = sqlite_url(&self.dir.path().join("garage.db"));
         let pool = sqlx::SqlitePool::connect(&url).await.unwrap();
-        for statement in [
-            "CREATE TABLE projects (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT,
-                directory TEXT NOT NULL,
-                created_at INTEGER NOT NULL
-            )",
-            "CREATE TABLE tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                project_id INTEGER NOT NULL REFERENCES projects(id),
-                name TEXT,
-                status TEXT NOT NULL,
-                target_step TEXT,
-                passed_steps JSONB,
-                metadata JSONB,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            )",
-            "INSERT INTO projects (directory, created_at) VALUES ('/work/old', 1700000000)",
-            "PRAGMA user_version = 2",
-        ] {
-            sqlx::query(statement).execute(&pool).await.unwrap();
-        }
         for properties in properties {
             sqlx::query(
-                "INSERT INTO tasks (project_id, status, passed_steps, metadata, created_at, updated_at)
-                 VALUES (1, 'DRAFT', jsonb('[]'), jsonb(?1), 1700000000, 1700000000)",
+                "INSERT INTO tasks (
+                    project_id, status, passed_steps, properties, created_at, updated_at,
+                    next_process_at
+                 )
+                 VALUES (1, 'DRAFT', jsonb('[]'), jsonb(?1), 1700000000, 1700000000, 1700000000)",
             )
             .bind(properties.to_string())
             .execute(&pool)
@@ -300,6 +279,72 @@ fn unknown_flags_and_commands_are_usage_errors() {
         db.fails(2, command);
     }
     assert!(!db.dir.path().join("garage.db").exists());
+}
+
+#[tokio::test]
+async fn any_command_creates_database_with_current_schema() {
+    let commands: [&[&str]; 3] = [
+        &["projects", "get"],
+        &["tasks", "get"],
+        &["projects", "add", "--directory", "."],
+    ];
+
+    for command in commands {
+        let db = Db::new();
+        let path = db.dir.path().join("garage.db");
+        assert!(!path.exists());
+
+        db.ok(command);
+
+        assert!(path.exists(), "{command:?}");
+        let pool = sqlx::SqlitePool::connect(&sqlite_url(&path)).await.unwrap();
+        let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        let objects: Vec<(String, String)> = sqlx::query_as(
+            "SELECT type, name FROM sqlite_master
+             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let task_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks') ORDER BY cid")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        let project_columns: Vec<String> =
+            sqlx::query_scalar("SELECT name FROM pragma_table_info('projects') ORDER BY cid")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        pool.close().await;
+
+        assert_eq!(version, 4, "{command:?}");
+        assert_eq!(
+            objects,
+            [
+                ("index".to_owned(), "idx_tasks_project_id".to_owned()),
+                ("table".to_owned(), "projects".to_owned()),
+                ("table".to_owned(), "tasks".to_owned()),
+            ],
+            "{command:?}"
+        );
+        assert_eq!(project_columns, PROJECT_KEYS, "{command:?}");
+        assert_eq!(task_columns, TASK_KEYS, "{command:?}");
+    }
+}
+
+#[test]
+fn reopening_database_keeps_projects_and_tasks() {
+    let (db, _) = one_task(r#"{"branch": "main"}"#);
+    db.ok(&["tasks", "add", "--project_id", "2", "--status", "ACTIVE"]);
+    let projects = db.ok(&["projects", "get"]);
+    let tasks = db.all_tasks();
+
+    assert_eq!(db.ok(&["projects", "get"]), projects);
+    assert_eq!(db.all_tasks(), tasks);
 }
 
 #[test]
@@ -1153,21 +1198,20 @@ fn nested_garage_key_in_properties_is_accepted() {
 }
 
 #[tokio::test]
-async fn legacy_metadata_is_shown_as_properties() {
+async fn legacy_properties_are_shown_as_stored() {
     let db = Db::new();
-    db.store_legacy_tasks(&[json!({"a": 1}), json!({"garage": {"task_id": 99}})])
-        .await;
+    db.store_legacy_tasks(&[
+        json!({"garage": {"task_id": 99}}),
+        json!({"specs.proposal_path": "old"}),
+    ])
+    .await;
 
     let first = db.task(1);
     let second = db.task(2);
 
     assert_keys(&first, &TASK_KEYS);
-    assert_eq!(first["properties"], json!({"a": 1}));
-    assert_eq!(second["properties"], json!({"garage": {"task_id": 99}}));
-    for task in [&first, &second] {
-        assert_eq!(task["next_process_at"], 1_700_000_000);
-        assert_eq!(task["next_process_at"], task["created_at"]);
-    }
+    assert_eq!(first["properties"], json!({"garage": {"task_id": 99}}));
+    assert_eq!(second["properties"], json!({"specs.proposal_path": "old"}));
 }
 
 #[tokio::test]

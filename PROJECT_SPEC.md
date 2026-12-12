@@ -694,8 +694,12 @@ Library: `garage-storage`
     - created_at: datetime-integer
     - updated_at: datetime-integer
     - next_process_at: datetime-integer, nullable; every write sets it explicitly (the creation
-      time for new tasks). Existing databases are migrated automatically: the column is added and
-      existing tasks get their `created_at`.
+      time for new tasks).
+- index on tasks.project_id
+
+A new database file is created when it is missing. A single migration creates both tables and the
+index and records schema version 4 in one transaction. It runs only when the database has no schema
+yet; opening a database at version 4 changes neither its schema nor its rows.
 
 ## Tech stack
 

@@ -82,22 +82,6 @@ fn ids(tasks: &[Task]) -> Vec<i64> {
 }
 
 #[tokio::test]
-async fn reconnecting_keeps_existing_rows() {
-    let Fixture {
-        storage,
-        config,
-        _dir,
-    } = fixture().await;
-    let project = storage.create_project(named("Alpha")).await.unwrap();
-    storage.create_task(new_task(project.id)).await.unwrap();
-    let before = all_tasks(&storage).await;
-    storage.close().await;
-
-    let storage = Storage::connect(&config).await.unwrap();
-    assert_eq!(all_tasks(&storage).await, before);
-}
-
-#[tokio::test]
 async fn connect_to_missing_directory_reports_url() {
     let dir = TempDir::new().unwrap();
     let url = format!(
@@ -133,248 +117,233 @@ async fn connect_enables_wal_mode() {
     pool.close().await;
 }
 
-#[tokio::test]
-async fn connect_migrates_old_projects_table_with_directory() {
-    let dir = TempDir::new().unwrap();
-    let config = StorageConfig {
-        url: format!("sqlite://{}", dir.path().join("old.db").display()),
-        ..StorageConfig::default()
-    };
-    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
-        .await
-        .unwrap();
-    sqlx::query(
-        "CREATE TABLE projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            created_at INTEGER NOT NULL
-        )",
+type ColumnInfo = (String, String, bool, Option<String>, i64);
+
+async fn table_columns(pool: &SqlitePool, table: &str) -> Vec<ColumnInfo> {
+    sqlx::query_as(
+        "SELECT name, type, \"notnull\", dflt_value, pk FROM pragma_table_info(?1) ORDER BY cid",
     )
-    .execute(&pool)
+    .bind(table)
+    .fetch_all(pool)
     .await
-    .unwrap();
-    sqlx::query("INSERT INTO projects (name, created_at) VALUES ('Old', 1700000000)")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("ALTER TABLE projects ADD COLUMN directory TEXT")
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE projects SET directory = '/work/old' WHERE id = 1")
-        .execute(&pool)
-        .await
-        .unwrap();
-    pool.close().await;
+    .unwrap()
+}
 
-    let storage = Storage::connect(&config).await.unwrap();
-    storage
-        .create_project(NewProject {
-            name: Some("New".to_owned()),
-            directory: "/work/new".to_owned(),
-        })
-        .await
-        .unwrap();
-    storage.close().await;
-    let storage = Storage::connect(&config).await.unwrap();
+fn column(name: &str, declared_type: &str, not_null: bool, pk: i64) -> ColumnInfo {
+    (
+        name.to_owned(),
+        declared_type.to_owned(),
+        not_null,
+        None,
+        pk,
+    )
+}
 
-    let projects = storage
-        .get_projects(ProjectFilter::default())
-        .await
-        .unwrap();
-    let names_and_directories: Vec<_> = projects
-        .iter()
-        .map(|project| (project.name.as_deref(), project.directory.as_str()))
-        .collect();
-    assert_eq!(
-        names_and_directories,
-        [(Some("Old"), "/work/old"), (Some("New"), "/work/new")]
-    );
+async fn schema_objects(pool: &SqlitePool) -> Vec<(String, String, String, Option<String>)> {
+    sqlx::query_as(
+        "SELECT type, name, tbl_name, sql FROM sqlite_master
+         WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn open_pool(config: &StorageConfig) -> SqlitePool {
+    SqlitePool::connect(&config.url).await.unwrap()
 }
 
 #[tokio::test]
-async fn connect_renames_stage_to_target_step_in_old_tasks_table() {
-    let dir = TempDir::new().unwrap();
-    let config = StorageConfig {
-        url: format!("sqlite://{}", dir.path().join("old.db").display()),
-        ..StorageConfig::default()
-    };
-    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+async fn new_database_has_current_projects_table() {
+    let f = fixture().await;
+    let pool = open_pool(&f.config).await;
+
+    assert_eq!(
+        table_columns(&pool, "projects").await,
+        [
+            column("id", "INTEGER", false, 1),
+            column("name", "TEXT", false, 0),
+            column("directory", "TEXT", true, 0),
+            column("created_at", "INTEGER", true, 0),
+        ]
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn new_database_has_current_tasks_table() {
+    let f = fixture().await;
+    let pool = open_pool(&f.config).await;
+
+    assert_eq!(
+        table_columns(&pool, "tasks").await,
+        [
+            column("id", "INTEGER", false, 1),
+            column("project_id", "INTEGER", true, 0),
+            column("name", "TEXT", false, 0),
+            column("status", "TEXT", true, 0),
+            column("target_step", "TEXT", false, 0),
+            column("passed_steps", "JSONB", false, 0),
+            column("properties", "JSONB", false, 0),
+            column("created_at", "INTEGER", true, 0),
+            column("updated_at", "INTEGER", true, 0),
+            column("next_process_at", "INTEGER", false, 0),
+        ]
+    );
+    let foreign_keys: Vec<(String, String, String)> =
+        sqlx::query_as("SELECT \"from\", \"table\", \"to\" FROM pragma_foreign_key_list('tasks')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        foreign_keys,
+        [(
+            "project_id".to_owned(),
+            "projects".to_owned(),
+            "id".to_owned()
+        )]
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn new_database_has_only_current_tables_and_index() {
+    let f = fixture().await;
+    let pool = open_pool(&f.config).await;
+
+    let objects: Vec<(String, String, String)> = schema_objects(&pool)
         .await
-        .unwrap();
-    for statement in [
-        "CREATE TABLE projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            directory TEXT,
-            created_at INTEGER NOT NULL
-        )",
-        "CREATE TABLE tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL REFERENCES projects(id),
-            name TEXT,
-            status TEXT NOT NULL,
-            stage TEXT,
-            metadata JSONB,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
-        "INSERT INTO tasks (project_id, name, status, stage, created_at, updated_at)
-         VALUES (1, 'Old task', 'ACTIVE', 'review', 1700000000, 1700000000)",
-    ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
-    }
+        .into_iter()
+        .map(|(kind, name, table, _)| (kind, name, table))
+        .collect();
+    let indexed: Vec<String> =
+        sqlx::query_scalar("SELECT name FROM pragma_index_info('idx_tasks_project_id')")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
     pool.close().await;
 
-    let storage = Storage::connect(&config).await.unwrap();
-    storage.close().await;
-    let storage = Storage::connect(&config).await.unwrap();
+    assert_eq!(
+        objects,
+        [
+            (
+                "index".to_owned(),
+                "idx_tasks_project_id".to_owned(),
+                "tasks".to_owned()
+            ),
+            (
+                "table".to_owned(),
+                "projects".to_owned(),
+                "projects".to_owned()
+            ),
+            ("table".to_owned(), "tasks".to_owned(), "tasks".to_owned()),
+        ]
+    );
+    assert_eq!(indexed, ["project_id"]);
+}
 
-    let old = task(&storage, 1).await;
-    assert_eq!(old.target_step.as_deref(), Some("review"));
-    assert!(old.passed_steps.is_empty(), "{:?}", old.passed_steps);
+#[tokio::test]
+async fn new_database_has_no_check_constraints_or_defaults() {
+    let f = fixture().await;
+    let pool = open_pool(&f.config).await;
+
+    for (_, name, _, sql) in schema_objects(&pool).await {
+        let sql = sql.unwrap_or_default().to_uppercase();
+        assert!(!sql.contains("CHECK"), "{name}: {sql}");
+        assert!(!sql.contains("DEFAULT"), "{name}: {sql}");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn reconnecting_keeps_schema_version_and_rows() {
+    let Fixture {
+        storage,
+        config,
+        _dir,
+    } = fixture().await;
+    let project = storage.create_project(named("Alpha")).await.unwrap();
     let created = storage
         .create_task(NewTask {
-            target_step: Some("plan".to_owned()),
-            ..new_task(1)
+            name: Some("first".to_owned()),
+            target_step: Some("review".to_owned()),
+            properties: Some(json!({"branch": "main"})),
+            ..new_task(project.id)
         })
         .await
         .unwrap();
-    let updated = storage
+    storage
         .update_task(TaskUpdate {
-            target_step: Some("implement".to_owned()),
+            status: Some(TaskStatus::Active),
+            passed_steps: Some(vec!["plan".to_owned()]),
             ..update(created.id)
         })
         .await
         .unwrap();
-    assert_eq!(updated.target_step.as_deref(), Some("implement"));
-    assert_eq!(task(&storage, created.id).await, updated);
-}
-
-#[tokio::test]
-async fn connect_renames_step_to_target_step_and_adds_passed_steps() {
-    let dir = TempDir::new().unwrap();
-    let config = StorageConfig {
-        url: format!("sqlite://{}", dir.path().join("old.db").display()),
-        ..StorageConfig::default()
-    };
-    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+    storage
+        .postpone_task(created.id, at(Utc::now().timestamp() + 300))
         .await
         .unwrap();
-    for statement in [
-        "CREATE TABLE projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            directory TEXT,
-            created_at INTEGER NOT NULL
-        )",
-        "CREATE TABLE tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL REFERENCES projects(id),
-            name TEXT,
-            status TEXT NOT NULL,
-            step TEXT,
-            metadata JSONB,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
-        "INSERT INTO tasks (project_id, name, status, step, metadata, created_at, updated_at)
-         VALUES (1, 'Old task', 'ACTIVE', 'write_code', jsonb('{\"k\": 1}'), 1700000000, 1700000000)",
-    ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
-    }
+    storage.create_task(new_task(project.id)).await.unwrap();
+    let projects = storage
+        .get_projects(ProjectFilter::default())
+        .await
+        .unwrap();
+    let tasks = all_tasks(&storage).await;
+    storage.close().await;
+    let pool = open_pool(&config).await;
+    let schema = schema_objects(&pool).await;
     pool.close().await;
 
-    let storage = Storage::connect(&config).await.unwrap();
-    storage.close().await;
-    let storage = Storage::connect(&config).await.unwrap();
-
-    let old = task(&storage, 1).await;
-    assert_eq!(old.target_step.as_deref(), Some("write_code"));
-    assert!(old.passed_steps.is_empty(), "{:?}", old.passed_steps);
-    assert_eq!(old.properties, Some(json!({"k": 1})));
-    let updated = storage
-        .update_task(TaskUpdate {
-            passed_steps: Some(vec!["create_worktree".to_owned()]),
-            ..update(1)
-        })
-        .await
-        .unwrap();
-    assert_eq!(updated.passed_steps, ["create_worktree"]);
-    assert_eq!(updated.target_step.as_deref(), Some("write_code"));
-    assert_eq!(task(&storage, 1).await, updated);
-}
-
-#[tokio::test]
-async fn connect_renames_metadata_to_properties_keeping_values() {
-    let dir = TempDir::new().unwrap();
-    let config = StorageConfig {
-        url: format!("sqlite://{}", dir.path().join("old.db").display()),
-        ..StorageConfig::default()
-    };
-    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
-        .await
-        .unwrap();
-    for statement in [
-        "CREATE TABLE projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            directory TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        )",
-        "CREATE TABLE tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL REFERENCES projects(id),
-            name TEXT,
-            status TEXT NOT NULL,
-            target_step TEXT,
-            passed_steps JSONB,
-            metadata JSONB,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
-        "INSERT INTO tasks (project_id, status, passed_steps, metadata, created_at, updated_at)
-         VALUES (1, 'ACTIVE', jsonb('[]'), jsonb('{\"a\": 1}'), 1700000000, 1700000000)",
-        "INSERT INTO tasks (project_id, status, passed_steps, metadata, created_at, updated_at)
-         VALUES (1, 'DRAFT', jsonb('[]'), jsonb('{\"garage\": {\"task_id\": 99}, \"specs.path\": \"old\"}'), 1700000000, 1700000000)",
-        "INSERT INTO tasks (project_id, status, passed_steps, created_at, updated_at)
-         VALUES (1, 'DRAFT', jsonb('[]'), 1700000000, 1700000000)",
-        "PRAGMA user_version = 2",
-    ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
-    }
-    pool.close().await;
-
-    let storage = Storage::connect(&config).await.unwrap();
-    storage.close().await;
     let storage = Storage::connect(&config).await.unwrap();
 
     assert_eq!(storage.schema_version().await.unwrap(), 4);
-    let tasks = all_tasks(&storage).await;
-    assert_eq!(ids(&tasks), [1, 2, 3]);
-    assert_eq!(tasks[0].properties, Some(json!({"a": 1})));
     assert_eq!(
-        tasks[1].properties,
-        Some(json!({"garage": {"task_id": 99}, "specs.path": "old"}))
+        storage
+            .get_projects(ProjectFilter::default())
+            .await
+            .unwrap(),
+        projects
     );
-    assert_eq!(tasks[2].properties, None);
-    let pool = SqlitePool::connect(&config.url).await.unwrap();
-    let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info('tasks')")
-        .fetch_all(&pool)
+    assert_eq!(all_tasks(&storage).await, tasks);
+    storage.close().await;
+    let pool = open_pool(&config).await;
+    assert_eq!(schema_objects(&pool).await, schema);
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn failed_migration_creates_nothing_and_records_no_version() {
+    let dir = TempDir::new().unwrap();
+    let config = StorageConfig {
+        url: format!("sqlite://{}", dir.path().join("blocked.db").display()),
+        ..StorageConfig::default()
+    };
+    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
+        .await
+        .unwrap();
+    sqlx::query("CREATE VIEW tasks AS SELECT 1 AS id")
+        .execute(&pool)
         .await
         .unwrap();
     pool.close().await;
-    assert!(
-        columns.iter().any(|column| column == "properties"),
-        "{columns:?}"
-    );
-    assert!(
-        !columns.iter().any(|column| column == "metadata"),
-        "{columns:?}"
-    );
+
+    let err = Storage::connect(&config).await.err().unwrap();
+
+    assert!(matches!(err, StorageError::Open { .. }), "{err:?}");
+    let pool = open_pool(&config).await;
+    let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let objects: Vec<String> = schema_objects(&pool)
+        .await
+        .into_iter()
+        .map(|(_, name, _, _)| name)
+        .collect();
+    pool.close().await;
+    assert_eq!(version, 0);
+    assert_eq!(objects, ["tasks"]);
 }
 
 #[tokio::test]
@@ -1424,6 +1393,16 @@ async fn store_legacy_properties(f: &Fixture, id: i64, properties: &Value) {
 }
 
 #[tokio::test]
+async fn legacy_garage_and_dotted_keys_are_read_as_stored() {
+    let (f, _) = one_task(None).await;
+    let stored = json!({"garage": {"task_id": 99}, "specs.path": "old", "a": 1});
+    store_legacy_properties(&f, 1, &stored).await;
+
+    assert_eq!(task(&f.storage, 1).await.properties, Some(stored.clone()));
+    assert_eq!(all_tasks(&f.storage).await[0].properties, Some(stored));
+}
+
+#[tokio::test]
 async fn set_property_keeps_legacy_garage_and_dotted_keys() {
     let (f, _) = one_task(None).await;
     store_legacy_properties(&f, 1, &json!({"garage": {"task_id": 99}})).await;
@@ -1570,88 +1549,6 @@ async fn set_property_on_non_object_properties_fails_and_keeps_task() {
 
 fn at(seconds: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(seconds, 0).unwrap()
-}
-
-#[tokio::test]
-async fn connect_adds_next_process_at_equal_to_created_at() {
-    let dir = TempDir::new().unwrap();
-    let config = StorageConfig {
-        url: format!("sqlite://{}", dir.path().join("old.db").display()),
-        ..StorageConfig::default()
-    };
-    let pool = SqlitePool::connect(&format!("{}?mode=rwc", config.url))
-        .await
-        .unwrap();
-    for statement in [
-        "CREATE TABLE projects (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            name TEXT,
-            directory TEXT NOT NULL,
-            created_at INTEGER NOT NULL
-        )",
-        "CREATE TABLE tasks (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            project_id INTEGER NOT NULL REFERENCES projects(id),
-            name TEXT,
-            status TEXT NOT NULL,
-            target_step TEXT,
-            passed_steps JSONB,
-            properties JSONB,
-            created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
-        )",
-        "INSERT INTO projects (name, directory, created_at) VALUES ('Old', '/work/old', 1700000000)",
-        "INSERT INTO tasks (project_id, status, passed_steps, created_at, updated_at)
-         VALUES (1, 'ACTIVE', jsonb('[]'), 1700000000, 1700000100)",
-        "INSERT INTO tasks (project_id, status, passed_steps, created_at, updated_at)
-         VALUES (1, 'DRAFT', jsonb('[]'), 1700000500, 1700000600)",
-        "PRAGMA user_version = 3",
-    ] {
-        sqlx::query(statement).execute(&pool).await.unwrap();
-    }
-    pool.close().await;
-
-    let storage = Storage::connect(&config).await.unwrap();
-    storage.close().await;
-    let storage = Storage::connect(&config).await.unwrap();
-
-    assert_eq!(storage.schema_version().await.unwrap(), 4);
-    let tasks = all_tasks(&storage).await;
-    assert_eq!(ids(&tasks), [1, 2]);
-    assert_eq!(tasks[0].next_process_at, at(1_700_000_000));
-    assert_eq!(tasks[1].next_process_at, at(1_700_000_500));
-    let ready = TaskFilter {
-        status: Some(TaskStatus::Active),
-        ready_at: Some(Utc::now()),
-        ..TaskFilter::default()
-    };
-    assert_eq!(ids(&storage.get_tasks(ready).await.unwrap()), [1]);
-    let pool = SqlitePool::connect(&config.url).await.unwrap();
-    let stored: Vec<Option<i64>> =
-        sqlx::query_scalar("SELECT next_process_at FROM tasks ORDER BY id")
-            .fetch_all(&pool)
-            .await
-            .unwrap();
-    pool.close().await;
-    assert_eq!(stored, [Some(1_700_000_000), Some(1_700_000_500)]);
-}
-
-#[tokio::test]
-async fn new_tables_declare_next_process_at_without_defaults() {
-    let f = fixture().await;
-    let pool = SqlitePool::connect(&f.config.url).await.unwrap();
-    let (declared_type, not_null, default): (String, bool, Option<String>) = sqlx::query_as(
-        "SELECT type, \"notnull\", dflt_value FROM pragma_table_info('tasks')
-         WHERE name = 'next_process_at'",
-    )
-    .fetch_one(&pool)
-    .await
-    .unwrap();
-    pool.close().await;
-
-    assert_eq!(declared_type, "INTEGER");
-    assert!(!not_null);
-    assert_eq!(default, None);
 }
 
 #[tokio::test]

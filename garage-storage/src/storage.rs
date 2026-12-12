@@ -8,20 +8,22 @@ use garage_common::{
     has_reserved_property,
 };
 use serde_json::{Map, Value};
-use sqlx::Acquire;
 use sqlx::error::ErrorKind;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
 };
+use sqlx::{AssertSqlSafe, Connection};
+
+const SCHEMA_VERSION: i64 = 4;
 
 const SCHEMA: [&str; 3] = [
-    "CREATE TABLE IF NOT EXISTS projects (
+    "CREATE TABLE projects (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT,
         directory TEXT NOT NULL,
         created_at INTEGER NOT NULL
     )",
-    "CREATE TABLE IF NOT EXISTS tasks (
+    "CREATE TABLE tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         project_id INTEGER NOT NULL REFERENCES projects(id),
         name TEXT,
@@ -33,58 +35,8 @@ const SCHEMA: [&str; 3] = [
         updated_at INTEGER NOT NULL,
         next_process_at INTEGER
     )",
-    "CREATE INDEX IF NOT EXISTS idx_tasks_project_id ON tasks(project_id)",
+    "CREATE INDEX idx_tasks_project_id ON tasks(project_id)",
 ];
-
-struct AddedColumn {
-    table: &'static str,
-    column: &'static str,
-    statement: &'static str,
-}
-
-const ADDED_COLUMNS: [AddedColumn; 2] = [
-    AddedColumn {
-        table: "projects",
-        column: "directory",
-        statement: "ALTER TABLE projects ADD COLUMN directory TEXT",
-    },
-    AddedColumn {
-        table: "tasks",
-        column: "passed_steps",
-        statement: "ALTER TABLE tasks ADD COLUMN passed_steps JSONB",
-    },
-];
-
-struct RenamedColumn {
-    table: &'static str,
-    old_column: &'static str,
-    statement: &'static str,
-}
-
-const RENAMED_COLUMNS: [RenamedColumn; 2] = [
-    RenamedColumn {
-        table: "tasks",
-        old_column: "stage",
-        statement: "ALTER TABLE tasks RENAME COLUMN stage TO step",
-    },
-    RenamedColumn {
-        table: "tasks",
-        old_column: "step",
-        statement: "ALTER TABLE tasks RENAME COLUMN step TO target_step",
-    },
-];
-
-const PROPERTIES_RENAME: RenamedColumn = RenamedColumn {
-    table: "tasks",
-    old_column: "metadata",
-    statement: "ALTER TABLE tasks RENAME COLUMN metadata TO properties",
-};
-
-const NEXT_PROCESS_AT: AddedColumn = AddedColumn {
-    table: "tasks",
-    column: "next_process_at",
-    statement: "ALTER TABLE tasks ADD COLUMN next_process_at INTEGER",
-};
 
 macro_rules! project_columns {
     () => {
@@ -181,86 +133,24 @@ impl Storage {
 
     async fn create_schema(&self) -> Result<(), sqlx::Error> {
         let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
 
         let version: i64 = sqlx::query_scalar("PRAGMA user_version")
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut *tx)
             .await?;
-
-        if version < 1 {
-            let mut tx = conn.begin().await?;
-            for statement in SCHEMA {
-                sqlx::query(statement).execute(&mut *tx).await?;
-            }
-            for col in &ADDED_COLUMNS {
-                if !column_exists(&mut tx, col.table, col.column).await? {
-                    sqlx::query(col.statement).execute(&mut *tx).await?;
-                }
-            }
-            for col in &RENAMED_COLUMNS {
-                if column_exists(&mut tx, col.table, col.old_column).await? {
-                    sqlx::query(col.statement).execute(&mut *tx).await?;
-                }
-            }
-            sqlx::query("PRAGMA user_version = 1")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
+        if version >= SCHEMA_VERSION {
+            return Ok(());
         }
 
-        if version < 2 {
-            sqlx::query("PRAGMA foreign_keys = OFF")
-                .execute(&mut *conn)
-                .await?;
-            let mut tx = conn.begin().await?;
-            for statement in [
-                "CREATE TABLE IF NOT EXISTS projects_new (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    name TEXT,
-                    directory TEXT NOT NULL,
-                    created_at INTEGER NOT NULL
-                )",
-                "INSERT OR IGNORE INTO projects_new (id, name, directory, created_at)
-                    SELECT id, name, directory, created_at FROM projects",
-                "DROP TABLE projects",
-                "ALTER TABLE projects_new RENAME TO projects",
-                "PRAGMA user_version = 2",
-            ] {
-                sqlx::query(statement).execute(&mut *tx).await?;
-            }
-            tx.commit().await?;
-            sqlx::query("PRAGMA foreign_keys = ON")
-                .execute(&mut *conn)
-                .await?;
+        for statement in SCHEMA {
+            sqlx::query(statement).execute(&mut *tx).await?;
         }
-
-        if version < 3 {
-            let mut tx = conn.begin().await?;
-            let col = &PROPERTIES_RENAME;
-            if column_exists(&mut tx, col.table, col.old_column).await? {
-                sqlx::query(col.statement).execute(&mut *tx).await?;
-            }
-            sqlx::query("PRAGMA user_version = 3")
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        }
-
-        if version < 4 {
-            let mut tx = conn.begin().await?;
-            let col = &NEXT_PROCESS_AT;
-            if !column_exists(&mut tx, col.table, col.column).await? {
-                sqlx::query(col.statement).execute(&mut *tx).await?;
-            }
-            for statement in [
-                "UPDATE tasks SET next_process_at = created_at WHERE next_process_at IS NULL",
-                "PRAGMA user_version = 4",
-            ] {
-                sqlx::query(statement).execute(&mut *tx).await?;
-            }
-            tx.commit().await?;
-        }
-
-        Ok(())
+        sqlx::query(AssertSqlSafe(format!(
+            "PRAGMA user_version = {SCHEMA_VERSION}"
+        )))
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
     }
 
     pub async fn close(&self) {
@@ -573,18 +463,6 @@ fn reject_reserved_property(properties: Option<&Value>) -> Result<(), StorageErr
         return Err(StorageError::ReservedProperty);
     }
     Ok(())
-}
-
-async fn column_exists(
-    connection: &mut SqliteConnection,
-    table: &str,
-    column: &str,
-) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)")
-        .bind(table)
-        .bind(column)
-        .fetch_one(connection)
-        .await
 }
 
 fn project_error(err: sqlx::Error, project_id: i64) -> StorageError {
