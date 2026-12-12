@@ -40,20 +40,17 @@ pub enum PropertiesError {
 
 impl TaskProperties {
     pub fn parse(properties: Option<&Value>, workflow: &Workflow) -> Result<Self, PropertiesError> {
-        let mut variables = match properties {
-            Some(Value::Object(properties)) => properties.clone(),
-            _ => Map::new(),
-        };
-        variables.remove(RESERVED_PROPERTY);
-        let task = Overrides::take(&mut variables, "")?;
+        let RawProperties {
+            variables,
+            task,
+            steps: raw_steps,
+        } = RawProperties::split(properties, workflow);
+        let task = task.parse("")?;
         let mut steps = HashMap::new();
-        for step in workflow.steps() {
-            if let Some(Value::Object(properties)) = variables.get_mut(step.name()) {
-                let overrides = Overrides::take(properties, &format!("{}.", step.name()))?;
-                steps.insert(step.name().to_owned(), overrides);
-            }
+        for (name, overrides) in raw_steps {
+            let overrides = overrides.parse(&format!("{name}."))?;
+            steps.insert(name, overrides);
         }
-        add_defaults(&mut variables, workflow.properties());
         let worktree = read_worktree(&variables)?;
         Ok(Self {
             variables,
@@ -61,6 +58,10 @@ impl TaskProperties {
             task,
             steps,
         })
+    }
+
+    pub fn variables(properties: Option<&Value>, workflow: &Workflow) -> Map<String, Value> {
+        RawProperties::split(properties, workflow).variables
     }
 
     pub fn model_for<'a>(&'a self, step_name: &str, default: &'a Model) -> &'a Model {
@@ -82,21 +83,62 @@ impl TaskProperties {
     }
 }
 
-impl Overrides {
-    fn take(properties: &mut Map<String, Value>, prefix: &str) -> Result<Self, PropertiesError> {
-        let model = properties
-            .remove(MODEL_PROPERTY)
+struct RawProperties {
+    variables: Map<String, Value>,
+    task: RawOverrides,
+    steps: Vec<(String, RawOverrides)>,
+}
+
+impl RawProperties {
+    fn split(properties: Option<&Value>, workflow: &Workflow) -> Self {
+        let mut variables = match properties {
+            Some(Value::Object(properties)) => properties.clone(),
+            _ => Map::new(),
+        };
+        variables.remove(RESERVED_PROPERTY);
+        let task = RawOverrides::take(&mut variables);
+        let mut steps = Vec::new();
+        for step in workflow.steps() {
+            if let Some(Value::Object(properties)) = variables.get_mut(step.name()) {
+                steps.push((step.name().to_owned(), RawOverrides::take(properties)));
+            }
+        }
+        add_defaults(&mut variables, workflow.properties());
+        Self {
+            variables,
+            task,
+            steps,
+        }
+    }
+}
+
+struct RawOverrides {
+    model: Option<Value>,
+    effort: Option<Value>,
+}
+
+impl RawOverrides {
+    fn take(properties: &mut Map<String, Value>) -> Self {
+        Self {
+            model: properties.remove(MODEL_PROPERTY),
+            effort: properties.remove(EFFORT_PROPERTY),
+        }
+    }
+
+    fn parse(self, prefix: &str) -> Result<Overrides, PropertiesError> {
+        let model = self
+            .model
             .map(|value| parse_model(value, &format!("{prefix}{MODEL_PROPERTY}")))
             .transpose()?;
-        let effort = properties
-            .remove(EFFORT_PROPERTY)
+        let effort = self
+            .effort
             .map(Effort::from_property)
             .transpose()
             .map_err(|error| PropertiesError::Effort {
                 key: format!("{prefix}{EFFORT_PROPERTY}"),
                 error,
             })?;
-        Ok(Self { model, effort })
+        Ok(Overrides { model, effort })
     }
 }
 
@@ -136,6 +178,7 @@ fn read_worktree(variables: &Map<String, Value>) -> Result<Option<WorktreeName>,
 #[cfg(test)]
 mod tests {
     use garage_common::WorktreeNameRule;
+    use garage_workflow::{Step, StepExecutor};
     use serde_json::json;
 
     use super::*;
@@ -143,12 +186,16 @@ mod tests {
     const WORKFLOW_TOML: &str = r#"
 [[steps]]
 name = "prd"
+
+[steps.claude]
 prompt = "Hi"
 model = "claude-opus-4-6"
 effort = "xhigh"
 
 [[steps]]
 name = "code"
+
+[steps.claude]
 prompt = "Hi"
 model = "claude-opus-5-5"
 effort = "high"
@@ -166,13 +213,20 @@ effort = "high"
         workflow()
             .steps()
             .iter()
-            .map(|step| {
-                (
-                    properties.model_for(step.name(), step.model()).to_string(),
-                    properties.effort_for(step.name(), step.effort()),
-                )
-            })
+            .map(|step| claude_settings(properties, step))
             .collect()
+    }
+
+    fn claude_settings(properties: &TaskProperties, step: &Step) -> (String, Effort) {
+        let Some(StepExecutor::Claude(claude)) = step.executor() else {
+            panic!("step '{}' is not a claude step", step.name());
+        };
+        (
+            properties
+                .model_for(step.name(), claude.model())
+                .to_string(),
+            properties.effort_for(step.name(), claude.effort()),
+        )
     }
 
     fn setting(model: &str, effort: Effort) -> (String, Effort) {
@@ -496,10 +550,14 @@ retries = 3
 
 [[steps]]
 name = "prd"
+
+[steps.claude]
 prompt = "Hi"
 
 [[steps]]
 name = "code"
+
+[steps.claude]
 prompt = "Hi"
 model = "claude-sonnet-5-5"
 effort = "high"
@@ -517,12 +575,7 @@ effort = "high"
         defaults_workflow()
             .steps()
             .iter()
-            .map(|step| {
-                (
-                    properties.model_for(step.name(), step.model()).to_string(),
-                    properties.effort_for(step.name(), step.effort()),
-                )
-            })
+            .map(|step| claude_settings(properties, step))
             .collect()
     }
 
@@ -734,5 +787,36 @@ effort = "high"
             error(&json!({"git_worktree": "-x"})).to_string(),
             "invalid 'git_worktree': invalid worktree name '-x': must not start with '-'"
         );
+    }
+
+    #[test]
+    fn variables_are_read_without_validating_overrides_or_git_worktree() {
+        let properties = json!({
+            "model": " ",
+            "effort": "extreme",
+            "git_worktree": "-x",
+            "prd": {"model": 5, "effort": "HIGH", "notes": "short"},
+            "name": "Alice",
+        });
+
+        assert_eq!(
+            TaskProperties::variables(Some(&properties), &workflow()),
+            variables(json!({
+                "git_worktree": "-x",
+                "prd": {"notes": "short"},
+                "name": "Alice",
+            }))
+        );
+    }
+
+    #[test]
+    fn variables_include_defaults_like_parsed_properties() {
+        for properties in [None, Some(json!({"git": {"branch": "feature"}}))] {
+            assert_eq!(
+                TaskProperties::variables(properties.as_ref(), &defaults_workflow()),
+                with_defaults(properties.as_ref()).variables,
+                "{properties:?}"
+            );
+        }
     }
 }

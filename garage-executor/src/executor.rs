@@ -12,10 +12,58 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const PROGRAM: &str = "claude";
+const SHELL: &str = "/bin/sh";
 const PERMISSION_MODE: &str = "auto";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
+pub enum Request {
+    Claude(ClaudeRequest),
+    Command(CommandRequest),
+}
+
+impl Request {
+    pub fn dir(&self) -> &Path {
+        match self {
+            Self::Claude(request) => &request.dir,
+            Self::Command(request) => &request.dir,
+        }
+    }
+
+    fn kind(&self) -> &'static str {
+        match self {
+            Self::Claude(_) => "claude",
+            Self::Command(_) => "command",
+        }
+    }
+
+    fn default_program(&self) -> &'static str {
+        match self {
+            Self::Claude(_) => PROGRAM,
+            Self::Command(_) => SHELL,
+        }
+    }
+}
+
+impl From<ClaudeRequest> for Request {
+    fn from(request: ClaudeRequest) -> Self {
+        Self::Claude(request)
+    }
+}
+
+impl From<CommandRequest> for Request {
+    fn from(request: CommandRequest) -> Self {
+        Self::Command(request)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandRequest {
+    pub command: String,
+    pub dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeRequest {
     pub prompt: String,
     pub model: Model,
     pub effort: Effort,
@@ -23,7 +71,7 @@ pub struct Request {
     pub worktree: Option<WorktreeName>,
 }
 
-impl Request {
+impl ClaudeRequest {
     pub fn new(prompt: String, dir: PathBuf) -> Self {
         Self {
             prompt,
@@ -82,8 +130,9 @@ pub struct Output {
 pub enum ExecutorError {
     #[error("prompt must not be empty")]
     EmptyPrompt,
-    #[error("cannot run claude in directory '{}'", .dir.display())]
+    #[error("cannot run {kind} in directory '{}'", .dir.display())]
     InvalidDir {
+        kind: &'static str,
         dir: PathBuf,
         #[source]
         source: io::Error,
@@ -94,8 +143,12 @@ pub enum ExecutorError {
         #[source]
         source: io::Error,
     },
-    #[error("I/O error while running claude")]
-    Io(#[from] io::Error),
+    #[error("I/O error while running {kind}")]
+    Io {
+        kind: &'static str,
+        #[source]
+        source: io::Error,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -143,15 +196,16 @@ pub struct Executor {
 }
 
 impl Executor {
-    pub fn new(request: Request) -> Self {
-        Self::with_program(PROGRAM, request)
+    pub fn new(request: impl Into<Request>) -> Self {
+        let request = request.into();
+        Self::with_program(request.default_program(), request)
     }
 
-    fn with_program(program: impl Into<OsString>, request: Request) -> Self {
+    fn with_program(program: impl Into<OsString>, request: impl Into<Request>) -> Self {
         let (sender, signals) = mpsc::unbounded_channel();
         Self {
             program: program.into(),
-            request,
+            request: request.into(),
             cancel: CancelHandle(sender),
             signals,
         }
@@ -162,16 +216,30 @@ impl Executor {
     }
 
     pub async fn run(mut self) -> Result<Output, ExecutorError> {
-        if self.request.prompt.is_empty() {
-            return Err(ExecutorError::EmptyPrompt);
-        }
+        let kind = self.request.kind();
         let mut command = Command::new(&self.program);
-        check_dir(&self.request.dir)?;
-        command.current_dir(&self.request.dir);
+        let input = match &self.request {
+            Request::Claude(request) => {
+                if request.prompt.is_empty() {
+                    return Err(ExecutorError::EmptyPrompt);
+                }
+                command.args(request.claude_args());
+                Some(request.prompt.clone())
+            }
+            Request::Command(request) => {
+                command.args(["-c", request.command.as_str()]);
+                None
+            }
+        };
+        check_dir(kind, self.request.dir())?;
+        command.current_dir(self.request.dir());
         while self.signals.try_recv().is_ok() {}
         let mut child = command
-            .args(self.request.claude_args())
-            .stdin(Stdio::piped())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -180,18 +248,17 @@ impl Executor {
                 program: self.program.to_string_lossy().into_owned(),
                 source,
             })?;
-        let stdin = child.stdin.take();
-        let prompt = self.request.prompt.clone();
-        tokio::spawn(async move {
-            if let Some(mut stdin) = stdin {
-                let _ = stdin.write_all(prompt.as_bytes()).await;
-            }
-        });
+        if let (Some(mut stdin), Some(input)) = (child.stdin.take(), input) {
+            tokio::spawn(async move {
+                let _ = stdin.write_all(input.as_bytes()).await;
+            });
+        }
         let (stdout, stderr, status) = tokio::try_join!(
             read_to_end(child.stdout.take()),
             read_to_end(child.stderr.take()),
             wait(&mut child, &mut self.signals),
-        )?;
+        )
+        .map_err(|source| ExecutorError::Io { kind, source })?;
         Ok(Output {
             stdout,
             stderr,
@@ -200,13 +267,14 @@ impl Executor {
     }
 }
 
-fn check_dir(dir: &Path) -> Result<(), ExecutorError> {
+fn check_dir(kind: &'static str, dir: &Path) -> Result<(), ExecutorError> {
     match fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
         Ok(_) => Err(io::ErrorKind::NotADirectory.into()),
         Err(err) => Err(err),
     }
     .map_err(|source| ExecutorError::InvalidDir {
+        kind,
         dir: dir.to_owned(),
         source,
     })
@@ -248,6 +316,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
+    use std::pin::pin;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -275,15 +344,15 @@ mod tests {
             self.dir.path().join(name)
         }
 
-        fn request(&self, prompt: &str) -> Request {
-            Request::new(prompt.to_owned(), self.work.path().to_owned())
+        fn request(&self, prompt: &str) -> ClaudeRequest {
+            ClaudeRequest::new(prompt.to_owned(), self.work.path().to_owned())
         }
 
-        fn executor(&self, request: Request) -> Executor {
+        fn executor(&self, request: ClaudeRequest) -> Executor {
             Executor::with_program(self.path(PROGRAM), request)
         }
 
-        async fn run(&self, request: Request) -> Result<Output, ExecutorError> {
+        async fn run(&self, request: ClaudeRequest) -> Result<Output, ExecutorError> {
             self.executor(request).run().await
         }
     }
@@ -314,7 +383,7 @@ mod tests {
     #[test]
     fn new_request_uses_defaults() {
         let dir = TempDir::new().unwrap();
-        let request = Request::new("hi".to_owned(), dir.path().to_owned());
+        let request = ClaudeRequest::new("hi".to_owned(), dir.path().to_owned());
         assert_eq!(request.model.as_str(), "claude-opus-5-5");
         assert_eq!(request.effort, Effort::Xhigh);
         assert_eq!(request.dir, dir.path());
@@ -326,7 +395,7 @@ mod tests {
         let stub = Stub::new(r#"pwd -P > "$dir/cwd""#);
         let work = TempDir::new().unwrap();
 
-        stub.run(Request {
+        stub.run(ClaudeRequest {
             dir: work.path().to_owned(),
             ..stub.request("hi")
         })
@@ -350,7 +419,7 @@ mod tests {
             (work.path().join("missing"), io::ErrorKind::NotFound),
             (file, io::ErrorKind::NotADirectory),
         ] {
-            let request = Request {
+            let request = ClaudeRequest {
                 dir: dir.clone(),
                 ..stub.request("hi")
             };
@@ -359,6 +428,7 @@ mod tests {
 
             match err {
                 ExecutorError::InvalidDir {
+                    kind: "claude",
                     dir: reported,
                     source,
                 } => {
@@ -377,7 +447,7 @@ mod tests {
 
         let defaults = stub.run(stub.request("hi")).await.unwrap();
         let explicit = stub
-            .run(Request {
+            .run(ClaudeRequest {
                 model: "claude-sonnet-5-5".parse().unwrap(),
                 effort: Effort::Low,
                 ..stub.request("hi")
@@ -401,7 +471,7 @@ mod tests {
 
         for model in ["claude-opus-6-0", "opus", "CLAUDE-OPUS-4-6", " my model "] {
             let output = stub
-                .run(Request {
+                .run(ClaudeRequest {
                     model: model.parse().unwrap(),
                     ..stub.request("hi")
                 })
@@ -438,7 +508,7 @@ mod tests {
         let stub = Stub::new(r#"printf '%s\n' "$@""#);
 
         let output = stub
-            .run(Request {
+            .run(ClaudeRequest {
                 worktree: Some("feat-x".parse().unwrap()),
                 ..stub.request("hi")
             })
@@ -527,7 +597,7 @@ mod tests {
         let work = TempDir::new().unwrap();
         let executor = Executor::with_program(
             dir.path().join(PROGRAM),
-            Request::new("hi".to_owned(), work.path().to_owned()),
+            ClaudeRequest::new("hi".to_owned(), work.path().to_owned()),
         );
 
         let err = executor.run().await.unwrap_err();
@@ -571,5 +641,139 @@ mod tests {
             [disposition(libc::SIGINT), disposition(libc::SIGTERM)],
             before
         );
+    }
+
+    fn command(command: &str, dir: &Path) -> Executor {
+        Executor::new(CommandRequest {
+            command: command.to_owned(),
+            dir: dir.to_owned(),
+        })
+    }
+
+    #[tokio::test]
+    async fn runs_command_through_the_shell_in_the_requested_dir() {
+        let work = TempDir::new().unwrap();
+        fs::create_dir(work.path().join("scripts")).unwrap();
+        let script = work.path().join("scripts").join("greeting.sh");
+        fs::write(&script, "#!/bin/sh\nprintf 'Hello from %s' \"$(pwd -P)\"\n").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = command("./scripts/greeting.sh", work.path())
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(output.status, ExitStatus::Code(0));
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "Hello from {}",
+                work.path().canonicalize().unwrap().display()
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn command_supports_shell_syntax_and_variables() {
+        let work = TempDir::new().unwrap();
+
+        let output = command(
+            r#"GREETING=World; echo "Hello, \"$GREETING\"!" && printf two | tr a-z A-Z"#,
+            work.path(),
+        )
+        .run()
+        .await
+        .unwrap();
+
+        assert_eq!(output.stdout, b"Hello, \"World\"!\nTWO");
+    }
+
+    #[tokio::test]
+    async fn command_gets_no_input() {
+        let work = TempDir::new().unwrap();
+
+        let output = command("cat; echo end", work.path()).run().await.unwrap();
+
+        assert_eq!(output.status, ExitStatus::Code(0));
+        assert_eq!(output.stdout, b"end\n");
+    }
+
+    #[tokio::test]
+    async fn command_exit_code_and_streams_are_a_result() {
+        let work = TempDir::new().unwrap();
+
+        let output = command("printf out; printf err >&2; exit 3", work.path())
+            .run()
+            .await
+            .unwrap();
+
+        assert_eq!(
+            output,
+            Output {
+                stdout: b"out".to_vec(),
+                stderr: b"err".to_vec(),
+                status: ExitStatus::Code(3),
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn command_in_invalid_dir_is_rejected_without_running() {
+        let work = TempDir::new().unwrap();
+        let marker = work.path().join("started");
+        let missing = work.path().join("missing");
+
+        let err = command(&format!("touch '{}'", marker.display()), &missing)
+            .run()
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(&err, ExecutorError::InvalidDir { kind: "command", dir, .. } if *dir == missing),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.to_string(),
+            format!("cannot run command in directory '{}'", missing.display())
+        );
+        assert!(!marker.exists());
+    }
+
+    async fn cancel_repeatedly(executor: Executor, ready: &Path, signal: CancelSignal) -> Output {
+        let cancel = executor.cancel_handle();
+        let mut run = pin!(executor.run());
+        loop {
+            tokio::select! {
+                output = &mut run => return output.unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {
+                    if ready.exists() {
+                        cancel.send(signal);
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_sends_signal_to_running_command() {
+        for signal in [CancelSignal::Interrupt, CancelSignal::Terminate] {
+            let work = TempDir::new().unwrap();
+            let executor = command("printf partial; touch ready; exec sleep 30", work.path());
+
+            let output = cancel_repeatedly(executor, &work.path().join("ready"), signal).await;
+
+            assert_eq!(output.status, ExitStatus::Signal(signal.number()));
+            assert_eq!(output.stdout, b"partial");
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_a_single_sleep_command() {
+        let work = TempDir::new().unwrap();
+        let executor = command("sleep 30", work.path());
+
+        let output = cancel_repeatedly(executor, work.path(), CancelSignal::Interrupt).await;
+
+        assert_eq!(output.status, ExitStatus::Signal(libc::SIGINT));
     }
 }

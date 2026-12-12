@@ -10,9 +10,9 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use chrono::{TimeDelta, Utc};
 use garage_common::{ProjectFilter, RESERVED_PROPERTY, Task, TaskFilter, TaskStatus};
-use garage_executor::{Executor, ExitStatus, Output, Request};
+use garage_executor::{ClaudeRequest, CommandRequest, Executor, ExitStatus, Output, Request};
 use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
-use garage_workflow::{Step, Workflow};
+use garage_workflow::{Step, StepExecutor, Workflow};
 use minijinja::value::Serde;
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value, json};
@@ -49,12 +49,14 @@ pub struct Job {
     task: Task,
     step: String,
     target: String,
-    start: anyhow::Result<Start>,
+    start: Start,
+    locks: Option<QueueLocks>,
 }
 
-struct Start {
-    request: Request,
-    locks: QueueLocks,
+enum Start {
+    Process(Request),
+    Group,
+    Invalid(anyhow::Error),
 }
 
 struct RunningStep {
@@ -152,26 +154,33 @@ impl Server {
                     .any(|passed| passed == dependency.name())
             })
             .unwrap_or(target);
-        let start = match self.templates.render_step(&task, step, dir, workflow) {
-            Ok(Rendered { request, queues }) => {
-                let locks = if is_directory(&request.dir) {
-                    self.queues.try_lock(queues)
-                } else {
-                    None
-                };
-                let Some(locks) = locks else {
-                    self.postpone(&task).await;
-                    return None;
-                };
-                Ok(Start { request, locks })
-            }
-            Err(err) => Err(err),
+        let (start, locks) = match step.executor() {
+            None => (Start::Group, None),
+            Some(executor) => match self
+                .templates
+                .render_step(&task, step, executor, dir, workflow)
+            {
+                Ok(Rendered { request, queues }) => {
+                    let locks = if is_directory(request.dir()) {
+                        self.queues.try_lock(queues)
+                    } else {
+                        None
+                    };
+                    let Some(locks) = locks else {
+                        self.postpone(&task).await;
+                        return None;
+                    };
+                    (Start::Process(request), Some(locks))
+                }
+                Err(err) => (Start::Invalid(err), None),
+            },
         };
         Some(Job {
             step: step.name().to_owned(),
             target: target.name().to_owned(),
             task,
             start,
+            locks,
         })
     }
 
@@ -193,6 +202,7 @@ impl Server {
         request: Request,
         mut shutdown: Shutdown,
     ) -> Outcome {
+        let process = Process::of(&request);
         let executor = Executor::new(request);
         let cancel = executor.cancel_handle();
         let mut execution = pin!(executor.run());
@@ -207,25 +217,31 @@ impl Server {
         };
         match result {
             Ok(output) => {
-                if let Err(err) = self.print_output(label, step_name, &output).await {
-                    error!("{label}: failed to print claude output: {err}");
+                if let Err(err) = self.print_output(label, step_name, process, &output).await {
+                    error!("{label}: failed to print {} output: {err}", process.name());
                 }
                 if shutdown.is_cancelled() {
                     Outcome::Interrupted
                 } else {
-                    Outcome::Exited(output.status)
+                    Outcome::Exited(process, output.status)
                 }
             }
-            Err(err) => Outcome::Failed(err.into()),
+            Err(err) => Outcome::Failed(process, err.into()),
         }
     }
 
-    async fn print_output(&self, label: &str, step_name: &str, output: &Output) -> io::Result<()> {
+    async fn print_output(
+        &self,
+        label: &str,
+        step_name: &str,
+        process: Process,
+        output: &Output,
+    ) -> io::Result<()> {
         if output.stdout.is_empty() && output.stderr.is_empty() {
             return Ok(());
         }
         let _printing = self.output.lock().await;
-        info!("{label}: step '{step_name}' claude output");
+        info!("{label}: step '{step_name}' {} output", process.name());
         let mut stdout = tokio::io::stdout();
         stdout.write_all(&output.stdout).await?;
         stdout.flush().await?;
@@ -247,11 +263,8 @@ impl Server {
             let result = self
                 .storage
                 .save_step_result(task.id, |fresh| {
-                    if matches!(outcome, Outcome::Interrupted) {
-                        return None;
-                    }
                     let target = fresh.target_step.as_deref().unwrap_or("");
-                    Some(next_state(&fresh.passed_steps, step, target, outcome))
+                    next_state(&fresh.passed_steps, step, target, outcome)
                 })
                 .await;
             match result {
@@ -263,23 +276,31 @@ impl Server {
                             let target = saved.target_step.as_deref().unwrap_or("");
                             info!("{label}: finished, now FINISHED: target step '{target}' passed");
                         }
-                        TaskStatus::Draft => {
-                            info!("{label}: finished, now DRAFT: step '{step}' failed");
+                        TaskStatus::Draft | TaskStatus::Cancelled => {
+                            info!(
+                                "{label}: finished, now {}: step '{step}' failed",
+                                saved.status
+                            );
                         }
-                        _ => return SaveOutcome::RunContinues,
+                        TaskStatus::Active => return SaveOutcome::RunContinues,
                     }
                     return SaveOutcome::RunEnded;
                 }
                 Ok(SaveStepResult::Unchanged(fresh)) => {
                     let label = task_label(task.id, fresh.name.as_deref());
                     info!("{label}: step '{step}' finished: {outcome}");
-                    if fresh.status == TaskStatus::Active {
-                        info!("{label}: stopped, still ACTIVE: step '{step}' interrupted");
-                    } else {
+                    if fresh.status != TaskStatus::Active {
                         info!(
                             "{label}: finished, now {}: status changed during step '{step}'",
                             fresh.status
                         );
+                    } else if let Outcome::Exited(Process::Cmd, ExitStatus::Signal(_)) = outcome {
+                        info!(
+                            "{label}: stopped, still ACTIVE: step '{step}' killed by a signal, postponed"
+                        );
+                        self.postpone(&fresh).await;
+                    } else {
+                        info!("{label}: stopped, still ACTIVE: step '{step}' interrupted");
                     }
                     return SaveOutcome::RunEnded;
                 }
@@ -390,12 +411,9 @@ impl Worker for Server {
             step,
             target,
             start,
+            locks,
         } = job;
         let label = task_label(task.id, task.name.as_deref());
-        let (request, locks) = match start {
-            Ok(Start { request, locks }) => (Ok(request), Some(locks)),
-            Err(err) => (Err(err), None),
-        };
         self.running_steps
             .lock()
             .expect("running_steps lock")
@@ -416,9 +434,10 @@ impl Worker for Server {
         }
         info!("{label}: step '{step}' started");
         let stop = shutdown.stop_requester();
-        let outcome = match request {
-            Ok(request) => self.execute(&label, &step, request, shutdown).await,
-            Err(err) => Outcome::Failed(err),
+        let outcome = match start {
+            Start::Process(request) => self.execute(&label, &step, request, shutdown).await,
+            Start::Group => Outcome::Completed,
+            Start::Invalid(err) => Outcome::Invalid(err),
         };
         let save_outcome = self.save_with_retry(&task, &step, &outcome, &stop).await;
         if matches!(save_outcome, SaveOutcome::RunEnded) {
@@ -483,20 +502,38 @@ impl Templates {
         &self,
         task: &Task,
         step: &Step,
+        executor: &StepExecutor,
         dir: PathBuf,
         workflow: &Workflow,
     ) -> anyhow::Result<Rendered> {
-        let properties = TaskProperties::parse(task.properties.as_ref(), workflow)?;
-        let prompt = self
-            .render(step.prompt(), task, &properties.variables)
-            .context("failed to render prompt")?;
+        let (request, variables) = match executor {
+            StepExecutor::Claude(claude) => {
+                let properties = TaskProperties::parse(task.properties.as_ref(), workflow)?;
+                let prompt = self
+                    .render(claude.prompt(), task, &properties.variables)
+                    .context("failed to render prompt")?;
+                let request = ClaudeRequest {
+                    prompt,
+                    model: properties.model_for(step.name(), claude.model()).clone(),
+                    effort: properties.effort_for(step.name(), claude.effort()),
+                    dir,
+                    worktree: properties.worktree.clone(),
+                };
+                (Request::Claude(request), properties.variables)
+            }
+            StepExecutor::Cmd(cmd) => {
+                let variables = TaskProperties::variables(task.properties.as_ref(), workflow);
+                let command = self
+                    .render(cmd.cmd(), task, &variables)
+                    .context("failed to render cmd")?;
+                (Request::Command(CommandRequest { command, dir }), variables)
+            }
+        };
         let mut queues = BTreeSet::new();
         for queue in step.queues() {
-            let name = self
-                .render(queue, task, &properties.variables)
-                .with_context(|| {
-                    format!("failed to render queue '{queue}' of step '{}'", step.name())
-                })?;
+            let name = self.render(queue, task, &variables).with_context(|| {
+                format!("failed to render queue '{queue}' of step '{}'", step.name())
+            })?;
             if name.trim().is_empty() {
                 return Err(anyhow!(
                     "queue '{queue}' of step '{}' renders to a blank name",
@@ -505,41 +542,74 @@ impl Templates {
             }
             queues.insert(name);
         }
-        Ok(Rendered {
-            request: Request {
-                prompt,
-                model: properties.model_for(step.name(), step.model()).clone(),
-                effort: properties.effort_for(step.name(), step.effort()),
-                dir,
-                worktree: properties.worktree,
-            },
-            queues,
-        })
+        Ok(Rendered { request, queues })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Process {
+    Claude,
+    Cmd,
+}
+
+impl Process {
+    fn of(request: &Request) -> Self {
+        match request {
+            Request::Claude(_) => Self::Claude,
+            Request::Command(_) => Self::Cmd,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Cmd => "cmd",
+        }
     }
 }
 
 #[derive(Debug)]
 enum Outcome {
-    Exited(ExitStatus),
+    Completed,
+    Exited(Process, ExitStatus),
     Interrupted,
-    Failed(anyhow::Error),
+    Invalid(anyhow::Error),
+    Failed(Process, anyhow::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Passed,
+    Failed(TaskStatus),
+    Kept,
 }
 
 impl Outcome {
-    fn succeeded(&self) -> bool {
-        matches!(self, Self::Exited(ExitStatus::Code(0)))
+    fn verdict(&self) -> Verdict {
+        match self {
+            Self::Completed | Self::Exited(_, ExitStatus::Code(0)) => Verdict::Passed,
+            Self::Interrupted | Self::Exited(Process::Cmd, ExitStatus::Signal(_)) => Verdict::Kept,
+            Self::Exited(Process::Cmd, _) | Self::Failed(Process::Cmd, _) => {
+                Verdict::Failed(TaskStatus::Cancelled)
+            }
+            Self::Exited(Process::Claude, _)
+            | Self::Failed(Process::Claude, _)
+            | Self::Invalid(_) => Verdict::Failed(TaskStatus::Draft),
+        }
     }
 }
 
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exited(ExitStatus::Code(0)) => f.write_str("success"),
-            Self::Exited(ExitStatus::Code(code)) => write!(f, "exit code {code}"),
-            Self::Exited(ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
-            Self::Exited(ExitStatus::Unknown) => f.write_str("unknown exit status"),
+            Self::Completed | Self::Exited(_, ExitStatus::Code(0)) => f.write_str("success"),
+            Self::Exited(_, ExitStatus::Code(code)) => write!(f, "exit code {code}"),
+            Self::Exited(_, ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
+            Self::Exited(_, ExitStatus::Unknown) => f.write_str("unknown exit status"),
             Self::Interrupted => f.write_str("interrupted"),
-            Self::Failed(err) => f.write_str(&garage_common::format_error(err.as_ref())),
+            Self::Invalid(err) | Self::Failed(_, err) => {
+                f.write_str(&garage_common::format_error(err.as_ref()))
+            }
         }
     }
 }
@@ -549,26 +619,26 @@ fn next_state(
     step_name: &str,
     target_step: &str,
     outcome: &Outcome,
-) -> StepResultUpdate {
+) -> Option<StepResultUpdate> {
     let mut passed_steps = passed_steps.to_vec();
-    if !outcome.succeeded() {
-        return StepResultUpdate {
-            status: TaskStatus::Draft,
-            passed_steps,
-        };
-    }
-    if !passed_steps.iter().any(|s| s == step_name) {
-        passed_steps.push(step_name.to_owned());
-    }
-    let status = if step_name == target_step {
-        TaskStatus::Finished
-    } else {
-        TaskStatus::Active
+    let status = match outcome.verdict() {
+        Verdict::Kept => return None,
+        Verdict::Failed(status) => status,
+        Verdict::Passed => {
+            if !passed_steps.iter().any(|s| s == step_name) {
+                passed_steps.push(step_name.to_owned());
+            }
+            if step_name == target_step {
+                TaskStatus::Finished
+            } else {
+                TaskStatus::Active
+            }
+        }
     };
-    StepResultUpdate {
+    Some(StepResultUpdate {
         status,
         passed_steps,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -586,20 +656,9 @@ mod tests {
         properties: Option<Value>,
         defaults: &str,
     ) -> Result<String, minijinja::Error> {
-        let toml = format!("{defaults}\n[[steps]]\nname = \"greeting\"\nprompt = \"Hi\"\n");
+        let toml = format!("{defaults}\n[[steps]]\nname = \"greeting\"\nclaude.prompt = \"Hi\"\n");
         let workflow = Workflow::from_toml_str(&toml).unwrap();
-        let task = Task {
-            id: 42,
-            project_id: 7,
-            name: None,
-            status: TaskStatus::Active,
-            target_step: Some("greeting".to_owned()),
-            passed_steps: Vec::new(),
-            properties,
-            created_at: DateTime::default(),
-            updated_at: DateTime::default(),
-            next_process_at: DateTime::default(),
-        };
+        let task = task("greeting", properties);
         let properties = TaskProperties::parse(task.properties.as_ref(), &workflow).unwrap();
         Templates::new().render(template, &task, &properties.variables)
     }
@@ -616,16 +675,49 @@ mod tests {
     }
 
     fn success() -> Outcome {
-        Outcome::Exited(ExitStatus::Code(0))
+        Outcome::Exited(Process::Claude, ExitStatus::Code(0))
     }
 
-    fn failures() -> [Outcome; 4] {
+    fn failures() -> [Outcome; 6] {
         [
-            Outcome::Exited(ExitStatus::Code(3)),
-            Outcome::Exited(ExitStatus::Code(-1)),
-            Outcome::Exited(ExitStatus::Signal(libc::SIGINT)),
-            Outcome::Failed(anyhow::anyhow!("prompt must not be empty")),
+            Outcome::Exited(Process::Claude, ExitStatus::Code(3)),
+            Outcome::Exited(Process::Claude, ExitStatus::Code(-1)),
+            Outcome::Exited(Process::Claude, ExitStatus::Signal(libc::SIGINT)),
+            Outcome::Exited(Process::Claude, ExitStatus::Unknown),
+            Outcome::Failed(Process::Claude, anyhow!("prompt must not be empty")),
+            Outcome::Invalid(anyhow!("failed to render cmd")),
         ]
+    }
+
+    fn cmd_failures() -> [Outcome; 4] {
+        [
+            Outcome::Exited(Process::Cmd, ExitStatus::Code(3)),
+            Outcome::Exited(Process::Cmd, ExitStatus::Code(-1)),
+            Outcome::Exited(Process::Cmd, ExitStatus::Unknown),
+            Outcome::Failed(Process::Cmd, anyhow!("failed to start /bin/sh")),
+        ]
+    }
+
+    fn task(target_step: &str, properties: Option<Value>) -> Task {
+        Task {
+            id: 42,
+            project_id: 7,
+            name: None,
+            status: TaskStatus::Active,
+            target_step: Some(target_step.to_owned()),
+            passed_steps: Vec::new(),
+            properties,
+            created_at: DateTime::default(),
+            updated_at: DateTime::default(),
+            next_process_at: DateTime::default(),
+        }
+    }
+
+    fn render_step(toml: &str, step_name: &str, task: &Task) -> anyhow::Result<Rendered> {
+        let workflow = Workflow::from_toml_str(toml).unwrap();
+        let step = workflow.step(step_name).unwrap();
+        let executor = step.executor().expect("a step with an executor");
+        Templates::new().render_step(task, step, executor, PathBuf::from("/work"), &workflow)
     }
 
     #[test]
@@ -873,24 +965,9 @@ mod tests {
         defaults: &str,
     ) -> anyhow::Result<Vec<String>> {
         let toml = format!(
-            "{defaults}\n[[steps]]\nname = \"run_tests\"\nprompt = \"Run\"\nqueues = {queues}\n"
+            "{defaults}\n[[steps]]\nname = \"run_tests\"\nclaude.prompt = \"Run\"\nqueues = {queues}\n"
         );
-        let workflow = Workflow::from_toml_str(&toml).unwrap();
-        let task = Task {
-            id: 42,
-            project_id: 7,
-            name: None,
-            status: TaskStatus::Active,
-            target_step: Some("run_tests".to_owned()),
-            passed_steps: Vec::new(),
-            properties,
-            created_at: DateTime::default(),
-            updated_at: DateTime::default(),
-            next_process_at: DateTime::default(),
-        };
-        let step = workflow.step("run_tests").unwrap();
-        let rendered =
-            Templates::new().render_step(&task, step, PathBuf::from("/work"), &workflow)?;
+        let rendered = render_step(&toml, "run_tests", &task("run_tests", properties))?;
         Ok(rendered.queues.into_iter().collect())
     }
 
@@ -966,29 +1043,120 @@ mod tests {
 
     #[test]
     fn prompt_failure_is_reported_before_queue_failure() {
-        let toml =
-            "[[steps]]\nname = \"run_tests\"\nprompt = \"{{ a }}\"\nqueues = [\"{{ b }}\"]\n";
-        let workflow = Workflow::from_toml_str(toml).unwrap();
-        let task = Task {
-            id: 1,
-            project_id: 1,
-            name: None,
-            status: TaskStatus::Active,
-            target_step: Some("run_tests".to_owned()),
-            passed_steps: Vec::new(),
-            properties: None,
-            created_at: DateTime::default(),
-            updated_at: DateTime::default(),
-            next_process_at: DateTime::default(),
-        };
-        let step = workflow.step("run_tests").unwrap();
+        let toml = "[[steps]]\nname = \"run_tests\"\nclaude.prompt = \"{{ a }}\"\nqueues = [\"{{ b }}\"]\n";
 
-        let Err(err) = Templates::new().render_step(&task, step, PathBuf::from("/work"), &workflow)
-        else {
+        let Err(err) = render_step(toml, "run_tests", &task("run_tests", None)) else {
             panic!("expected a render failure");
         };
 
         assert_eq!(err.to_string(), "failed to render prompt");
+    }
+
+    const CMD_WORKFLOW: &str = "[properties]\ngit_base_branch = \"origin/main\"\n\n[[steps]]\nname = \"checkout\"\nqueues = [\"{{ git.target_branch }}-code\"]\n\n[steps.cmd]\ncmd = \"git checkout {{ git.target_branch }} # {{ git_base_branch }} {{ garage.task_id }}\"\n";
+
+    fn rendered_command(rendered: &Rendered) -> &CommandRequest {
+        match &rendered.request {
+            Request::Command(command) => command,
+            Request::Claude(request) => panic!("expected a command, got {request:?}"),
+        }
+    }
+
+    #[test]
+    fn renders_cmd_with_task_properties_defaults_and_the_garage_object() {
+        let rendered = render_step(
+            CMD_WORKFLOW,
+            "checkout",
+            &task("checkout", Some(json!({"git": {"target_branch": "dev"}}))),
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered_command(&rendered),
+            &CommandRequest {
+                command: "git checkout dev # origin/main 42".to_owned(),
+                dir: PathBuf::from("/work"),
+            }
+        );
+        assert_eq!(
+            rendered.queues.into_iter().collect::<Vec<_>>(),
+            ["dev-code"]
+        );
+    }
+
+    #[test]
+    fn inserts_rendered_values_into_cmd_unescaped() {
+        let toml = "[[steps]]\nname = \"say\"\n\n[steps.cmd]\ncmd = \"echo {{ text }}\"\n";
+        let text = "'quoted' \"$HOME\" ; rm -rf <none> & done";
+
+        let rendered =
+            render_step(toml, "say", &task("say", Some(json!({ "text": text })))).unwrap();
+
+        assert_eq!(rendered_command(&rendered).command, format!("echo {text}"));
+    }
+
+    #[test]
+    fn cmd_ignores_invalid_overrides_and_git_worktree() {
+        let properties = json!({
+            "git": {"target_branch": "dev"},
+            "model": " ",
+            "effort": "extreme",
+            "git_worktree": "-x",
+            "checkout": {"model": 5, "effort": "HIGH"},
+        });
+
+        let rendered = render_step(
+            CMD_WORKFLOW,
+            "checkout",
+            &task("checkout", Some(properties)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered_command(&rendered).command,
+            "git checkout dev # origin/main 42"
+        );
+    }
+
+    #[test]
+    fn missing_cmd_variable_fails_before_queues() {
+        let Err(err) = render_step(CMD_WORKFLOW, "checkout", &task("checkout", Some(json!({}))))
+        else {
+            panic!("expected a render failure");
+        };
+
+        assert_eq!(err.to_string(), "failed to render cmd");
+    }
+
+    #[test]
+    fn claude_step_still_fails_on_invalid_overrides() {
+        let toml = "[[steps]]\nname = \"prd\"\n\n[steps.claude]\nprompt = \"Hi\"\n";
+
+        let Err(err) = render_step(
+            toml,
+            "prd",
+            &task("prd", Some(json!({"effort": "extreme"}))),
+        ) else {
+            panic!("expected an override failure");
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "invalid override 'effort': invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+        );
+    }
+
+    #[test]
+    fn claude_step_uses_default_model_and_task_effort_override() {
+        let toml = "[properties]\nmodel = \"m\"\n\n[[steps]]\nname = \"prd\"\n\n[steps.claude]\nprompt = \"Hi\"\n";
+
+        let rendered =
+            render_step(toml, "prd", &task("prd", Some(json!({"effort": "low"})))).unwrap();
+
+        let Request::Claude(request) = rendered.request else {
+            panic!("expected a claude request");
+        };
+        assert_eq!(request.model.as_str(), "m");
+        assert_eq!(request.effort, garage_common::Effort::Low);
     }
 
     #[test]
@@ -1000,7 +1168,10 @@ mod tests {
                 "write_code",
                 &success()
             ),
-            result(TaskStatus::Active, &["create_worktree", "checkout_branch"])
+            Some(result(
+                TaskStatus::Active,
+                &["create_worktree", "checkout_branch"]
+            ))
         );
     }
 
@@ -1008,7 +1179,7 @@ mod tests {
     fn target_success_finishes_task() {
         assert_eq!(
             next_state(&[], "greeting", "greeting", &success()),
-            result(TaskStatus::Finished, &["greeting"])
+            Some(result(TaskStatus::Finished, &["greeting"]))
         );
     }
 
@@ -1018,7 +1189,7 @@ mod tests {
 
         assert_eq!(
             next_state(&passed, "greeting", "greeting", &success()),
-            result(TaskStatus::Finished, &["greeting", "prepare"])
+            Some(result(TaskStatus::Finished, &["greeting", "prepare"]))
         );
     }
 
@@ -1029,7 +1200,7 @@ mod tests {
             for outcome in failures() {
                 assert_eq!(
                     next_state(&passed, running, "greeting", &outcome),
-                    result(TaskStatus::Draft, &["create_worktree"]),
+                    Some(result(TaskStatus::Draft, &["create_worktree"])),
                     "{running} {outcome}"
                 );
             }
@@ -1037,15 +1208,93 @@ mod tests {
     }
 
     #[test]
+    fn cmd_failure_cancels_task_keeping_passed_steps() {
+        let passed = names(&["create_worktree"]);
+        for running in ["prepare", "greeting"] {
+            for outcome in cmd_failures() {
+                assert_eq!(
+                    next_state(&passed, running, "greeting", &outcome),
+                    Some(result(TaskStatus::Cancelled, &["create_worktree"])),
+                    "{running} {outcome}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cmd_success_passes_the_step() {
+        let outcome = Outcome::Exited(Process::Cmd, ExitStatus::Code(0));
+
+        assert_eq!(
+            next_state(&names(&["a"]), "b", "c", &outcome),
+            Some(result(TaskStatus::Active, &["a", "b"]))
+        );
+        assert_eq!(
+            next_state(&names(&["a"]), "c", "c", &outcome),
+            Some(result(TaskStatus::Finished, &["a", "c"]))
+        );
+    }
+
+    #[test]
+    fn interruption_and_cmd_killed_by_a_signal_keep_the_task() {
+        for outcome in [
+            Outcome::Interrupted,
+            Outcome::Exited(Process::Cmd, ExitStatus::Signal(libc::SIGKILL)),
+            Outcome::Exited(Process::Cmd, ExitStatus::Signal(libc::SIGTERM)),
+        ] {
+            assert_eq!(
+                next_state(&names(&["a"]), "b", "b", &outcome),
+                None,
+                "{outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn completed_grouping_step_passes_and_finishes_as_target() {
+        assert_eq!(
+            next_state(
+                &names(&["prd", "code"]),
+                "group",
+                "group",
+                &Outcome::Completed
+            ),
+            Some(result(TaskStatus::Finished, &["prd", "code", "group"]))
+        );
+        assert_eq!(
+            next_state(&names(&["prd"]), "group", "release", &Outcome::Completed),
+            Some(result(TaskStatus::Active, &["prd", "group"]))
+        );
+    }
+
+    #[test]
     fn outcome_names_the_result() {
         let render_error = anyhow::anyhow!("undefined value").context("failed to render prompt");
         let cases = [
-            (Outcome::Exited(ExitStatus::Code(0)), "success"),
-            (Outcome::Exited(ExitStatus::Code(3)), "exit code 3"),
-            (Outcome::Exited(ExitStatus::Signal(2)), "signal 2"),
+            (
+                Outcome::Exited(Process::Claude, ExitStatus::Code(0)),
+                "success",
+            ),
+            (
+                Outcome::Exited(Process::Cmd, ExitStatus::Code(0)),
+                "success",
+            ),
+            (Outcome::Completed, "success"),
+            (
+                Outcome::Exited(Process::Cmd, ExitStatus::Code(3)),
+                "exit code 3",
+            ),
+            (
+                Outcome::Exited(Process::Claude, ExitStatus::Signal(2)),
+                "signal 2",
+            ),
+            (
+                Outcome::Exited(Process::Cmd, ExitStatus::Unknown),
+                "unknown exit status",
+            ),
             (Outcome::Interrupted, "interrupted"),
             (
-                Outcome::Failed(render_error),
+                Outcome::Invalid(render_error),
                 "failed to render prompt: undefined value",
             ),
         ];

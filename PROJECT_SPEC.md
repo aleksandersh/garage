@@ -1,8 +1,9 @@
 # Project specification
 
 Garage CLI is an agentic workflow execution engine. It stores tasks in SQLite, reads multi-step
-workflow definitions from TOML, resolves step dependencies, and executes each step by launching
-Claude Code in non-interactive mode.
+workflow definitions from TOML, resolves step dependencies, and executes each step with its
+executor: Claude Code in non-interactive mode or a system command. A step without an executor only
+groups its dependencies.
 
 ## Architecture
 
@@ -11,13 +12,15 @@ The system has four parts:
 - **Storage** — SQLite-backed persistence for projects and tasks. Tracks task status, target step,
   passed steps, and properties. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
-  prompts, dependencies, execution parameters (model, effort), and default task properties. Renders
-  step prompts as `minijinja` templates with task properties as variables.
+  executors (`claude` with its prompt, model and effort, or `cmd` with its command), dependencies,
+  queues, and default task properties. Renders step prompts and commands as `minijinja` templates
+  with task properties as variables.
 - **Runner** — polls storage for active tasks that are ready to run, resolves the next step for
-  each task using the workflow, renders and executes step prompts via the executor, and writes
-  results back to storage. Runs up to N tasks concurrently, each in its own Claude process. Holds
-  in-memory locks on the execution queues of running steps and postpones tasks that cannot start
-  yet. Receives storage configuration and stop/reload events as explicit parameters from the CLI.
+  each task using the workflow, renders and executes step prompts and commands via the executor,
+  and writes results back to storage. Runs up to N tasks concurrently, each in its own Claude or
+  command process. Holds in-memory locks on the execution queues of running steps and postpones
+  tasks that cannot start yet. Receives storage configuration and stop/reload events as explicit
+  parameters from the CLI.
 - **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
   operations as `projects` and `tasks` subcommands. Reads all environment variables and owns
   keyboard/terminal handling (raw mode, stdin reading, double-Esc and standalone `r` detection),
@@ -48,22 +51,25 @@ environment variables, handle signals, or interact with the terminal.
 
 - The runner picks only `ACTIVE` tasks whose `next_process_at` is not later than the current time
   (see Processing delay).
-- Up to N tasks run simultaneously (concurrency is set by the CLI), each in its own Claude process.
-  The single polling loop dispatches tasks and waits for a free slot when all slots are taken. A
-  task
-  that is already running is skipped. A postponed task does not take a slot; the slot stays free
-  for other ready tasks.
+- Up to N tasks run simultaneously (concurrency is set by the CLI), each in its own Claude or
+  command process. A `cmd` step takes a slot like a `claude` step. The single polling loop
+  dispatches tasks and waits for a free slot when all slots are taken. A task that is already
+  running is skipped. A postponed task does not take a slot; the slot stays free for other ready
+  tasks.
 - For a task it runs the next step towards the task's target step (see Target step and
   dependencies). Before the step starts, the task passes the start checks (see Start checks). The
-  step prompt is rendered with the task properties and executed by Claude in the project
-  directory.
+  step runs with its executor (see Step execution): a `claude` step renders its prompt with the
+  task properties and runs Claude in the project directory; a `cmd` step renders its command and
+  runs it in the project directory; a grouping step runs nothing and passes at once.
 - After a step finishes, the runner saves the result in a single transaction: it reads the current
   task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and writes
   only status and passed steps. Target step, properties, name, and project are never written by the
   runner, so changes made to them during a step are preserved.
 - On success the step is added to the task's current passed steps. When the finished step equals the
   task's current target step, the task becomes `FINISHED`; otherwise it stays `ACTIVE`. On failure
-  the task becomes `DRAFT`. On interruption the task is left unchanged.
+  of a `claude` step the task becomes `DRAFT`; on failure of a `cmd` step it becomes `CANCELLED`
+  (see Step execution). A failed start check that makes the task `DRAFT` does so for every step. On
+  interruption the task is left unchanged.
 - If the task is no longer `ACTIVE` when the result is saved, the result is discarded and the task
   is left as it is.
 - If running a step crashes, the runner reads the fresh task and sets it to `DRAFT` only if it is
@@ -72,20 +78,19 @@ environment variables, handle signals, or interact with the terminal.
 - Stop and reload events arrive through the injected `EventSource` trait. The CLI implements this
   trait by combining Unix signal listeners (SIGINT, SIGTERM for cancel; SIGUSR1 for reload) with
   keyboard input (double-Esc for graceful stop; standalone `r` for reload).
-- Cancel events stop all running Claude processes. The tasks stay `ACTIVE`. The queue locks of the
+- Cancel events stop all running Claude and command processes by sending them the received signal
+  (`SIGINT` or `SIGTERM`). For a `cmd` step the signal reaches only the shell started by Garage,
+  not the processes the command starts. The tasks stay `ACTIVE`. The queue locks of the
   interrupted steps are released when the steps end.
 - Graceful stop starts no new steps, so it takes no new queue locks, and stops the server after all
   running steps finish and their results are saved.
 - Reload reads and validates the workflow file specified by `--workflow`. On success the in-memory
   workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
   logged and the current workflow is kept. A running step finishes with the workflow it started
-  with;
-  the new workflow, including its default properties and step queues, applies only to subsequent
-  task picks, also for further steps of already active tasks. A running step keeps the queue locks
-  it took. When the server is idle, a successful
-  reload makes it check for tasks right away instead of waiting the remaining poll interval; a
-  failed
-  reload does not.
+  with; the new workflow, including its default properties and step queues, applies only to
+  subsequent task picks, also for further steps of already active tasks. A running step keeps the
+  queue locks it took. When the server is idle, a successful reload makes it check for tasks right
+  away instead of waiting the remaining poll interval; a failed reload does not.
 
 Library: `garage-runner`
 
@@ -98,21 +103,28 @@ Library: `garage-runner`
   depends on `["create_worktree", "checkout_branch"]`, runs `create_worktree`, `checkout_branch`,
   `write_prd`, `setup_environment` and then `write_code`.
 - Passed dependencies are skipped. The target step always runs.
+- Dependency order is the same for every kind of step: a grouping step runs its dependencies like
+  any step and is skipped when it has already passed as a dependency.
 
 ##### Start checks
 
-When a task is picked, the runner checks it in this order and stops at the first failure:
+When a task is picked for a `claude` or `cmd` step, the runner checks it in this order and stops at
+the first failure:
 
-1. Resolve the task overrides and worktree, and render the step prompt and the step queue names
-   (see Execution queues). A failure makes the task `DRAFT`.
+1. For a `claude` step, resolve the task overrides and worktree, and render the step prompt. For a
+   `cmd` step, render the command. Then render the step queue names (see Execution queues). A
+   failure makes the task `DRAFT`.
 2. Check the project directory: it must exist and be a directory. If it does not exist, is not a
    directory, or cannot be accessed, the task is postponed. This applies to every step, with or
    without queues.
 3. Lock the step queues. If a lock fails, the task is postponed.
 
 A task that fails a check does not start the step and takes no queue locks. If the project
-directory disappears after the check, when Claude is started, the step fails and the task becomes
-`DRAFT`.
+directory disappears after the check, when the process is started, the step fails: the task becomes
+`DRAFT` for a `claude` step and `CANCELLED` for a `cmd` step.
+
+A grouping step has no start checks: it renders nothing, does not check the project directory,
+takes no queue locks and is never postponed.
 
 ##### Execution queues
 
@@ -130,7 +142,8 @@ at the same time.
   lock it took for this attempt, does not start the step, does not wait for the queue, and is
   postponed.
 - A queue holds at most one lock at a time. A step with no queues takes no locks and is never
-  postponed because of queues.
+  postponed because of queues. A grouping step may list queues, but they are ignored: it renders
+  and locks none.
 - Locks live only in the memory of the running server and are never stored. After a restart every
   queue is free.
 - A step holds its locks until it ends: success, failure, interruption, or crash. The locks are
@@ -142,11 +155,12 @@ at the same time.
 
 - Each task has a `next_process_at` time. A new task gets its creation time.
 - A task is postponed when its project directory cannot be found or a queue lock fails (see Start
-  checks). The runner then sets its `next_process_at` to now + 30 seconds and changes nothing else:
-  the task stays `ACTIVE`, and status, passed steps, target step, properties, name, and project are
-  kept.
+  checks), or when the command of a `cmd` step is killed by a signal Garage did not send (see Step
+  execution). The runner then sets its `next_process_at` to now + 30 seconds and changes nothing
+  else: the task stays `ACTIVE`, and status, passed steps, target step, properties, name, and
+  project are kept.
 - A postponed task is picked again at the first poll at or after its `next_process_at` and runs the
-  start checks again.
+  start checks again. A task postponed after a killed command runs the same step again.
 - `next_process_at` is never set from the CLI. `tasks update` and `tasks set-property` keep it, also
   when `tasks update` changes the status: a postponed task set to `DRAFT` and back to `ACTIVE` still
   waits until its `next_process_at`.
@@ -177,24 +191,28 @@ workflow can set default properties for all tasks (see Default properties).
 
 ##### Task overrides
 
-The task properties can override the model and effort of the workflow steps:
+The task properties can override the model and effort of the `claude` steps. Overrides do not apply
+to `cmd` and grouping steps: they neither change the command nor make the task `DRAFT` when such a
+step runs.
 
-- `model` and `effort` top-level keys apply to every step of the task.
+- `model` and `effort` top-level keys apply to every `claude` step of the task.
 - `model` and `effort` under a step name apply only to that step, e.g.
   `{"prd": {"model": "claude-fable-5-1"}}`. They take priority over the top-level keys.
-- The model of a step is resolved with this priority, highest first: task property `<step>.model`,
-  task property `model`, the step's `model` in the workflow, `model` in the workflow
-  `[properties]`, the built-in default `claude-opus-5-5`. The effort is resolved the same way, with
-  the built-in default `xhigh`. Model and effort are resolved independently.
+- The model of a `claude` step is resolved with this priority, highest first: task property
+  `<step>.model`, task property `model`, the step's `model` in `[steps.claude]`, `model` in the
+  workflow `[properties]`, the built-in default `claude-opus-5-5`. The effort is resolved the same
+  way, with the built-in default `xhigh`. Model and effort are resolved independently.
 - A `model` override is any non-blank string, including models Garage does not know (e.g.
-  `claude-opus-6-0`, `opus`). A blank or non-string `model` makes the task `DRAFT` with an error
-  naming the override key (`model` or `<step>.model`).
-- An unknown effort makes the task `DRAFT`.
+  `claude-opus-6-0`, `opus`). When a `claude` step runs, a blank or non-string `model` override
+  makes the task `DRAFT` with an error naming the override key (`model` or `<step>.model`).
+- When a `claude` step runs, an unknown effort override makes the task `DRAFT`.
 
 ##### Git worktree
 
 The `git_worktree` top-level key of the task properties names a git worktree for Claude to create
-and work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT`.
+and work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT` when a `claude`
+step runs. A `cmd` step ignores `git_worktree`: it runs in the project directory, and an invalid
+name does not make the task `DRAFT`. `git_worktree` stays a template variable for every step.
 
 ##### Logging
 
@@ -213,32 +231,70 @@ The server logs task lifecycle and step lifecycle lines. `<task>` is `task <id> 
 - Save retry: `<task>: step '<step>' finished: <outcome>, failed to save (attempt <i>/<n>):
   <error>`.
 - Claude output header: `<task>: step '<step>' claude output`.
+- Command output header: `<task>: step '<step>' cmd output`.
 - Target step passed: `<task>: finished, now FINISHED: target step '<target>' passed`.
-- Step failed: `<task>: finished, now DRAFT: step '<step>' failed`.
+- Step failed: `<task>: finished, now DRAFT: step '<step>' failed` (a `claude` step, or a failed
+  start check of any step).
+- Command failed: `<task>: finished, now CANCELLED: step '<step>' failed`.
 - Step crashed: `<task>: finished, now DRAFT: step '<step>' crashed`.
 - Status changed during the run: `<task>: finished, now <STATUS>: status changed during step
   '<step>'`.
 - Server stopped during the step: `<task>: stopped, still ACTIVE: step '<step>' interrupted`.
+- Command killed by a signal Garage did not send: `<task>: stopped, still ACTIVE: step '<step>'
+  killed by a signal, postponed`.
 
 A postponement is not logged. It does not start a task run and does not end one: no task start line
 and no step start line are logged for the postponed attempt. They are logged when the step actually
 starts after the start checks pass.
 
+A grouping step logs the usual step start line and `step '<step>' finished: success`, without an
+output header.
+
 A task run starts when the server begins the first step of a task and ends when the target step
-passes, a step fails or crashes, the task status changes during a step, or the server stops during
-a step. A dependency that passes does not end the run; the next step continues the same run without
+passes, a step fails or crashes, the task status changes during a step, the server stops during a
+step, or a command is killed by a signal. A dependency that passes, including a grouping step, does
+not end the run; the next step continues the same run without
 a new task start line. After a restart, the first step of an active task begins a new run. A
 discarded result or a result that cannot be saved does not end the run.
 
-##### Prompt execution
+##### Step execution
 
-For each step the server renders the step's prompt template via `minijinja` with the task properties
-merged with the workflow default properties as template variables (see Template for prompts) and
-passes the result to the executor. The executor runs Claude Code in non-interactive mode with `auto`
-permission mode in the project directory, using the model and effort resolved for the step (see
-Task overrides). The model is passed to Claude
-Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage, decides
-whether it exists. A step whose model Claude Code rejects fails like any other failed step.
+Each step has at most one executor: `claude` or `cmd` (see Garage workflow). A step without an
+executor is a grouping step.
+
+**`claude` step.** The server renders the step's prompt template via `minijinja` with the task
+properties merged with the workflow default properties as template variables (see Template for
+prompts) and passes the result to the executor. The executor runs Claude Code in non-interactive
+mode with `auto` permission mode in the project directory, using the model and effort resolved for
+the step (see Task overrides) and the task's `git_worktree` (see Git worktree). The model is passed
+to Claude Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage,
+decides whether it exists. A step whose model Claude Code rejects fails like any other failed step.
+Exit code 0 is success; any other outcome fails the step and makes the task `DRAFT`. Its output is
+printed after the step under the Claude output header.
+
+**`cmd` step.** The server renders the `cmd` template with the same variables as a Claude prompt.
+Rendered values are inserted as they are, without shell escaping. The executor runs the rendered
+command through the system shell (`/bin/sh -c <command>`), so shell syntax and the server's
+environment variables work: `echo "Hello, \"$ENV_GREETING\"!"` prints the value of `ENV_GREETING`.
+The command runs with the project directory as its working directory, so
+`cmd = "./scripts/greeting.sh"` runs `<project directory>/scripts/greeting.sh`. It gets no input on
+stdin. Task overrides and `git_worktree` are ignored. After the command ends, its stdout is printed
+to the server stdout and its stderr to the server stderr, under the command output header; nothing
+is printed when both are empty. Output is not streamed while the command runs.
+
+- Exit code 0 is success: the step passes as described in Garage runner.
+- A non-zero exit code, an unknown exit status, or a failure to start the command (including a
+  project directory that disappeared after the start checks) makes the task `CANCELLED`, keeping
+  its passed steps.
+- A command killed by a signal Garage did not send leaves the task unchanged and postpones it by
+  30 seconds (see Processing delay); the same step runs again later.
+- A cancel event stops the command and leaves the task `ACTIVE` (interrupted); a graceful stop waits
+  for the command to finish and saves its result. A crash makes the task `DRAFT`, as for a
+  `claude` step. The result is saved with the same transactional rules as a `claude` step.
+
+**Grouping step.** When the runner reaches a grouping step, all its dependencies have passed. The
+step completes at once without starting any process: it is added to the passed steps, and the task
+becomes `FINISHED` if it is the target step, otherwise it stays `ACTIVE`.
 
 ##### CLI
 
@@ -289,7 +345,12 @@ All environment variables are read by `garage-cli` and passed to libraries as co
 
 #### Garage executor
 
-Executes prompt using Claude code non-interactive mode in `auto` permission mode.
+Runs a step process in a given directory and returns its stdout, stderr and exit status. A cancel
+handle sends `SIGINT` or `SIGTERM` to the started process.
+
+- Claude request: runs Claude Code in non-interactive mode in `auto` permission mode with the
+  model, effort and optional worktree, and passes the prompt on stdin.
+- Command request: runs `/bin/sh -c <command>` with stdin closed, inheriting the environment.
 
 Library: `garage-executor`
 
@@ -302,24 +363,64 @@ Library: `garage-workflow`
 Input: TOML config of the workflow\
 Output: Workflow model
 
-The workflow file has `[[steps]]` and an optional `[properties]` block.
+The workflow file has `[[steps]]` and an optional `[properties]` block. Each step names its
+executor in its own block, `[steps.claude]` or `[steps.cmd]`; a step with neither block is a
+grouping step.
 
-Step properties:
+```toml
+[[steps]]
+name = "implement_prd"
+dependencies = ["prd"]
+
+[steps.claude]
+model = "claude-opus-5-5"
+effort = "medium"
+prompt = "/implement-prd {{ prd_path }}"
+
+[[steps]]
+name = "checkout"
+
+[steps.cmd]
+cmd = "git checkout {{ git.target_branch }}"
+
+[[steps]]
+name = "fast_development"
+dependencies = ["prd", "implement_prd", "verify_quality"]
+```
+
+Step keys (any other key, including the step-level `prompt`, `model` and `effort` of earlier
+versions, is rejected):
 
 - `name` (required)
-- `prompt` (required)
-- `model` (opt, default `model` in `[properties]`, else `claude-opus-5-5`) - any non-blank string.
-  Garage keeps no list of known models, so new models can be used as soon as Claude Code supports
-  them. A blank or non-string model is a validation error.
-- `effort` (opt, default `effort` in `[properties]`, else `xhigh`) - one of `low`, `medium`, `high`,
-  `xhigh`, `max`. An unknown effort is a validation error.
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
+  Unknown step names and dependency cycles are validation errors for every kind of step.
 - `queues` (opt, default empty) - list of execution queue names (see Execution queues), e.g.
   `["tests", "{{ git.worktree }}-code"]`. Each entry is a `minijinja` template. A `queues` value
   that is not an array, an entry that is not a string, an entry that is blank (empty or whitespace
   only), or an entry with invalid template syntax is a validation error naming the step, reported
   together with the other workflow violations. Queues cannot be set from task properties or
-  `[properties]`.
+  `[properties]`. A grouping step may list queues under the same rules; they are ignored.
+- `claude` (opt) - the `[steps.claude]` block.
+- `cmd` (opt) - the `[steps.cmd]` block.
+
+A step with both `[steps.claude]` and `[steps.cmd]` is a validation error naming the step, reported
+together with the other workflow violations.
+
+`[steps.claude]` keys (any other key is rejected):
+
+- `prompt` (required) - `minijinja` template. A blank prompt or invalid template syntax is a
+  validation error naming the step.
+- `model` (opt, default `model` in `[properties]`, else `claude-opus-5-5`) - any non-blank string.
+  Garage keeps no list of known models, so new models can be used as soon as Claude Code supports
+  them. A blank or non-string model is a validation error.
+- `effort` (opt, default `effort` in `[properties]`, else `xhigh`) - one of `low`, `medium`, `high`,
+  `xhigh`, `max`. An unknown effort is a validation error.
+
+`[steps.cmd]` keys (any other key is rejected):
+
+- `cmd` (required) - command to run, a `minijinja` template. A missing, non-string or blank (empty
+  or whitespace only) `cmd`, or a `cmd` with invalid template syntax, is a validation error naming
+  the step, reported together with the other workflow violations.
 
 ##### Default properties
 
@@ -334,9 +435,10 @@ effort = "low"
 git_base_branch = "origin/main"
 ```
 
-- `model` and `effort` are the workflow-wide default model and effort, used for steps that set
-  neither themselves when the task has no override (see Task overrides). They are not template
-  variables. The default model is passed to Claude Code exactly as written.
+- `model` and `effort` are the workflow-wide default model and effort of `claude` steps, used for
+  steps that set neither themselves when the task has no override (see Task overrides). They do
+  not apply to `cmd` and grouping steps. They are not template variables. The default model is
+  passed to Claude Code exactly as written.
 - Every other key is a default task property, used when the task properties do not have the key,
   e.g. as a template variable or as `git_worktree`.
 - The task's own properties win. Objects are merged recursively: when both the default and the task
@@ -349,8 +451,7 @@ git_base_branch = "origin/main"
 - Defaults are applied when a step runs and are never written to the stored task.
 
 `[properties]` is no less strict than task properties. Each of these is a validation error naming
-the
-offending key (e.g. `properties.model`), reported together with the other workflow violations:
+the offending key (e.g. `properties.model`), reported together with the other workflow violations:
 
 - `model` that is not a string or is blank;
 - `effort` that is not one of `low`, `medium`, `high`, `xhigh`, `max`;
@@ -373,7 +474,8 @@ Use `minijinja` library.
   is the ID of the task being run and `garage.project_id` is the ID of its project. A stored
   `garage` property is ignored, and `[properties]` cannot set it.
 - A missing variable makes the task `DRAFT`.
-- Step `queues` entries are rendered with the same variables as the step prompt.
+- Step `queues` entries and the `cmd` of a `[steps.cmd]` block are rendered with the same variables
+  as the step prompt. A missing variable in them makes the task `DRAFT` too.
 
 #### Garage storage
 

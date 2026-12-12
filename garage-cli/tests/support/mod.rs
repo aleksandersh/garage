@@ -21,12 +21,16 @@ use tempfile::TempDir;
 
 pub const EXAMPLE: &str = r#"[[steps]]
 name = "greeting"
+
+[steps.claude]
 prompt = "My name is {{ user_name }}. What is yours?"
 model = "claude-opus-4-6"
 effort = "xhigh"
 
 [[steps]]
 name = "farewell"
+
+[steps.claude]
 prompt = "OK, bye!"
 "#;
 

@@ -21,9 +21,7 @@ pub struct Workflow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Step {
     name: String,
-    prompt: String,
-    model: Model,
-    effort: Effort,
+    executor: Option<StepExecutor>,
     dependencies: Vec<String>,
     queues: Vec<String>,
 }
@@ -33,6 +31,33 @@ impl Step {
         &self.name
     }
 
+    pub fn executor(&self) -> Option<&StepExecutor> {
+        self.executor.as_ref()
+    }
+
+    pub fn dependencies(&self) -> &[String] {
+        &self.dependencies
+    }
+
+    pub fn queues(&self) -> &[String] {
+        &self.queues
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StepExecutor {
+    Claude(ClaudeStep),
+    Cmd(CmdStep),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaudeStep {
+    prompt: String,
+    model: Model,
+    effort: Effort,
+}
+
+impl ClaudeStep {
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
@@ -44,13 +69,16 @@ impl Step {
     pub fn effort(&self) -> Effort {
         self.effort
     }
+}
 
-    pub fn dependencies(&self) -> &[String] {
-        &self.dependencies
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CmdStep {
+    cmd: String,
+}
 
-    pub fn queues(&self) -> &[String] {
-        &self.queues
+impl CmdStep {
+    pub fn cmd(&self) -> &str {
+        &self.cmd
     }
 }
 
@@ -95,6 +123,8 @@ pub enum Violation {
     BlankName(StepRef),
     #[error("{step}: duplicate name '{}', already used by step #{first}", .step.name)]
     DuplicateName { step: StepRef, first: usize },
+    #[error("{0}: step has both [steps.claude] and [steps.cmd]; a step has at most one executor")]
+    MultipleExecutors(StepRef),
     #[error("{0}: prompt must contain a non-whitespace character")]
     BlankPrompt(StepRef),
     #[error("{step}: prompt has invalid template syntax: {message}")]
@@ -109,6 +139,17 @@ pub enum Violation {
         step: StepRef,
         error: ParseEffortError,
     },
+    #[error("{0}: cmd is required in [steps.cmd]")]
+    MissingCmd(StepRef),
+    #[error("{step}: cmd must be a string, got {value_type}")]
+    CmdNotString {
+        step: StepRef,
+        value_type: &'static str,
+    },
+    #[error("{0}: cmd must contain a non-whitespace character")]
+    BlankCmd(StepRef),
+    #[error("{step}: cmd has invalid template syntax: {message}")]
+    InvalidCmdTemplate { step: StepRef, message: String },
     #[error("{step}: dependency '{dependency}' does not match any step name")]
     UnknownDependency { step: StepRef, dependency: String },
     #[error("{step}: queues must be an array of strings, got {value_type}")]
@@ -152,12 +193,25 @@ struct WorkflowFile {
 #[serde(deny_unknown_fields)]
 struct StepEntry {
     name: String,
-    prompt: String,
-    model: Option<String>,
-    effort: Option<String>,
     #[serde(default)]
     dependencies: Vec<String>,
     queues: Option<toml::Value>,
+    claude: Option<ClaudeEntry>,
+    cmd: Option<CmdEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaudeEntry {
+    prompt: String,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CmdEntry {
+    cmd: Option<toml::Value>,
 }
 
 impl Workflow {
@@ -251,34 +305,20 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
                 first: first + 1,
             });
         }
-        if is_blank(&entry.prompt) {
-            violations.push(Violation::BlankPrompt(step.clone()));
-        } else if let Err(err) = Environment::new().template_from_str(&entry.prompt) {
-            violations.push(Violation::InvalidTemplate {
-                step: step.clone(),
-                message: template_error_message(&err, "prompt"),
-            });
-        }
-        let model = parse_or(entry.model.as_deref(), || {
-            defaults.model.clone().unwrap_or_default()
-        })
-        .unwrap_or_else(|error| {
-            violations.push(Violation::InvalidModel {
-                step: step.clone(),
-                error,
-            });
-            Model::default()
-        });
-        let effort = parse_or(entry.effort.as_deref(), || {
-            defaults.effort.unwrap_or_default()
-        })
-        .unwrap_or_else(|error| {
-            violations.push(Violation::UnknownEffort {
-                step: step.clone(),
-                error,
-            });
-            Effort::default()
-        });
+        let executor = match (&entry.claude, &entry.cmd) {
+            (Some(_), Some(_)) => {
+                violations.push(Violation::MultipleExecutors(step.clone()));
+                None
+            }
+            (Some(claude), None) => Some(StepExecutor::Claude(validate_claude(
+                claude,
+                &defaults,
+                &step,
+                &mut violations,
+            ))),
+            (None, Some(cmd)) => Some(StepExecutor::Cmd(validate_cmd(cmd, &step, &mut violations))),
+            (None, None) => None,
+        };
         for dependency in &entry.dependencies {
             if !first_by_name.contains_key(dependency.as_str()) {
                 violations.push(Violation::UnknownDependency {
@@ -290,9 +330,7 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
         let queues = validate_queues(entry.queues.as_ref(), &step, &mut violations);
         steps.push(Step {
             name: entry.name.clone(),
-            prompt: entry.prompt.clone(),
-            model,
-            effort,
+            executor,
             dependencies: entry.dependencies.clone(),
             queues,
         });
@@ -310,6 +348,75 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
     } else {
         Err(violations)
     }
+}
+
+fn validate_claude(
+    entry: &ClaudeEntry,
+    defaults: &DefaultProperties,
+    step: &StepRef,
+    violations: &mut Vec<Violation>,
+) -> ClaudeStep {
+    if is_blank(&entry.prompt) {
+        violations.push(Violation::BlankPrompt(step.clone()));
+    } else if let Err(err) = Environment::new().template_from_str(&entry.prompt) {
+        violations.push(Violation::InvalidTemplate {
+            step: step.clone(),
+            message: template_error_message(&err, "prompt"),
+        });
+    }
+    let model = parse_or(entry.model.as_deref(), || {
+        defaults.model.clone().unwrap_or_default()
+    })
+    .unwrap_or_else(|error| {
+        violations.push(Violation::InvalidModel {
+            step: step.clone(),
+            error,
+        });
+        Model::default()
+    });
+    let effort = parse_or(entry.effort.as_deref(), || {
+        defaults.effort.unwrap_or_default()
+    })
+    .unwrap_or_else(|error| {
+        violations.push(Violation::UnknownEffort {
+            step: step.clone(),
+            error,
+        });
+        Effort::default()
+    });
+    ClaudeStep {
+        prompt: entry.prompt.clone(),
+        model,
+        effort,
+    }
+}
+
+fn validate_cmd(entry: &CmdEntry, step: &StepRef, violations: &mut Vec<Violation>) -> CmdStep {
+    let cmd = match &entry.cmd {
+        None => {
+            violations.push(Violation::MissingCmd(step.clone()));
+            String::new()
+        }
+        Some(toml::Value::String(cmd)) => {
+            if is_blank(cmd) {
+                violations.push(Violation::BlankCmd(step.clone()));
+            } else if let Err(err) = Environment::new().template_from_str(cmd) {
+                violations.push(Violation::InvalidCmdTemplate {
+                    step: step.clone(),
+                    message: template_error_message(&err, "cmd"),
+                });
+            }
+            cmd.clone()
+        }
+        Some(other) => {
+            violations.push(Violation::CmdNotString {
+                step: step.clone(),
+                value_type: other.type_str(),
+            });
+            String::new()
+        }
+    };
+    CmdStep { cmd }
 }
 
 fn validate_queues(
@@ -486,37 +593,51 @@ mod tests {
     const EXAMPLE: &str = r#"
 [[steps]]
 name = "greeting"
+
+[steps.claude]
 prompt = "My name is {{ user_name }}. What is yours?"
 model = "claude-opus-4-6"
 effort = "xhigh"
 
 [[steps]]
 name = "farewell"
+
+[steps.claude]
 prompt = "OK, bye!"
 "#;
 
     const PIPELINE: &str = r#"
 [[steps]]
 name = "create_worktree"
+
+[steps.claude]
 prompt = "create git worktree {{ feature_name }}"
 
 [[steps]]
 name = "checkout_branch"
+
+[steps.claude]
 prompt = "checkout git branch {{ feature_name }}"
 
 [[steps]]
 name = "write_prd"
-prompt = "/prd {{ prd_file }}"
 dependencies = ["create_worktree", "checkout_branch"]
+
+[steps.claude]
+prompt = "/prd {{ prd_file }}"
 
 [[steps]]
 name = "setup_environment"
+
+[steps.claude]
 prompt = "run init.sh script to set up environment."
 
 [[steps]]
 name = "write_code"
-prompt = "Implement {{ prd_file }} PRD."
 dependencies = ["write_prd", "setup_environment"]
+
+[steps.claude]
+prompt = "Implement {{ prd_file }} PRD."
 "#;
 
     fn load(source: &str) -> Result<Workflow, WorkflowError> {
@@ -545,7 +666,7 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     fn step(name: &str, prompt: &str) -> String {
-        format!("[[steps]]\nname = \"{name}\"\nprompt = \"{prompt}\"\n\n")
+        format!("[[steps]]\nname = \"{name}\"\nclaude.prompt = \"{prompt}\"\n\n")
     }
 
     fn with_dependencies(name: &str, dependencies: &[&str]) -> String {
@@ -555,7 +676,7 @@ dependencies = ["write_prd", "setup_environment"]
             .collect::<Vec<_>>()
             .join(", ");
         format!(
-            "[[steps]]\nname = \"{name}\"\nprompt = \"Hi\"\ndependencies = [{dependencies}]\n\n"
+            "[[steps]]\nname = \"{name}\"\nclaude.prompt = \"Hi\"\ndependencies = [{dependencies}]\n\n"
         )
     }
 
@@ -573,7 +694,14 @@ dependencies = ["write_prd", "setup_environment"]
     }
 
     fn with_model(model: &str) -> String {
-        format!("[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"{model}\"\n")
+        format!("[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.model = \"{model}\"\n")
+    }
+
+    fn claude(step: &Step) -> &ClaudeStep {
+        match step.executor() {
+            Some(StepExecutor::Claude(claude)) => claude,
+            executor => panic!("step '{}' has executor {executor:?}", step.name()),
+        }
     }
 
     fn at(position: usize, name: &str) -> StepRef {
@@ -591,18 +719,18 @@ dependencies = ["write_prd", "setup_environment"]
         let greeting = &workflow.steps()[0];
         assert_eq!(greeting.name(), "greeting");
         assert_eq!(
-            greeting.prompt(),
+            claude(greeting).prompt(),
             "My name is {{ user_name }}. What is yours?"
         );
-        assert_eq!(greeting.model(), &model("claude-opus-4-6"));
-        assert_eq!(greeting.effort(), Effort::Xhigh);
+        assert_eq!(claude(greeting).model(), &model("claude-opus-4-6"));
+        assert_eq!(claude(greeting).effort(), Effort::Xhigh);
         assert_eq!(greeting.dependencies(), [] as [String; 0]);
 
         let farewell = &workflow.steps()[1];
         assert_eq!(farewell.name(), "farewell");
-        assert_eq!(farewell.prompt(), "OK, bye!");
-        assert_eq!(farewell.model(), &model("claude-opus-5-5"));
-        assert_eq!(farewell.effort(), Effort::Xhigh);
+        assert_eq!(claude(farewell).prompt(), "OK, bye!");
+        assert_eq!(claude(farewell).model(), &model("claude-opus-5-5"));
+        assert_eq!(claude(farewell).effort(), Effort::Xhigh);
     }
 
     #[test]
@@ -721,21 +849,24 @@ dependencies = ["write_prd", "setup_environment"]
     #[test]
     fn returns_given_model_and_effort() {
         let workflow = parse(
-            "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
+            "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.model = \"claude-sonnet-5-5\"\nclaude.effort = \"low\"\n",
         );
 
-        assert_eq!(workflow.steps()[0].model(), &model("claude-sonnet-5-5"));
-        assert_eq!(workflow.steps()[0].effort(), Effort::Low);
+        assert_eq!(
+            claude(&workflow.steps()[0]).model(),
+            &model("claude-sonnet-5-5")
+        );
+        assert_eq!(claude(&workflow.steps()[0]).effort(), Effort::Low);
     }
 
     #[test]
     fn accepts_every_known_effort() {
         for &effort in Effort::ALL {
             let workflow = parse(&format!(
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\neffort = \"{effort}\"\n"
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"{effort}\"\n"
             ));
 
-            assert_eq!(workflow.steps()[0].effort(), effort);
+            assert_eq!(claude(&workflow.steps()[0]).effort(), effort);
         }
     }
 
@@ -750,18 +881,18 @@ dependencies = ["write_prd", "setup_environment"]
         ] {
             let workflow = parse(&with_model(name));
 
-            assert_eq!(workflow.steps()[0].model().as_str(), name);
+            assert_eq!(claude(&workflow.steps()[0]).model().as_str(), name);
         }
     }
 
     #[test]
     fn keeps_multi_line_prompt_byte_for_byte() {
         let workflow = parse(
-            "[[steps]]\nname = \"a\"\nprompt = \"\"\"\n  First line\n\tSecond {{ x }}\n\n  \"\"\"\n",
+            "[[steps]]\nname = \"a\"\nclaude.prompt = \"\"\"\n  First line\n\tSecond {{ x }}\n\n  \"\"\"\n",
         );
 
         assert_eq!(
-            workflow.steps()[0].prompt(),
+            claude(&workflow.steps()[0]).prompt(),
             "  First line\n\tSecond {{ x }}\n\n  "
         );
     }
@@ -770,7 +901,7 @@ dependencies = ["write_prd", "setup_environment"]
     fn does_not_render_templates() {
         let workflow = parse(&step("a", "Hi {{ anything }}"));
 
-        assert_eq!(workflow.steps()[0].prompt(), "Hi {{ anything }}");
+        assert_eq!(claude(&workflow.steps()[0]).prompt(), "Hi {{ anything }}");
     }
 
     #[test]
@@ -831,7 +962,7 @@ dependencies = ["write_prd", "setup_environment"]
     fn rejects_non_string_models() {
         for value in ["4", "true", "[\"opus\"]"] {
             let message = parse_error(&format!(
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = {value}\n"
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.model = {value}\n"
             ));
 
             assert!(message.contains("invalid type"), "{value}: {message}");
@@ -842,7 +973,7 @@ dependencies = ["write_prd", "setup_environment"]
     fn rejects_unknown_efforts() {
         for effort in ["extreme", "HIGH"] {
             let violations = violations(&format!(
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\neffort = \"{effort}\"\n"
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"{effort}\"\n"
             ));
 
             assert_eq!(
@@ -890,7 +1021,7 @@ dependencies = ["write_prd", "setup_environment"]
     #[test]
     fn rejects_on_complete_as_unknown_field() {
         let message =
-            parse_error("[[steps]]\nname = \"a\"\nprompt = \"Hi\"\non_complete = \"b\"\n");
+            parse_error("[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\non_complete = \"b\"\n");
 
         assert!(message.contains("on_complete"), "{message}");
     }
@@ -942,34 +1073,55 @@ dependencies = ["write_prd", "setup_environment"]
     fn rejects_structure_errors() {
         let cases = [
             (
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\non_compete = \"b\"\n",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\non_compete = \"b\"\n",
                 "on_compete",
             ),
             (
-                "version = 1\n[[steps]]\nname = \"a\"\nprompt = \"Hi\"\n",
+                "version = 1\n[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\n",
                 "version",
             ),
-            ("[[steps]]\nname = \"a\"\nprompt = 5\n", "invalid type"),
-            ("[[steps]]\nprompt = \"Hi\"\n", "name"),
-            ("[[steps]]\nname = \"a\"\n", "prompt"),
             (
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\nmodel = 4\n",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = 5\n",
+                "invalid type",
+            ),
+            ("[[steps]]\nclaude.prompt = \"Hi\"\n", "name"),
+            ("[[steps]]\nname = \"a\"\nclaude.model = \"x\"\n", "prompt"),
+            ("[[steps]]\nname = \"a\"\nclaude = \"Hi\"\n", "invalid type"),
+            ("[[steps]]\nname = \"a\"\ncmd = \"echo\"\n", "invalid type"),
+            (
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.queues = []\n",
+                "queues",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.cmd = \"echo\"\n",
+                "cmd",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\ncmd.cmd = \"echo\"\ncmd.prompt = \"Hi\"\n",
+                "prompt",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\ncmd.cmd = \"echo\"\ncmd.dir = \"/tmp\"\n",
+                "dir",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.model = 4\n",
                 "invalid type",
             ),
             (
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\neffort = true\n",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = true\n",
                 "invalid type",
             ),
             (
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\non_complete = [\"b\"]\n",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\non_complete = [\"b\"]\n",
                 "on_complete",
             ),
             (
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = \"a\"\n",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\ndependencies = \"a\"\n",
                 "invalid type",
             ),
             (
-                "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = [1]\n",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\ndependencies = [1]\n",
                 "invalid type",
             ),
         ];
@@ -983,13 +1135,18 @@ dependencies = ["write_prd", "setup_environment"]
 
     #[test]
     fn reports_missing_required_fields_by_name() {
-        assert!(parse_error("[[steps]]\nprompt = \"Hi\"\n").contains("missing field `name`"));
-        assert!(parse_error("[[steps]]\nname = \"a\"\n").contains("missing field `prompt`"));
+        assert!(
+            parse_error("[[steps]]\nclaude.prompt = \"Hi\"\n").contains("missing field `name`")
+        );
+        assert!(
+            parse_error("[[steps]]\nname = \"a\"\n\n[steps.claude]\neffort = \"low\"\n")
+                .contains("missing field `prompt`")
+        );
     }
 
     #[test]
     fn reports_line_of_invalid_toml() {
-        let message = parse_error("[[steps]]\nname = \"a\"\nprompt = \"Hi\n");
+        let message = parse_error("[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\n");
 
         assert!(message.contains("line 3"), "{message}");
     }
@@ -999,7 +1156,7 @@ dependencies = ["write_prd", "setup_environment"]
         let source = [
             step("greeting", "Hi"),
             step("greeting", "Hi again"),
-            "[[steps]]\nname = \"work\"\nprompt = \"Do it\"\neffort = \"extreme\"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
+            "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nclaude.effort = \"extreme\"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
         ]
         .concat();
 
@@ -1047,10 +1204,14 @@ git_base_branch = "origin/main"
 
 [[steps]]
 name = "prd"
+
+[steps.claude]
 prompt = "Write the PRD from {{ git_base_branch }}"
 
 [[steps]]
 name = "code"
+
+[steps.claude]
 prompt = "Implement"
 model = "claude-sonnet-5-5"
 effort = "high"
@@ -1083,8 +1244,11 @@ effort = "high"
         let workflow = parse(EXAMPLE);
 
         assert!(workflow.properties().is_empty());
-        assert_eq!(workflow.steps()[1].model(), &model("claude-opus-5-5"));
-        assert_eq!(workflow.steps()[1].effort(), Effort::Xhigh);
+        assert_eq!(
+            claude(&workflow.steps()[1]).model(),
+            &model("claude-opus-5-5")
+        );
+        assert_eq!(claude(&workflow.steps()[1]).effort(), Effort::Xhigh);
     }
 
     #[test]
@@ -1102,24 +1266,27 @@ effort = "high"
         let workflow = parse(DEFAULTS);
 
         let prd = workflow.step("prd").unwrap();
-        assert_eq!(prd.model(), &model("claude-opus-4-6"));
-        assert_eq!(prd.effort(), Effort::Low);
+        assert_eq!(claude(prd).model(), &model("claude-opus-4-6"));
+        assert_eq!(claude(prd).effort(), Effort::Low);
         let code = workflow.step("code").unwrap();
-        assert_eq!(code.model(), &model("claude-sonnet-5-5"));
-        assert_eq!(code.effort(), Effort::High);
+        assert_eq!(claude(code).model(), &model("claude-sonnet-5-5"));
+        assert_eq!(claude(code).effort(), Effort::High);
     }
 
     #[test]
     fn default_model_and_effort_apply_independently() {
         let workflow = parse(&format!(
             "[properties]\nmodel = \"claude-opus-4-6\"\n\n{}",
-            "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\neffort = \"medium\"\n\n[[steps]]\nname = \"b\"\nprompt = \"Hi\"\nmodel = \"opus\"\n"
+            "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"medium\"\n\n[[steps]]\nname = \"b\"\nclaude.prompt = \"Hi\"\nclaude.model = \"opus\"\n"
         ));
 
-        assert_eq!(workflow.steps()[0].model(), &model("claude-opus-4-6"));
-        assert_eq!(workflow.steps()[0].effort(), Effort::Medium);
-        assert_eq!(workflow.steps()[1].model(), &model("opus"));
-        assert_eq!(workflow.steps()[1].effort(), Effort::Xhigh);
+        assert_eq!(
+            claude(&workflow.steps()[0]).model(),
+            &model("claude-opus-4-6")
+        );
+        assert_eq!(claude(&workflow.steps()[0]).effort(), Effort::Medium);
+        assert_eq!(claude(&workflow.steps()[1]).model(), &model("opus"));
+        assert_eq!(claude(&workflow.steps()[1]).effort(), Effort::Xhigh);
     }
 
     #[test]
@@ -1132,7 +1299,7 @@ effort = "high"
         ] {
             let workflow = parse(&with_properties(&format!("model = \"{name}\"")));
 
-            assert_eq!(workflow.steps()[0].model().as_str(), name);
+            assert_eq!(claude(&workflow.steps()[0]).model().as_str(), name);
             assert!(workflow.properties().is_empty());
         }
     }
@@ -1142,7 +1309,7 @@ effort = "high"
         for &effort in Effort::ALL {
             let workflow = parse(&with_properties(&format!("effort = \"{effort}\"")));
 
-            assert_eq!(workflow.steps()[0].effort(), effort);
+            assert_eq!(claude(&workflow.steps()[0]).effort(), effort);
         }
     }
 
@@ -1191,7 +1358,10 @@ effort = "high"
                 "review": {"model": 4, "effort": "extreme", "garage": 1, "git_worktree": 1}
             }))
         );
-        assert_eq!(workflow.steps()[0].model(), &model("claude-opus-5-5"));
+        assert_eq!(
+            claude(&workflow.steps()[0]).model(),
+            &model("claude-opus-5-5")
+        );
     }
 
     #[test]
@@ -1455,7 +1625,7 @@ effort = "high"
     }
 
     fn with_queues(queues: &str) -> String {
-        format!("[[steps]]\nname = \"run_tests\"\nprompt = \"Hi\"\nqueues = {queues}\n")
+        format!("[[steps]]\nname = \"run_tests\"\nclaude.prompt = \"Hi\"\nqueues = {queues}\n")
     }
 
     #[test]
@@ -1590,8 +1760,8 @@ effort = "high"
             "[properties]\nmodel = \"\"\n\n".to_owned(),
             step("greeting", "Hi"),
             step("greeting", "Hi again"),
-            "[[steps]]\nname = \"work\"\nprompt = \"Do it\"\nqueues = \"tests\"\n\n".to_owned(),
-            "[[steps]]\nname = \"check\"\nprompt = \"Check\"\nqueues = [1, \"\"]\neffort = \"extreme\"\n\n".to_owned(),
+            "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nqueues = \"tests\"\n\n".to_owned(),
+            "[[steps]]\nname = \"check\"\nclaude.prompt = \"Check\"\nqueues = [1, \"\"]\nclaude.effort = \"extreme\"\n\n".to_owned(),
         ]
         .concat();
 
@@ -1623,6 +1793,296 @@ effort = "high"
                     step: at(4, "check"),
                     position: 2,
                 },
+            ]
+        );
+    }
+
+    const EXECUTORS: &str = r#"
+[properties]
+model = "claude-opus-4-6"
+effort = "low"
+
+[[steps]]
+name = "prd"
+
+[steps.claude]
+prompt = "/prd {{ proposal_path }}"
+
+[[steps]]
+name = "implement_prd"
+dependencies = ["prd"]
+
+[steps.claude]
+model = "claude-opus-5-5"
+effort = "medium"
+prompt = "/implement-prd {{ prd_path }}"
+
+[[steps]]
+name = "verify_quality"
+dependencies = ["implement_prd"]
+queues = ["{{ git.target_branch }}"]
+
+[steps.cmd]
+cmd = "git checkout {{ git.target_branch }} && ./scripts/verify.sh"
+
+[[steps]]
+name = "fast_development"
+dependencies = ["prd", "implement_prd", "verify_quality"]
+"#;
+
+    fn cmd_step(cmd: &str) -> String {
+        format!("[[steps]]\nname = \"a\"\n\n[steps.cmd]\ncmd = {cmd}\n")
+    }
+
+    #[test]
+    fn parses_claude_cmd_and_grouping_steps() {
+        let workflow = parse(EXECUTORS);
+
+        let prd = workflow.step("prd").unwrap();
+        assert_eq!(claude(prd).prompt(), "/prd {{ proposal_path }}");
+        assert_eq!(claude(prd).model(), &model("claude-opus-4-6"));
+        assert_eq!(claude(prd).effort(), Effort::Low);
+        let implement = workflow.step("implement_prd").unwrap();
+        assert_eq!(claude(implement).prompt(), "/implement-prd {{ prd_path }}");
+        assert_eq!(claude(implement).model(), &model("claude-opus-5-5"));
+        assert_eq!(claude(implement).effort(), Effort::Medium);
+        assert_eq!(implement.dependencies(), ["prd"]);
+        let verify = workflow.step("verify_quality").unwrap();
+        let Some(StepExecutor::Cmd(cmd)) = verify.executor() else {
+            panic!("expected a cmd step, got {verify:?}");
+        };
+        assert_eq!(
+            cmd.cmd(),
+            "git checkout {{ git.target_branch }} && ./scripts/verify.sh"
+        );
+        assert_eq!(verify.queues(), ["{{ git.target_branch }}"]);
+        let group = workflow.step("fast_development").unwrap();
+        assert_eq!(group.executor(), None);
+        assert_eq!(
+            group.dependencies(),
+            ["prd", "implement_prd", "verify_quality"]
+        );
+        assert_eq!(
+            dependency_names(&workflow, "fast_development"),
+            ["prd", "implement_prd", "verify_quality"]
+        );
+    }
+
+    #[test]
+    fn accepts_executor_blocks_as_inline_and_dotted_tables() {
+        let workflow = parse(
+            "[[steps]]\nname = \"a\"\nclaude = { prompt = \"Hi\", effort = \"high\" }\n\n[[steps]]\nname = \"b\"\ncmd.cmd = \"echo hi\"\n",
+        );
+
+        assert_eq!(claude(&workflow.steps()[0]).effort(), Effort::High);
+        assert_eq!(
+            workflow.steps()[1].executor(),
+            Some(&StepExecutor::Cmd(CmdStep {
+                cmd: "echo hi".to_owned()
+            }))
+        );
+    }
+
+    #[test]
+    fn keeps_cmd_byte_for_byte() {
+        let workflow = parse(&cmd_step(r#""echo 'Hello, \"$ENV_GREETING\"!'  ""#));
+
+        let Some(StepExecutor::Cmd(cmd)) = workflow.steps()[0].executor() else {
+            panic!("expected a cmd step");
+        };
+        assert_eq!(cmd.cmd(), "echo 'Hello, \"$ENV_GREETING\"!'  ");
+    }
+
+    #[test]
+    fn rejects_old_step_level_claude_keys() {
+        for key in ["prompt", "model", "effort"] {
+            let message = parse_error(&format!(
+                "[[steps]]\nname = \"a\"\n{key} = \"x\"\n\n[steps.claude]\nprompt = \"Hi\"\n"
+            ));
+
+            assert!(
+                message.contains(&format!("unknown field `{key}`")),
+                "{key}: {message}"
+            );
+        }
+        let message = parse_error("[[steps]]\nname = \"a\"\nprompt = \"Hi\"\n");
+        assert!(message.contains("unknown field `prompt`"), "{message}");
+    }
+
+    #[test]
+    fn rejects_steps_with_both_executors() {
+        let violations = violations(
+            "[[steps]]\nname = \"a\"\n\n[steps.claude]\nprompt = \"Hi\"\n\n[steps.cmd]\ncmd = \"echo hi\"\n",
+        );
+
+        assert_eq!(violations, [Violation::MultipleExecutors(at(1, "a"))]);
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'a': step has both [steps.claude] and [steps.cmd]; a step has at most one executor"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_cmd() {
+        let violations = violations("[[steps]]\nname = \"a\"\n\n[steps.cmd]\n");
+
+        assert_eq!(violations, [Violation::MissingCmd(at(1, "a"))]);
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'a': cmd is required in [steps.cmd]"
+        );
+    }
+
+    #[test]
+    fn rejects_blank_cmd() {
+        for cmd in ["\"\"", "\"  \"", "\"\\n\\t\""] {
+            let violations = violations(&cmd_step(cmd));
+
+            assert_eq!(violations, [Violation::BlankCmd(at(1, "a"))], "{cmd}");
+            assert_eq!(
+                violations[0].to_string(),
+                "step #1 'a': cmd must contain a non-whitespace character"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_cmd() {
+        for (cmd, value_type) in [
+            ("5", "integer"),
+            ("[\"echo\"]", "array"),
+            ("true", "boolean"),
+        ] {
+            let violations = violations(&cmd_step(cmd));
+
+            assert_eq!(
+                violations,
+                [Violation::CmdNotString {
+                    step: at(1, "a"),
+                    value_type,
+                }],
+                "{cmd}"
+            );
+        }
+        assert_eq!(
+            violations(&cmd_step("5"))[0].to_string(),
+            "step #1 'a': cmd must be a string, got integer"
+        );
+    }
+
+    #[test]
+    fn rejects_cmd_with_invalid_template_syntax() {
+        let violations = violations(&cmd_step("\"{{ x\""));
+
+        assert_eq!(violations.len(), 1);
+        assert!(
+            matches!(&violations[0], Violation::InvalidCmdTemplate { step, .. } if *step == at(1, "a")),
+            "{violations:?}"
+        );
+        let message = violations[0].to_string();
+        assert!(
+            message.starts_with("step #1 'a': cmd has invalid template syntax: "),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn reports_cmd_violations_together_with_other_violations() {
+        let source = [
+            "[properties]\neffort = \"extreme\"\n\n".to_owned(),
+            "[[steps]]\nname = \"missing\"\n\n[steps.cmd]\n\n".to_owned(),
+            "[[steps]]\nname = \"blank\"\n\n[steps.cmd]\ncmd = \"  \"\n\n".to_owned(),
+            "[[steps]]\nname = \"number\"\ndependencies = [\"nowhere\"]\n\n[steps.cmd]\ncmd = 5\n\n"
+                .to_owned(),
+            "[[steps]]\nname = \"template\"\n\n[steps.cmd]\ncmd = \"{{ x\"\n\n".to_owned(),
+            "[[steps]]\nname = \"both\"\nclaude.prompt = \"Hi\"\ncmd.cmd = \"echo\"\n\n".to_owned(),
+            step("blank", "Hi"),
+        ]
+        .concat();
+
+        let violations = violations(&source);
+
+        assert_eq!(violations.len(), 8, "{violations:?}");
+        assert_eq!(
+            violations[..5],
+            [
+                invalid(
+                    "effort",
+                    PropertyProblem::Effort(ParseEffortError::new("extreme".to_owned()))
+                ),
+                Violation::MissingCmd(at(1, "missing")),
+                Violation::BlankCmd(at(2, "blank")),
+                Violation::CmdNotString {
+                    step: at(3, "number"),
+                    value_type: "integer",
+                },
+                Violation::UnknownDependency {
+                    step: at(3, "number"),
+                    dependency: "nowhere".to_owned(),
+                },
+            ]
+        );
+        assert!(
+            matches!(&violations[5], Violation::InvalidCmdTemplate { step, .. } if *step == at(4, "template")),
+            "{violations:?}"
+        );
+        assert_eq!(
+            violations[6..],
+            [
+                Violation::MultipleExecutors(at(5, "both")),
+                Violation::DuplicateName {
+                    step: at(6, "blank"),
+                    first: 2,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn grouping_step_has_no_executor() {
+        let workflow = parse(
+            &[
+                step("a", "Hi"),
+                "[[steps]]\nname = \"group\"\ndependencies = [\"a\"]\n".to_owned(),
+            ]
+            .concat(),
+        );
+
+        let group = workflow.step("group").unwrap();
+        assert_eq!(group.executor(), None);
+        assert_eq!(group.dependencies(), ["a"]);
+        assert_eq!(group.queues(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn grouping_step_may_list_queues_under_the_usual_rules() {
+        let workflow = parse("[[steps]]\nname = \"group\"\nqueues = [\"tests\"]\n");
+
+        assert_eq!(workflow.steps()[0].executor(), None);
+        assert_eq!(workflow.steps()[0].queues(), ["tests"]);
+        assert_eq!(
+            violations("[[steps]]\nname = \"group\"\nqueues = [\"\"]\n"),
+            [Violation::BlankQueue {
+                step: at(1, "group"),
+                position: 1,
+            }]
+        );
+    }
+
+    #[test]
+    fn dependency_rules_apply_to_grouping_and_cmd_steps() {
+        let violations = violations(
+            "[[steps]]\nname = \"group\"\ndependencies = [\"run\", \"nowhere\"]\n\n[[steps]]\nname = \"run\"\ndependencies = [\"group\"]\ncmd.cmd = \"echo\"\n",
+        );
+
+        assert_eq!(
+            violations,
+            [
+                Violation::UnknownDependency {
+                    step: at(1, "group"),
+                    dependency: "nowhere".to_owned(),
+                },
+                Violation::DependencyCycle(vec!["group".to_owned(), "run".to_owned()]),
             ]
         );
     }

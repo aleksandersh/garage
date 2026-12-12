@@ -2,8 +2,8 @@
 
 An agentic workflow execution engine that orchestrates multi-step tasks powered by Claude Code.
 Define workflows as TOML step chains with dependencies, and Garage runs each step by launching
-Claude in non-interactive mode — polling for work, resolving dependencies, and tracking results in
-SQLite.
+Claude in non-interactive mode or a system command — polling for work, resolving dependencies, and
+tracking results in SQLite.
 
 ## Rationale
 
@@ -52,26 +52,50 @@ string and keeps the others. A dot in `--key` addresses nested objects.
 
 ### Workflow configuration
 
-Workflows are TOML files defining steps with prompts, dependencies, and execution parameters.
-Step prompts are `minijinja` templates with task properties as variables.
+Workflows are TOML files defining steps with dependencies and an executor. Each step names its
+executor in its own block: `[steps.claude]` runs Claude Code, `[steps.cmd]` runs a system command.
+A step with neither block is a grouping step that only runs its dependencies.
 
 ```toml
 [[steps]]
 name = "prd"
+
+[steps.claude]
 prompt = "/prd {{ proposal_path }}"
 effort = "high"
 
 [[steps]]
 name = "implement_prd"
-prompt = "/implement-prd {{ prd_path }}"
 dependencies = ["prd"]
+
+[steps.claude]
+model = "claude-opus-5-5"
+effort = "medium"
+prompt = "/implement-prd {{ prd_path }}"
+
+[[steps]]
+name = "verify_quality"
+dependencies = ["implement_prd"]
+
+[steps.cmd]
+cmd = "git checkout {{ git.target_branch }} && ./scripts/verify.sh"
+
+[[steps]]
+name = "fast_development"
+dependencies = ["prd", "implement_prd", "verify_quality"]
 ```
 
-Each step supports `name`, `prompt`, `model`, `effort`, `dependencies`, and `queues`.
+Each step supports `name`, `dependencies`, `queues`, and at most one executor block:
+
+- `[steps.claude]` — `prompt` (required), `model`, and `effort`. The prompt is a `minijinja`
+  template with task properties as variables. A failed Claude step makes the task `DRAFT`.
+- `[steps.cmd]` — `cmd` (required), a `minijinja` template rendered like a prompt. The command
+  runs through `/bin/sh` in the project directory with the server's environment and no stdin, e.g.
+  `echo "Hello, \"$ENV_GREETING\"!"`.
 
 #### Default properties
 
-The optional `[properties]` block sets default properties for every task:
+The optional `[properties]` block sets default properties for every task.
 
 ```toml
 [properties]
@@ -87,8 +111,9 @@ set it, is available as a template variable, e.g. `{{ git.branch }}`. A missing 
 task `DRAFT`.
 
 `git_worktree` is a template variable too. Besides naming the git worktree Claude creates and works
-in (`claude -w <git_worktree>`), it can be used in prompts, e.g. `{{ git_worktree }}`. It comes from
-the task properties, or from `[properties]` when the task does not set it.
+in (`claude -w <git_worktree>`) for `claude` steps, it can be used in prompts and commands, e.g.
+`{{ git_worktree }}`. It comes from the task properties, or from `[properties]` when the task does
+not set it.
 
 Garage provides the reserved `garage` object, always available regardless of the task properties:
 
@@ -102,19 +127,24 @@ A `garage` key stored in the task properties is ignored for templates.
 ```toml
 [[steps]]
 name = "report"
+
+[steps.claude]
 prompt = "Summarize task {{ garage.task_id }} of project {{ garage.project_id }}"
 ```
 
 #### Execution queues
 
 A step can list `queues` that its step shares with other steps. Each entry is a `minijinja` template
-rendered like the prompt. Before the step starts, the task locks every queue in memory.
+rendered like the prompt. Before a `claude` or `cmd` step starts, the task locks every queue in
+memory. Grouping steps take no locks.
 
 ```toml
 [[steps]]
 name = "run_tests"
-prompt = "Run the tests in {{ git_worktree }}"
 queues = ["tests", "{{ git.worktree }}-code"]
+
+[steps.cmd]
+cmd = "cargo test"
 ```
 
 ## Configuration

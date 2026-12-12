@@ -1,6 +1,7 @@
 mod support;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, Instant};
 
 use chrono::{TimeDelta, Utc};
@@ -21,25 +22,35 @@ const HINT: &str = "Press Esc twice to exit";
 const WAITING: &str = "Waiting for the running tasks to finish and exit";
 const PIPELINE: &str = r#"[[steps]]
 name = "create_worktree"
+
+[steps.claude]
 prompt = "create git worktree {{ feature_name }}"
 
 [[steps]]
 name = "checkout_branch"
+
+[steps.claude]
 prompt = "checkout git branch {{ feature_name }}"
 
 [[steps]]
 name = "write_prd"
-prompt = "/prd {{ prd_file }}"
 dependencies = ["create_worktree", "checkout_branch"]
+
+[steps.claude]
+prompt = "/prd {{ prd_file }}"
 
 [[steps]]
 name = "setup_environment"
+
+[steps.claude]
 prompt = "run init.sh script to set up environment."
 
 [[steps]]
 name = "write_code"
-prompt = "Implement {{ prd_file }} PRD."
 dependencies = ["write_prd", "setup_environment"]
+
+[steps.claude]
+prompt = "Implement {{ prd_file }} PRD."
 "#;
 const PIPELINE_STEPS: [&str; 5] = [
     "create_worktree",
@@ -73,7 +84,7 @@ fn feature() -> Option<Value> {
 }
 
 fn step(name: &str, prompt: &str) -> String {
-    format!("[[steps]]\nname = \"{name}\"\nprompt = \"{prompt}\"\n\n")
+    format!("[[steps]]\nname = \"{name}\"\nclaude.prompt = \"{prompt}\"\n\n")
 }
 
 #[tokio::test]
@@ -147,22 +158,38 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
     let task = f.task(Some("greeting"), alex()).await;
     f.write(
         "undefined.toml",
-        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"undefined_step\"]\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\ndependencies = [\"undefined_step\"]\n",
     );
     f.write(
         "blank_model.toml",
-        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\nmodel = \"   \"\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\nclaude.model = \"   \"\n",
     );
     f.write(
         "number_model.toml",
-        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\nmodel = 4\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\nclaude.model = 4\n",
     );
     f.write(
         "unknown_effort.toml",
-        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\neffort = \"extreme\"\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\nclaude.effort = \"extreme\"\n",
+    );
+    f.write(
+        "old_schema.toml",
+        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\n",
+    );
+    f.write(
+        "both_executors.toml",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\ncmd.cmd = \"echo\"\n\n[[steps]]\nname = \"check\"\ncmd.cmd = \"  \"\n",
     );
     let unopened = f.path("unopened.db");
     let cases = [
+        (
+            "old_schema.toml",
+            "error: cannot parse workflow file 'old_schema.toml': TOML parse error at line 3",
+        ),
+        (
+            "both_executors.toml",
+            "error: workflow file 'both_executors.toml' is invalid:\n  step #1 'code': step has both [steps.claude] and [steps.cmd]; a step has at most one executor\n  step #2 'check': cmd must contain a non-whitespace character\n",
+        ),
         (
             "blank_model.toml",
             "error: workflow file 'blank_model.toml' is invalid:\n  step #1 'code': model must contain a non-whitespace character\n",
@@ -308,8 +335,8 @@ async fn runs_task_through_every_step_until_finished() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f
@@ -338,7 +365,7 @@ async fn runs_task_through_every_step_until_finished() {
 async fn passes_model_and_effort_of_step() {
     let f = Fixture::new("").await;
     f.workflow(
-        "[[steps]]\nname = \"review\"\nprompt = \"Review it\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"low\"\n",
+        "[[steps]]\nname = \"review\"\nclaude.prompt = \"Review it\"\nclaude.model = \"claude-sonnet-5-5\"\nclaude.effort = \"low\"\n",
     );
     let task = f.task(Some("review"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -357,12 +384,12 @@ async fn passes_model_and_effort_of_step() {
 async fn passes_any_model_of_step_to_claude_unchanged() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"future\"\nprompt = \"Future\"\nmodel = \"claude-opus-6-0\"\n\n",
-        "[[steps]]\nname = \"alias\"\nprompt = \"Alias\"\nmodel = \"opus\"\n",
+        "[[steps]]\nname = \"future\"\nclaude.prompt = \"Future\"\nclaude.model = \"claude-opus-6-0\"\n\n",
+        "[[steps]]\nname = \"alias\"\nclaude.prompt = \"Alias\"\nclaude.model = \"opus\"\n",
         "dependencies = [\"future\"]\n\n",
-        "[[steps]]\nname = \"upper\"\nprompt = \"Upper\"\nmodel = \"CLAUDE-OPUS-4-6\"\n",
+        "[[steps]]\nname = \"upper\"\nclaude.prompt = \"Upper\"\nclaude.model = \"CLAUDE-OPUS-4-6\"\n",
         "dependencies = [\"alias\"]\n\n",
-        "[[steps]]\nname = \"plain\"\nprompt = \"Plain\"\ndependencies = [\"upper\"]\n",
+        "[[steps]]\nname = \"plain\"\nclaude.prompt = \"Plain\"\ndependencies = [\"upper\"]\n",
     ));
     let task = f.task(Some("plain"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -386,8 +413,8 @@ async fn passes_any_model_of_step_to_claude_unchanged() {
 async fn model_overrides_unknown_to_garage_are_passed_to_claude() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\nmodel = \"claude-opus-4-6\"\n\n",
-        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\ndependencies = [\"prd\"]\n",
+        "[[steps]]\nname = \"prd\"\nclaude.prompt = \"Write PRD\"\nclaude.model = \"claude-opus-4-6\"\n\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Write code\"\ndependencies = [\"prd\"]\n",
     ));
     let task_wide = f
         .task(Some("code"), Some(json!({"model": "claude-opus-6-0"})))
@@ -429,8 +456,8 @@ async fn model_overrides_unknown_to_garage_are_passed_to_claude() {
 async fn model_rejected_by_claude_fails_the_step() {
     let f = Fixture::new(r#"case "$*" in *"--model claude-opus-9-9 "*) exit 1;; esac"#).await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\nmodel = \"claude-opus-9-9\"\n\n",
-        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\ndependencies = [\"prd\"]\n",
+        "[[steps]]\nname = \"prd\"\nclaude.prompt = \"Write PRD\"\nclaude.model = \"claude-opus-9-9\"\n\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Write code\"\ndependencies = [\"prd\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -458,8 +485,8 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f
@@ -483,10 +510,10 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
 async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\nmodel = \"claude-opus-4-6\"\n",
-        "effort = \"xhigh\"\n\n",
-        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\nmodel = \"claude-opus-5-5\"\n",
-        "effort = \"high\"\ndependencies = [\"prd\"]\n",
+        "[[steps]]\nname = \"prd\"\nclaude.prompt = \"Write PRD\"\nclaude.model = \"claude-opus-4-6\"\n",
+        "claude.effort = \"xhigh\"\n\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Write code\"\nclaude.model = \"claude-opus-5-5\"\n",
+        "claude.effort = \"high\"\ndependencies = [\"prd\"]\n",
     ));
     let step_only = f
         .task(Some("code"), Some(json!({"prd": {"effort": "low"}})))
@@ -616,8 +643,8 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let worktree = f
@@ -874,9 +901,9 @@ async fn skips_dependencies_already_passed() {
 async fn target_success_finishes_task_without_advancement() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"prepare\"\nprompt = \"Prepare\"\n\n",
-        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"prepare\"]\n\n",
-        "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
+        "[[steps]]\nname = \"prepare\"\nclaude.prompt = \"Prepare\"\n\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\ndependencies = [\"prepare\"]\n\n",
+        "[[steps]]\nname = \"review\"\nclaude.prompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -900,9 +927,9 @@ async fn target_success_finishes_task_without_advancement() {
 async fn finished_task_reruns_toward_new_target_step() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"prepare\"\nprompt = \"Prepare\"\n\n",
-        "[[steps]]\nname = \"code\"\nprompt = \"Code\"\ndependencies = [\"prepare\"]\n\n",
-        "[[steps]]\nname = \"review\"\nprompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
+        "[[steps]]\nname = \"prepare\"\nclaude.prompt = \"Prepare\"\n\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\ndependencies = [\"prepare\"]\n\n",
+        "[[steps]]\nname = \"review\"\nclaude.prompt = \"Review\"\ndependencies = [\"prepare\", \"code\"]\n",
     ));
     let task = f.task(Some("code"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -1007,8 +1034,8 @@ async fn stored_garage_property_does_not_shadow_the_garage_object() {
 async fn old_garage_variables_draft_the_task() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"task\"\nprompt = \"{{ garage_task_id }}\"\n\n",
-        "[[steps]]\nname = \"project\"\nprompt = \"{{ garage_project_id }}\"\n",
+        "[[steps]]\nname = \"task\"\nclaude.prompt = \"{{ garage_task_id }}\"\n\n",
+        "[[steps]]\nname = \"project\"\nclaude.prompt = \"{{ garage_project_id }}\"\n",
     ));
     let by_task = f.task(Some("task"), Some(json!({}))).await;
     let by_project = f.task(Some("project"), None).await;
@@ -1087,8 +1114,8 @@ async fn git_properties_set_by_client_render_in_prompt() {
 async fn runs_oldest_task_through_its_workflow_first() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
-        "[[steps]]\nname = \"greeting\"\nprompt = \"greeting {{ user_name }}\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"farewell {{ user_name }}\"\n",
+        "[[steps]]\nname = \"greeting\"\nclaude.prompt = \"greeting {{ user_name }}\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"farewell {{ user_name }}\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let one = f
@@ -1493,8 +1520,8 @@ async fn double_esc_saves_result_of_running_step_then_exits() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let running = f.task(Some("farewell"), alex()).await;
@@ -1748,7 +1775,7 @@ async fn large_prompt_is_passed_via_stdin() {
     let f = Fixture::new("").await;
     let big_value = "x".repeat(256 * 1024);
     let properties = json!({"user_name": big_value});
-    f.workflow("[[steps]]\nname = \"greeting\"\nprompt = \"{{ user_name }}\"\n");
+    f.workflow("[[steps]]\nname = \"greeting\"\nclaude.prompt = \"{{ user_name }}\"\n");
     let task = f.task(Some("greeting"), Some(properties)).await;
     let server = f.spawn_with_interval(1, &[]);
 
@@ -2061,7 +2088,7 @@ async fn reload_accepts_models_unknown_to_garage() {
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
-    f.workflow("[[steps]]\nname = \"future\"\nprompt = \"Future\"\nmodel = \"claude-opus-6-0\"\n");
+    f.workflow("[[steps]]\nname = \"future\"\nclaude.prompt = \"Future\"\nclaude.model = \"claude-opus-6-0\"\n");
     let task = f.task(Some("future"), None).await;
     server.signal(libc::SIGUSR1);
     f.wait_for(task.id, TaskStatus::Finished, "future").await;
@@ -2085,8 +2112,8 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
@@ -2094,8 +2121,8 @@ async fn sigusr1_during_running_step_reloads_without_interrupting() {
     wait_until(|| f.stub_has("ready")).await;
 
     f.workflow(concat!(
-        "[[steps]]\nname = \"greeting\"\nprompt = \"{{ user_name }}\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"Reloaded!\"\n",
+        "[[steps]]\nname = \"greeting\"\nclaude.prompt = \"{{ user_name }}\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"Reloaded!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     server.signal(libc::SIGUSR1);
@@ -2149,8 +2176,8 @@ async fn sigusr1_with_invalid_content_keeps_current_workflow() {
         .await;
 
     f.workflow(
-        "[[steps]]\nname = \"a\"\nprompt = \"Hi\"\ndependencies = [\"b\"]\n\n\
-         [[steps]]\nname = \"b\"\nprompt = \"Bye\"\ndependencies = [\"a\"]\n",
+        "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\ndependencies = [\"b\"]\n\n\
+         [[steps]]\nname = \"b\"\nclaude.prompt = \"Bye\"\ndependencies = [\"a\"]\n",
     );
     server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -2288,8 +2315,8 @@ async fn claude_output_header_names_the_step() {
     let f = Fixture::new("echo out; echo err >&2").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
@@ -2344,8 +2371,8 @@ async fn dependency_success_does_not_end_task_run() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
@@ -2372,8 +2399,8 @@ async fn task_finish_line_on_failed_dependency() {
     let f = Fixture::new("exit 3").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
@@ -2424,10 +2451,10 @@ async fn target_step_change_during_run_is_preserved() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
-        "[[steps]]\nname = \"farewell\"\nprompt = \"OK, bye!\"\n",
+        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n\n",
-        "[[steps]]\nname = \"review\"\nprompt = \"Review\"\n",
+        "[[steps]]\nname = \"review\"\nclaude.prompt = \"Review\"\n",
         "dependencies = [\"greeting\", \"farewell\"]\n",
     ));
     let task = f.task(Some("farewell"), alex()).await;
@@ -2772,8 +2799,8 @@ async fn default_model_and_effort_apply_below_step_and_task_settings() {
     let f = Fixture::new("").await;
     f.workflow(&format!(
         "{DEFAULT_PROPERTIES}{}{}",
-        "[[steps]]\nname = \"prd\"\nprompt = \"Write PRD\"\n\n",
-        "[[steps]]\nname = \"code\"\nprompt = \"Write code\"\nmodel = \"claude-sonnet-5-5\"\neffort = \"high\"\ndependencies = [\"prd\"]\n",
+        "[[steps]]\nname = \"prd\"\nclaude.prompt = \"Write PRD\"\n\n",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Write code\"\nclaude.model = \"claude-sonnet-5-5\"\nclaude.effort = \"high\"\ndependencies = [\"prd\"]\n",
     ));
     let plain = f.task(Some("code"), None).await;
     let task_wide = f
@@ -2991,7 +3018,7 @@ async fn reloaded_default_model_applies_to_the_next_step_of_an_active_task() {
         format!(
             "[properties]\nmodel = \"{model}\"\n\n{}{}",
             step("greeting", "Hello"),
-            "[[steps]]\nname = \"farewell\"\nprompt = \"Bye\"\ndependencies = [\"greeting\"]\n",
+            "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"Bye\"\ndependencies = [\"greeting\"]\n",
         )
     };
     f.workflow(&pipeline("claude-opus-4-6"));
@@ -3025,7 +3052,7 @@ async fn reloaded_default_model_applies_to_the_next_step_of_an_active_task() {
 const HOLD: &str = r#"touch "$dir/started_${prompt}"; while [ ! -e "$dir/release_${prompt}" ]; do sleep 0.05; done"#;
 
 fn queued_step(queues: &str) -> String {
-    format!("[[steps]]\nname = \"run\"\nprompt = \"{{{{ name }}}}\"\nqueues = {queues}\n")
+    format!("[[steps]]\nname = \"run\"\nclaude.prompt = \"{{{{ name }}}}\"\nqueues = {queues}\n")
 }
 
 #[expect(
@@ -3548,7 +3575,7 @@ async fn reload_with_invalid_queues_keeps_current_workflow() {
         .await;
 
     f.workflow(&format!(
-        "{EXAMPLE}\n[[steps]]\nname = \"run_tests\"\nprompt = \"Run\"\nqueues = [\"\"]\n"
+        "{EXAMPLE}\n[[steps]]\nname = \"run_tests\"\nclaude.prompt = \"Run\"\nqueues = [\"\"]\n"
     ));
     server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(300)).await;
@@ -3593,5 +3620,649 @@ async fn reloaded_queues_apply_to_steps_that_start_later() {
     release(&f, "b");
     f.wait_for(a.id, TaskStatus::Finished, "run").await;
     f.wait_for(b.id, TaskStatus::Finished, "run").await;
+    server.stop().await;
+}
+
+fn cmd_step(name: &str, cmd: &str) -> String {
+    format!("[[steps]]\nname = \"{name}\"\n\n[steps.cmd]\ncmd = '''{cmd}'''\n\n")
+}
+
+fn install(f: &Fixture, name: &str, script: &str) {
+    let path = f.write(&format!("bin/{name}"), &format!("#!/bin/sh\n{script}\n"));
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn in_work(f: &Fixture, name: &str) -> bool {
+    f.path("work").join(name).exists()
+}
+
+#[tokio::test]
+async fn claude_step_takes_model_from_properties_and_effort_from_the_task() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "[properties]\nmodel = \"m\"\n\n{}",
+        step("prd", "Write PRD")
+    ));
+    let task = f.task(Some("prd"), Some(json!({"effort": "low"}))).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "prd").await;
+
+    server.stop().await;
+    assert_eq!(
+        f.runs(),
+        ["-p --model m --effort low --permission-mode auto"]
+    );
+    assert_eq!(f.prompts(), ["Write PRD"]);
+    assert_eq!(f.cwds(), [f.work_dir()]);
+}
+
+#[tokio::test]
+async fn cmd_step_renders_properties_and_runs_in_project_directory() {
+    let f = Fixture::new("").await;
+    install(
+        &f,
+        "git",
+        r#"printf '%s|%s\n' "$*" "$(pwd -P)" >> "${0%/*}/git_runs""#,
+    );
+    f.workflow(&cmd_step(
+        "checkout",
+        "git checkout {{ git.target_branch }}",
+    ));
+    let task = f
+        .task(
+            Some("checkout"),
+            Some(json!({"git": {"target_branch": "dev"}})),
+        )
+        .await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "checkout").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert_eq!(finished.passed_steps, ["checkout"]);
+    assert_eq!(
+        fs::read_to_string(f.path("bin/git_runs")).unwrap(),
+        format!("checkout dev|{}\n", f.work_dir())
+    );
+    assert!(!f.started());
+    assert!(
+        stderr.contains("task 1: step 'checkout' finished: success"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now FINISHED: target step 'checkout' passed"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("output"), "{stderr}");
+}
+
+#[tokio::test]
+async fn missing_cmd_variable_drafts_task_without_running_the_command() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("say", ": > ran; echo {{ missing }}"));
+    let task = f.task(Some("say"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let drafted = f.wait_for(task.id, TaskStatus::Draft, "say").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert_eq!(drafted.passed_steps, [] as [String; 0]);
+    assert!(!in_work(&f, "ran"));
+    assert!(
+        stderr.contains("task 1: step 'say' finished: failed to render cmd: "),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now DRAFT: step 'say' failed"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cmd_output_with_server_environment_is_printed_under_the_cmd_output_header() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step(
+        "greet",
+        r#"echo "Hello, \"$ENV_GREETING\"!"; echo oops >&2"#,
+    ));
+    let task = f.task(Some("greet"), None).await;
+    let server = Server::start(
+        f.command()
+            .arg("run")
+            .env("GARAGE_RUNNER_INTERVAL", "1")
+            .env("ENV_GREETING", "World"),
+    );
+
+    f.wait_for(task.id, TaskStatus::Finished, "greet").await;
+
+    let output = server.stop().await;
+    assert_eq!(stdout(&output), "Hello, \"World\"!\n");
+    assert_eq!(
+        strip_timestamps(&stderr(&output)),
+        concat!(
+            "server started\n",
+            "task 1: started, target step 'greet'\n",
+            "task 1: step 'greet' started\n",
+            "task 1: step 'greet' cmd output\n",
+            "oops\n",
+            "task 1: step 'greet' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'greet' passed\n",
+        )
+    );
+}
+
+#[tokio::test]
+async fn cmd_runs_project_scripts_with_the_project_directory_as_working_directory() {
+    let f = Fixture::new("").await;
+    let script = f.write("work/scripts/greeting.sh", "#!/bin/sh\npwd -P\n");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    f.workflow(&cmd_step("greet", "./scripts/greeting.sh"));
+    let task = f.task(Some("greet"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Finished, "greet").await;
+
+    let output = server.stop().await;
+    assert_eq!(stdout(&output), format!("{}\n", f.work_dir()));
+}
+
+#[tokio::test]
+async fn cmd_gets_no_input() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("read", "cat; echo done"));
+    let task = f.task(Some("read"), None).await;
+    let mut server = f.spawn_with_interval(1, &[]);
+    server.type_keys(b"typed\n");
+
+    f.wait_for(task.id, TaskStatus::Finished, "read").await;
+
+    let output = server.stop().await;
+    assert_eq!(stdout(&output), "done\n");
+}
+
+#[tokio::test]
+async fn passed_cmd_dependency_keeps_task_active_and_continues_the_run() {
+    let f = Fixture::new(WAIT_FOR_RELEASE).await;
+    f.workflow(&format!(
+        "{}[[steps]]\nname = \"code\"\ndependencies = [\"prepare\"]\nclaude.prompt = \"Code\"\n",
+        cmd_step("prepare", ": > prepared"),
+    ));
+    let task = f.task(Some("code"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+    wait_until(|| f.stub_has("ready")).await;
+
+    let running = f.get(task.id).await;
+    assert_eq!(running.status, TaskStatus::Active);
+    assert_eq!(running.passed_steps, ["prepare"]);
+    f.write("bin/release", "");
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "code").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert_eq!(finished.passed_steps, ["prepare", "code"]);
+    assert!(in_work(&f, "prepared"));
+    assert_eq!(f.prompts(), ["Code"]);
+    assert_eq!(
+        count(&stderr, "task 1: started, target step 'code'"),
+        1,
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: step 'prepare' finished: success"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn failed_cmd_cancels_the_task_keeping_passed_steps() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{}[[steps]]\nname = \"check\"\ndependencies = [\"prepare\"]\ncmd.cmd = \"exit 3\"\n",
+        cmd_step("prepare", ":"),
+    ));
+    let task = f.task(Some("check"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let cancelled = f.wait_for(task.id, TaskStatus::Cancelled, "check").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert_eq!(cancelled.passed_steps, ["prepare"]);
+    assert!(
+        stderr.contains("task 1: step 'check' finished: exit code 3"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now CANCELLED: step 'check' failed"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn unknown_command_cancels_the_task() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("run", "no-such-garage-command"));
+    let task = f.task(Some("run"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    f.wait_for(task.id, TaskStatus::Cancelled, "run").await;
+
+    let output = server.stop().await;
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: step 'run' finished: exit code 127"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("no-such-garage-command"), "{stderr}");
+}
+
+#[tokio::test]
+async fn cmd_killed_by_an_outside_signal_keeps_the_task_and_postpones_it() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{}[[steps]]\nname = \"die\"\ndependencies = [\"prepare\"]\ncmd.cmd = \"kill -KILL $$\"\n",
+        cmd_step("prepare", ":"),
+    ));
+    let task = f.task(Some("die"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let postponed = f.wait_postponed(task.id, task.next_process_at).await;
+
+    let stderr = stderr(&server.stop().await);
+    assert_eq!(postponed.status, TaskStatus::Active);
+    assert_eq!(postponed.passed_steps, ["prepare"]);
+    assert_eq!(count(&stderr, "task 1: step 'die' started"), 1, "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "task 1: step 'die' finished: signal {}",
+            libc::SIGKILL
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: stopped, still ACTIVE: step 'die' killed by a signal, postponed"),
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn cmd_step_ignores_task_overrides_and_git_worktree() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("run", ": > ran"));
+    let properties = json!({
+        "model": " ",
+        "effort": "extreme",
+        "git_worktree": "-x",
+        "run": {"model": 5, "effort": "HIGH"},
+    });
+    let task = f.task(Some("run"), Some(properties)).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "run").await;
+
+    server.stop().await;
+    assert_eq!(finished.passed_steps, ["run"]);
+    assert!(in_work(&f, "ran"));
+}
+
+#[tokio::test]
+async fn cmd_step_with_missing_project_directory_is_postponed() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("run", ": > ran"));
+    let gone = f.path("gone");
+    let project_id = f.add_project(gone.to_str().unwrap()).await;
+    let waiting = task_in(&f, project_id, None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let postponed = f.wait_postponed(waiting.id, waiting.next_process_at).await;
+    assert_postponed(&postponed, &waiting);
+    fs::create_dir(&gone).unwrap();
+    f.make_ready(waiting.id).await;
+    f.wait_for(waiting.id, TaskStatus::Finished, "run").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(gone.join("ran").exists());
+    assert_eq!(count(&stderr, "task 1: step 'run' started"), 1, "{stderr}");
+}
+
+#[tokio::test]
+async fn cmd_step_with_a_busy_queue_is_postponed() {
+    let f = Fixture::new("").await;
+    f.workflow(
+        "[[steps]]\nname = \"run\"\nqueues = [\"tests\"]\n\n[steps.cmd]\ncmd = ''': > started_{{ name }}; while [ ! -e release_{{ name }} ]; do sleep 0.05; done'''\n",
+    );
+    let a = f.task(Some("run"), named("a", json!({}))).await;
+    let b = f.task(Some("run"), named("b", json!({}))).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    wait_until(|| in_work(&f, "started_a")).await;
+    let postponed = f.wait_postponed(b.id, b.next_process_at).await;
+    assert_postponed(&postponed, &b);
+    assert!(!in_work(&f, "started_b"));
+
+    f.write("work/release_a", "");
+    f.wait_for(a.id, TaskStatus::Finished, "run").await;
+    f.write("work/release_b", "");
+    f.make_ready(b.id).await;
+    f.wait_for(b.id, TaskStatus::Finished, "run").await;
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn cmd_step_takes_a_concurrency_slot() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step(
+        "run",
+        ": > started_{{ name }}; while [ ! -e release ]; do sleep 0.05; done",
+    ));
+    let a = f.task(Some("run"), named("a", json!({}))).await;
+    let b = f.task(Some("run"), named("b", json!({}))).await;
+    let server = f.spawn_with_concurrency(1, 1, &[]);
+
+    wait_until(|| in_work(&f, "started_a")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!in_work(&f, "started_b"));
+    f.write("work/release", "");
+    f.wait_for(a.id, TaskStatus::Finished, "run").await;
+    f.wait_for(b.id, TaskStatus::Finished, "run").await;
+
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn interrupt_stops_running_cmd_and_keeps_task_active() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("wait", ": > ready; exec sleep 60"));
+    let task = f.task(Some("wait"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+    wait_until(|| in_work(&f, "ready")).await;
+
+    let signalled = Instant::now();
+    server.signal(libc::SIGINT);
+    let output = server.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    assert!(signalled.elapsed() < Duration::from_secs(10));
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: step 'wait' finished: interrupted"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: stopped, still ACTIVE: step 'wait' interrupted"),
+        "{stderr}"
+    );
+    let kept = f.get(task.id).await;
+    assert_eq!(kept.status, TaskStatus::Active);
+    assert!(kept.passed_steps.is_empty(), "{:?}", kept.passed_steps);
+    assert_eq!(kept.next_process_at, task.next_process_at);
+}
+
+#[tokio::test]
+async fn double_esc_waits_for_running_cmd_and_saves_its_result() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step("wait", ": > ready; exec sleep 2"));
+    let task = f.task(Some("wait"), None).await;
+    let mut server = f.spawn_with_interval(1, &[]);
+    wait_until(|| in_work(&f, "ready")).await;
+
+    server.type_keys(ESC);
+    server.type_keys(ESC);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(server.is_running());
+    let output = server.finish().await;
+
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let stderr = stderr(&output);
+    assert!(stderr.contains(WAITING), "{stderr}");
+    assert!(
+        stderr.contains("task 1: step 'wait' finished: success"),
+        "{stderr}"
+    );
+    let finished = f.get(task.id).await;
+    assert_eq!(finished.status, TaskStatus::Finished);
+    assert_eq!(finished.passed_steps, ["wait"]);
+}
+
+#[tokio::test]
+async fn draft_set_during_cmd_run_discards_the_result() {
+    let f = Fixture::new("").await;
+    f.workflow(&cmd_step(
+        "wait",
+        ": > ready; while [ ! -e release ]; do sleep 0.05; done",
+    ));
+    let task = f.task(Some("wait"), None).await;
+    let mut server = f.spawn_with_interval(1, &[]);
+    wait_until(|| in_work(&f, "ready")).await;
+
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            status: Some(TaskStatus::Draft),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap();
+    server.type_keys(ESC);
+    server.type_keys(ESC);
+    f.write("work/release", "");
+    let output = server.finish().await;
+
+    let stderr = stderr(&output);
+    assert!(
+        stderr.contains("task 1: step 'wait' finished: success"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("task 1: finished, now DRAFT: status changed during step 'wait'"),
+        "{stderr}"
+    );
+    let drafted = f.get(task.id).await;
+    assert_eq!(drafted.status, TaskStatus::Draft);
+    assert!(
+        drafted.passed_steps.is_empty(),
+        "{:?}",
+        drafted.passed_steps
+    );
+}
+
+#[tokio::test]
+async fn reload_with_old_schema_keeps_current_workflow() {
+    let f = Fixture::new("").await;
+    let sentinel = f.task(Some("farewell"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+    f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
+        .await;
+
+    f.workflow("[[steps]]\nname = \"farewell\"\nprompt = \"Changed\"\n");
+    server.signal(libc::SIGUSR1);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let task = f.task(Some("farewell"), None).await;
+    f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+
+    let stderr = stderr(&server.stop().await);
+    assert!(stderr.contains("unknown field `prompt`"), "{stderr}");
+    assert!(!stderr.contains("loaded"), "{stderr}");
+    assert_eq!(f.prompts(), [FAREWELL, FAREWELL]);
+}
+
+const DEVELOPMENT: &str = r#"[[steps]]
+name = "prd"
+
+[steps.claude]
+prompt = "prd"
+
+[[steps]]
+name = "implement_prd"
+dependencies = ["prd"]
+
+[steps.claude]
+prompt = "implement"
+
+[[steps]]
+name = "verify_quality"
+dependencies = ["implement_prd"]
+
+[steps.cmd]
+cmd = "echo verify >> ../bin/prompts"
+
+[[steps]]
+name = "fast_development"
+dependencies = ["prd", "implement_prd", "verify_quality"]
+"#;
+
+const DEVELOPMENT_STEPS: [&str; 3] = ["prd", "implement_prd", "verify_quality"];
+
+async fn passed_task(f: &Fixture, project_id: i64, passed_steps: &[&str]) -> Task {
+    let task = f
+        .add_task(NewTask {
+            project_id,
+            target_step: Some("fast_development".to_owned()),
+            status: Some(TaskStatus::Active),
+            ..NewTask::default()
+        })
+        .await;
+    f.storage
+        .update_task(TaskUpdate {
+            id: task.id,
+            passed_steps: Some(passed_steps.iter().map(|&step| step.to_owned()).collect()),
+            ..TaskUpdate::default()
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn grouping_target_runs_its_dependencies_in_order_then_finishes() {
+    let f = Fixture::new("").await;
+    f.workflow(DEVELOPMENT);
+    let task = f.task(Some("fast_development"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f
+        .wait_for(task.id, TaskStatus::Finished, "fast_development")
+        .await;
+
+    let stderr = strip_timestamps(&stderr(&server.stop().await));
+    assert_eq!(f.prompts(), ["prd", "implement", "verify"]);
+    assert_eq!(
+        finished.passed_steps,
+        ["prd", "implement_prd", "verify_quality", "fast_development"]
+    );
+    assert!(
+        stderr.ends_with(concat!(
+            "task 1: step 'verify_quality' started\n",
+            "task 1: step 'verify_quality' finished: success\n",
+            "task 1: step 'fast_development' started\n",
+            "task 1: step 'fast_development' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'fast_development' passed\n",
+        )),
+        "{stderr}"
+    );
+    assert_eq!(
+        count(&stderr, "task 1: started, target step 'fast_development'"),
+        1,
+        "{stderr}"
+    );
+}
+
+#[tokio::test]
+async fn grouping_target_with_passed_dependencies_finishes_without_starting_a_process() {
+    let f = Fixture::new("").await;
+    f.workflow(DEVELOPMENT);
+    let task = passed_task(&f, f.project_id, &DEVELOPMENT_STEPS).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f
+        .wait_for(task.id, TaskStatus::Finished, "fast_development")
+        .await;
+
+    let output = server.stop().await;
+    assert!(!f.started());
+    assert_eq!(f.prompts(), [] as [String; 0]);
+    assert_eq!(stdout(&output), "");
+    assert_eq!(
+        finished.passed_steps,
+        ["prd", "implement_prd", "verify_quality", "fast_development"]
+    );
+    assert_eq!(
+        strip_timestamps(&stderr(&output)),
+        concat!(
+            "server started\n",
+            "task 1: started, target step 'fast_development'\n",
+            "task 1: step 'fast_development' started\n",
+            "task 1: step 'fast_development' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'fast_development' passed\n",
+        )
+    );
+}
+
+#[tokio::test]
+async fn grouping_step_completes_without_project_directory() {
+    let f = Fixture::new("").await;
+    f.workflow(DEVELOPMENT);
+    let gone = f.path("gone");
+    let project_id = f.add_project(gone.to_str().unwrap()).await;
+    let task = passed_task(&f, project_id, &DEVELOPMENT_STEPS).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f
+        .wait_for(task.id, TaskStatus::Finished, "fast_development")
+        .await;
+
+    server.stop().await;
+    assert_eq!(finished.next_process_at, task.next_process_at);
+    assert!(!gone.exists());
+}
+
+#[tokio::test]
+async fn grouping_dependency_passes_and_the_next_step_continues_the_run() {
+    let f = Fixture::new("").await;
+    f.workflow(&format!(
+        "{}[[steps]]\nname = \"group\"\ndependencies = [\"a\"]\n\n{}",
+        step("a", "A"),
+        "[[steps]]\nname = \"b\"\ndependencies = [\"group\"]\nclaude.prompt = \"B\"\n",
+    ));
+    let task = f.task(Some("b"), None).await;
+    let server = f.spawn_with_interval(1, &[]);
+
+    let finished = f.wait_for(task.id, TaskStatus::Finished, "b").await;
+
+    let stderr = strip_timestamps(&stderr(&server.stop().await));
+    assert_eq!(f.prompts(), ["A", "B"]);
+    assert_eq!(finished.passed_steps, ["a", "group", "b"]);
+    assert_eq!(
+        stderr,
+        concat!(
+            "server started\n",
+            "task 1: started, target step 'b'\n",
+            "task 1: step 'a' started\n",
+            "task 1: step 'a' finished: success\n",
+            "task 1: step 'group' started\n",
+            "task 1: step 'group' finished: success\n",
+            "task 1: step 'b' started\n",
+            "task 1: step 'b' finished: success\n",
+            "task 1: finished, now FINISHED: target step 'b' passed\n",
+        )
+    );
+}
+
+#[tokio::test]
+async fn grouping_step_with_queues_takes_no_lock() {
+    let f = Fixture::new(HOLD).await;
+    f.workflow(&format!(
+        "{}[[steps]]\nname = \"group\"\nqueues = [\"tests\"]\n",
+        queued_step(r#"["tests"]"#)
+    ));
+    let holder = f.task(Some("run"), named("a", json!({}))).await;
+    let server = f.spawn_with_interval(1, &[]);
+    wait_until(|| started(&f, "a")).await;
+
+    let group = f.task(Some("group"), None).await;
+    let finished = f.wait_for(group.id, TaskStatus::Finished, "group").await;
+    assert_eq!(finished.next_process_at, group.next_process_at);
+    release(&f, "a");
+    f.wait_for(holder.id, TaskStatus::Finished, "run").await;
+
     server.stop().await;
 }
