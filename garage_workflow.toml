@@ -5,14 +5,12 @@ effort = "high"
 [[steps]]
 name = "prd"
 
-[steps.claude]
-prompt = """
-/prd {{ proposal_path }}
+[[steps.output_properties]]
+name = "prd_path"
+description = "Absolute path of the written PRD"
 
-After writing the PRD, record its absolute path in the task by running from the repository root:
-`target/release/garage tasks set-property --id {{ garage.task_id }} \
---key prd_path <absolute path of the PRD>`
-"""
+[steps.claude]
+prompt = "/prd {{ proposal_path }}"
 
 [[steps]]
 name = "implement_prd"

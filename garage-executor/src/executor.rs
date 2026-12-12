@@ -7,13 +7,14 @@ use std::process::{self, Stdio};
 
 use garage_common::{Effort, Model, WorktreeName};
 use rustix::process::{Pid, Signal, kill_process};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const PROGRAM: &str = "claude";
 const SHELL: &str = "/bin/sh";
 const PERMISSION_MODE: &str = "auto";
+const OUTPUT_FORMAT: &str = "stream-json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
@@ -69,6 +70,7 @@ pub struct ClaudeRequest {
     pub effort: Effort,
     pub dir: PathBuf,
     pub worktree: Option<WorktreeName>,
+    pub json_schema: Option<String>,
 }
 
 impl ClaudeRequest {
@@ -79,6 +81,7 @@ impl ClaudeRequest {
             effort: Effort::default(),
             dir,
             worktree: None,
+            json_schema: None,
         }
     }
 
@@ -92,9 +95,15 @@ impl ClaudeRequest {
             self.effort.as_str(),
             "--permission-mode",
             PERMISSION_MODE,
+            "--output-format",
+            OUTPUT_FORMAT,
+            "--verbose",
         ];
         if let Some(worktree) = &self.worktree {
             args.extend(["-w", worktree.as_str()]);
+        }
+        if let Some(schema) = &self.json_schema {
+            args.extend(["--json-schema", schema.as_str()]);
         }
         args
     }
@@ -124,6 +133,18 @@ pub struct Output {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub status: ExitStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Stream {
+    Stdout,
+    Stderr,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Line {
+    pub stream: Stream,
+    pub text: String,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -193,6 +214,7 @@ pub struct Executor {
     request: Request,
     cancel: CancelHandle,
     signals: UnboundedReceiver<CancelSignal>,
+    lines: Option<UnboundedSender<Line>>,
 }
 
 impl Executor {
@@ -208,11 +230,18 @@ impl Executor {
             request: request.into(),
             cancel: CancelHandle(sender),
             signals,
+            lines: None,
         }
     }
 
     pub fn cancel_handle(&self) -> CancelHandle {
         self.cancel.clone()
+    }
+
+    pub fn lines(&mut self) -> UnboundedReceiver<Line> {
+        let (sender, lines) = mpsc::unbounded_channel();
+        self.lines = Some(sender);
+        lines
     }
 
     pub async fn run(mut self) -> Result<Output, ExecutorError> {
@@ -253,9 +282,10 @@ impl Executor {
                 let _ = stdin.write_all(input.as_bytes()).await;
             });
         }
+        let lines = self.lines.take();
         let (stdout, stderr, status) = tokio::try_join!(
-            read_to_end(child.stdout.take()),
-            read_to_end(child.stderr.take()),
+            read_lines(child.stdout.take(), Stream::Stdout, lines.as_ref()),
+            read_lines(child.stderr.take(), Stream::Stderr, lines.as_ref()),
             wait(&mut child, &mut self.signals),
         )
         .map_err(|source| ExecutorError::Io { kind, source })?;
@@ -280,12 +310,30 @@ fn check_dir(kind: &'static str, dir: &Path) -> Result<(), ExecutorError> {
     })
 }
 
-async fn read_to_end(stream: Option<impl AsyncRead + Unpin>) -> io::Result<Vec<u8>> {
+async fn read_lines(
+    stream: Option<impl AsyncRead + Unpin>,
+    kind: Stream,
+    lines: Option<&UnboundedSender<Line>>,
+) -> io::Result<Vec<u8>> {
     let mut buffer = Vec::new();
-    if let Some(mut stream) = stream {
-        stream.read_to_end(&mut buffer).await?;
+    let Some(stream) = stream else {
+        return Ok(buffer);
+    };
+    let mut reader = BufReader::new(stream);
+    loop {
+        let start = buffer.len();
+        if reader.read_until(b'\n', &mut buffer).await? == 0 {
+            return Ok(buffer);
+        }
+        if let Some(lines) = lines {
+            let line = &buffer[start..];
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            let _ = lines.send(Line {
+                stream: kind,
+                text: String::from_utf8_lossy(line).into_owned(),
+            });
+        }
     }
-    Ok(buffer)
 }
 
 async fn wait(
@@ -388,6 +436,7 @@ mod tests {
         assert_eq!(request.effort, Effort::Xhigh);
         assert_eq!(request.dir, dir.path());
         assert_eq!(request.worktree, None);
+        assert_eq!(request.json_schema, None);
     }
 
     #[tokio::test]
@@ -457,11 +506,11 @@ mod tests {
 
         assert_eq!(
             defaults.stdout,
-            b"-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n"
+            b"-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n"
         );
         assert_eq!(
             explicit.stdout,
-            b"-p\n--model\nclaude-sonnet-5-5\n--effort\nlow\n--permission-mode\nauto\n"
+            b"-p\n--model\nclaude-sonnet-5-5\n--effort\nlow\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n"
         );
     }
 
@@ -480,7 +529,9 @@ mod tests {
 
             assert_eq!(
                 String::from_utf8(output.stdout).unwrap(),
-                format!("-p\n--model\n{model}\n--effort\nxhigh\n--permission-mode\nauto\n")
+                format!(
+                    "-p\n--model\n{model}\n--effort\nxhigh\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n"
+                )
             );
         }
     }
@@ -517,8 +568,90 @@ mod tests {
 
         assert_eq!(
             output.stdout,
-            b"-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n-w\nfeat-x\n"
+            b"-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n-w\nfeat-x\n"
         );
+    }
+
+    #[tokio::test]
+    async fn passes_json_schema_to_claude_after_the_other_arguments() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+        let schema = r#"{"type":"object","required":["result","summary"]}"#;
+
+        let output = stub
+            .run(ClaudeRequest {
+                worktree: Some("feat-x".parse().unwrap()),
+                json_schema: Some(schema.to_owned()),
+                ..stub.request("hi")
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!(
+                "-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n-w\nfeat-x\n--json-schema\n{schema}\n"
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn streams_output_lines_as_they_arrive() {
+        let stub = Stub::new(
+            r#"printf 'one\n'; printf 'err\n' >&2; until [ -f "$dir/go" ]; do sleep 0.01; done; printf 'two\n\nlast'"#,
+        );
+        let mut executor = stub.executor(stub.request("hi"));
+        let mut lines = executor.lines();
+
+        let (output, first) = tokio::join!(executor.run(), async {
+            let first = lines.recv().await.unwrap();
+            fs::write(stub.path("go"), "").unwrap();
+            first
+        });
+
+        let output = output.unwrap();
+        let mut rest = Vec::new();
+        while let Ok(line) = lines.try_recv() {
+            rest.push(line);
+        }
+        let line = |stream, text: &str| Line {
+            stream,
+            text: text.to_owned(),
+        };
+        assert!(
+            first == line(Stream::Stdout, "one") || first == line(Stream::Stderr, "err"),
+            "{first:?}"
+        );
+        let mut all = vec![first];
+        all.extend(rest);
+        let stdout: Vec<&Line> = all
+            .iter()
+            .filter(|line| line.stream == Stream::Stdout)
+            .collect();
+        let stderr: Vec<&Line> = all
+            .iter()
+            .filter(|line| line.stream == Stream::Stderr)
+            .collect();
+        assert_eq!(
+            stdout,
+            [
+                &line(Stream::Stdout, "one"),
+                &line(Stream::Stdout, "two"),
+                &line(Stream::Stdout, ""),
+                &line(Stream::Stdout, "last"),
+            ]
+        );
+        assert_eq!(stderr, [&line(Stream::Stderr, "err")]);
+        assert_eq!(output.stdout, b"one\ntwo\n\nlast");
+        assert_eq!(output.stderr, b"err\n");
+    }
+
+    #[tokio::test]
+    async fn sends_no_lines_unless_asked() {
+        let stub = Stub::new("printf 'one\ntwo\n'");
+
+        let output = stub.run(stub.request("hi")).await.unwrap();
+
+        assert_eq!(output.stdout, b"one\ntwo\n");
     }
 
     #[tokio::test]

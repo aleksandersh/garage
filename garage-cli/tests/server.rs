@@ -65,7 +65,7 @@ const WRITE_PRD: &str = "/prd prd/feat-x.md";
 const SETUP_ENVIRONMENT: &str = "run init.sh script to set up environment.";
 const WRITE_CODE: &str = "Implement prd/feat-x.md PRD.";
 
-const DEFAULT_ARGS: &str = "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto";
+const DEFAULT_ARGS: &str = "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto --output-format stream-json --verbose";
 
 #[expect(
     clippy::unnecessary_wraps,
@@ -375,7 +375,9 @@ async fn passes_model_and_effort_of_step() {
     server.stop().await;
     assert_eq!(
         f.runs(),
-        ["-p --model claude-sonnet-5-5 --effort low --permission-mode auto"]
+        [
+            "-p --model claude-sonnet-5-5 --effort low --permission-mode auto --output-format stream-json --verbose"
+        ]
     );
     assert_eq!(f.prompts(), ["Review it"]);
 }
@@ -400,9 +402,9 @@ async fn passes_any_model_of_step_to_claude_unchanged() {
     assert_eq!(
         f.runs(),
         [
-            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
-            "-p --model opus --effort xhigh --permission-mode auto",
-            "-p --model CLAUDE-OPUS-4-6 --effort xhigh --permission-mode auto",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
+            "-p --model opus --effort xhigh --permission-mode auto --output-format stream-json --verbose",
+            "-p --model CLAUDE-OPUS-4-6 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
             DEFAULT_ARGS,
         ]
     );
@@ -442,12 +444,12 @@ async fn model_overrides_unknown_to_garage_are_passed_to_claude() {
     assert_eq!(
         f.runs(),
         [
-            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
-            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
-            "-p --model my-custom-model --effort xhigh --permission-mode auto",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
+            "-p --model my-custom-model --effort xhigh --permission-mode auto --output-format stream-json --verbose",
             DEFAULT_ARGS,
-            "-p --model my-custom-model --effort xhigh --permission-mode auto",
-            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+            "-p --model my-custom-model --effort xhigh --permission-mode auto --output-format stream-json --verbose",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
         ]
     );
 }
@@ -475,7 +477,9 @@ async fn model_rejected_by_claude_fails_the_step() {
     );
     assert_eq!(
         f.runs(),
-        ["-p --model claude-opus-9-9 --effort xhigh --permission-mode auto"]
+        [
+            "-p --model claude-opus-9-9 --effort xhigh --permission-mode auto --output-format stream-json --verbose"
+        ]
     );
     assert_eq!(cancelled.passed_steps, Vec::<String>::new());
 }
@@ -500,7 +504,7 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
     let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     server.stop().await;
-    let fable_medium = "-p --model claude-fable-5-1 --effort medium --permission-mode auto";
+    let fable_medium = "-p --model claude-fable-5-1 --effort medium --permission-mode auto --output-format stream-json --verbose";
     assert_eq!(f.runs(), [fable_medium, fable_medium]);
     assert_eq!(f.prompts(), [GREETING, FAREWELL]);
     assert_eq!(finished.properties, task.properties);
@@ -533,10 +537,10 @@ async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
     assert_eq!(
         f.runs(),
         [
-            "-p --model claude-opus-4-6 --effort low --permission-mode auto",
-            "-p --model claude-opus-5-5 --effort high --permission-mode auto",
-            "-p --model claude-fable-5-1 --effort xhigh --permission-mode auto",
-            "-p --model claude-sonnet-5-5 --effort high --permission-mode auto",
+            "-p --model claude-opus-4-6 --effort low --permission-mode auto --output-format stream-json --verbose",
+            "-p --model claude-opus-5-5 --effort high --permission-mode auto --output-format stream-json --verbose",
+            "-p --model claude-fable-5-1 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
+            "-p --model claude-sonnet-5-5 --effort high --permission-mode auto --output-format stream-json --verbose",
         ]
     );
     assert_eq!(
@@ -633,7 +637,9 @@ async fn override_keys_are_not_template_variables() {
     );
     assert_eq!(
         f.runs(),
-        ["-p --model claude-fable-5-1 --effort xhigh --permission-mode auto"]
+        [
+            "-p --model claude-fable-5-1 --effort xhigh --permission-mode auto --output-format stream-json --verbose"
+        ]
     );
     assert_eq!(f.prompts(), ["Hello Alice"]);
 }
@@ -670,8 +676,8 @@ async fn passes_git_worktree_to_every_step_in_project_directory() {
     assert_eq!(
         f.runs(),
         [
-            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto -w feat-x",
-            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto -w feat-x",
+            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto --output-format stream-json --verbose -w feat-x",
+            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto --output-format stream-json --verbose -w feat-x",
             DEFAULT_ARGS,
             DEFAULT_ARGS,
         ]
@@ -1367,23 +1373,23 @@ async fn reactivated_task_reruns_failed_step() {
 }
 
 #[tokio::test]
-async fn prints_claude_output_between_progress_lines() {
-    let f = Fixture::new("echo out; echo err >&2").await;
+async fn logs_claude_output_lines_between_progress_lines() {
+    let f = Fixture::new("echo out; sleep 0.2; echo err >&2").await;
     let task = f.task(Some("farewell"), None).await;
     let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
 
     let output = server.stop().await;
-    assert_eq!(stdout(&output), "out\n");
+    assert_eq!(stdout(&output), "");
     assert_eq!(
         strip_timestamps(&stderr(&output)),
         concat!(
             "server started\n",
             "task 1: started, target step 'farewell'\n",
             "task 1: step 'farewell' started\n",
-            "task 1: step 'farewell' claude output\n",
-            "err\n",
+            "task 1: step 'farewell' claude: out\n",
+            "task 1: step 'farewell' claude stderr: err\n",
             "task 1: step 'farewell' finished: success\n",
             "task 1: finished, now FINISHED: target step 'farewell' passed\n",
         )
@@ -2105,7 +2111,7 @@ async fn reload_accepts_models_unknown_to_garage() {
         f.runs(),
         [
             DEFAULT_ARGS,
-            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto",
+            "-p --model claude-opus-6-0 --effort xhigh --permission-mode auto --output-format stream-json --verbose",
         ]
     );
 }
@@ -2314,7 +2320,7 @@ async fn step_lines_never_contain_target_step_text() {
 }
 
 #[tokio::test]
-async fn claude_output_header_names_the_step() {
+async fn claude_output_lines_name_the_step() {
     let f = Fixture::new("echo out; echo err >&2").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
@@ -2329,11 +2335,11 @@ async fn claude_output_header_names_the_step() {
 
     let stderr = stderr(&server.stop().await);
     assert!(
-        stderr.contains("task 1: step 'greeting' claude output"),
+        stderr.contains("task 1: step 'greeting' claude: out\n"),
         "{stderr}"
     );
     assert!(
-        stderr.contains("task 1: step 'farewell' claude output"),
+        stderr.contains("task 1: step 'farewell' claude stderr: err\n"),
         "{stderr}"
     );
 }
@@ -2711,7 +2717,9 @@ git_base_branch = "origin/main"
 "#;
 
 fn args(model: &str, effort: &str) -> String {
-    format!("-p --model {model} --effort {effort} --permission-mode auto")
+    format!(
+        "-p --model {model} --effort {effort} --permission-mode auto --output-format stream-json --verbose"
+    )
 }
 
 #[tokio::test]
@@ -3654,7 +3662,7 @@ async fn claude_step_takes_model_from_properties_and_effort_from_the_task() {
     server.stop().await;
     assert_eq!(
         f.runs(),
-        ["-p --model m --effort low --permission-mode auto"]
+        ["-p --model m --effort low --permission-mode auto --output-format stream-json --verbose"]
     );
     assert_eq!(f.prompts(), ["Write PRD"]);
     assert_eq!(f.cwds(), [f.work_dir()]);

@@ -4,10 +4,10 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use garage_common::{
     NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, PropertyKey,
-    RESERVED_PROPERTY, StorageConfig, Task, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
-    has_reserved_property,
+    RESERVED_PROPERTY, SetPropertyError, StorageConfig, Task, TaskFilter, TaskProperty, TaskStatus,
+    TaskUpdate, has_reserved_property, set_properties,
 };
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sqlx::error::ErrorKind;
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteConnection, SqliteJournalMode, SqlitePool, SqlitePoolOptions,
@@ -56,6 +56,7 @@ macro_rules! task_columns {
 pub struct StepResultUpdate {
     pub status: TaskStatus,
     pub passed_steps: Vec<String>,
+    pub properties: Option<Value>,
 }
 
 #[derive(Debug)]
@@ -390,13 +391,15 @@ async fn save_step_result_inner(
         "UPDATE tasks SET
             status = ?1,
             passed_steps = jsonb(?2),
-            updated_at = ?3
-         WHERE id = ?4
+            properties = CASE WHEN ?3 IS NULL THEN properties ELSE jsonb(?3) END,
+            updated_at = ?4
+         WHERE id = ?5
          RETURNING ",
         task_columns!()
     ))
     .bind(update.status.as_str())
     .bind(Value::from(update.passed_steps).to_string())
+    .bind(update.properties.map(|properties| properties.to_string()))
     .bind(now())
     .bind(id)
     .fetch_one(&mut *conn)
@@ -436,26 +439,10 @@ fn with_property(
     key: &PropertyKey,
     value: Value,
 ) -> Result<Value, StorageError> {
-    let mut root = match properties {
-        None | Some(Value::Null) => Map::new(),
-        Some(Value::Object(properties)) => properties,
-        Some(_) => return Err(StorageError::PropertiesNotObject(id)),
-    };
-    let mut object = &mut root;
-    for (depth, parent) in key.parents().iter().enumerate() {
-        let child = object
-            .entry(parent.as_str())
-            .or_insert_with(|| Value::Object(Map::new()));
-        let Value::Object(child) = child else {
-            return Err(StorageError::PropertyNotObject {
-                id,
-                key: key.parent_path(depth + 1),
-            });
-        };
-        object = child;
-    }
-    object.insert(key.name().to_owned(), value);
-    Ok(Value::Object(root))
+    set_properties(properties, [(key, value)]).map_err(|err| match err {
+        SetPropertyError::PropertiesNotObject => StorageError::PropertiesNotObject(id),
+        SetPropertyError::PropertyNotObject(key) => StorageError::PropertyNotObject { id, key },
+    })
 }
 
 fn reject_reserved_property(properties: Option<&Value>) -> Result<(), StorageError> {

@@ -4,7 +4,8 @@ Garage CLI is an agentic workflow execution engine. It stores tasks in SQLite, r
 workflow definitions from TOML, resolves step dependencies, and executes each step with its
 executor: Claude Code in non-interactive mode or a system command. A step without an executor only
 groups its dependencies. A step can run other steps right before and after it as hooks, and run
-only on a condition.
+only on a condition. A step can declare the properties it returns: it ends with an output object
+holding its result, a summary and those properties, which Garage saves in the task.
 
 ## Architecture
 
@@ -14,15 +15,16 @@ The system has four parts:
   passed steps, and properties. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
   executors (`claude` with its prompt, model and effort, or `cmd` with its command), dependencies,
-  hooks (`before`, `after`), conditions (`when`), queues, and default task properties. Renders step
-  prompts and commands as `minijinja` templates and evaluates conditions as `minijinja` expressions
-  with task properties as variables.
+  hooks (`before`, `after`), conditions (`when`), queues, output properties, and default task
+  properties. Renders step prompts and commands as `minijinja` templates and evaluates conditions
+  as `minijinja` expressions with task properties as variables.
 - **Runner** — polls storage for active tasks that are ready to run, resolves the next step for
   each task using the workflow, runs its hooks, checks its conditions, renders and executes step
-  prompts and commands via the executor, and writes results back to storage. Runs up to N tasks
-  concurrently, each in its own Claude or command process. Holds in-memory locks on the execution
-  queues of running steps and postpones tasks that cannot start yet. Receives storage configuration
-  and stop/reload events as explicit parameters from the CLI.
+  prompts and commands via the executor, logs Claude's progress as it arrives, reads and validates
+  step output objects, and writes results and returned properties back to storage. Runs up to N
+  tasks concurrently, each in its own Claude or command process. Holds in-memory locks on the
+  execution queues of running steps and postpones tasks that cannot start yet. Receives storage
+  configuration and stop/reload events as explicit parameters from the CLI.
 - **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
   operations as `projects` and `tasks` subcommands. Reads all environment variables and owns
   keyboard/terminal handling (raw mode, stdin reading, double-Esc and standalone `r` detection),
@@ -68,11 +70,14 @@ environment variables, handle signals, or interact with the terminal.
   and passes at once.
 - After a step run finishes, the runner saves the result in a single transaction: it reads the
   current task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and
-  writes only status and passed steps. Target step, properties, name, and project are never written
-  by the runner, so changes made to them during a step are preserved.
+  writes only status and passed steps. Target step, name, and project are never written by the
+  runner, and properties only by merging the properties a step or hook returns into the fresh task
+  properties (see Step output), so changes made to them during a step are preserved.
 - On success the step is added to the task's current passed steps. When the finished step equals the
   task's current target step, the task becomes `FINISHED`; otherwise it stays `ACTIVE`. On failure
-  of a `claude` or `cmd` step process the task becomes `CANCELLED` (see Step execution). A failed
+  of a `claude` or `cmd` step process, a `failed` result, an output that does not match the
+  declaration, or returned properties that cannot be saved, the task becomes `CANCELLED` (see Step
+  execution and Step output). A failed
   start check or condition of the step makes the task `DRAFT` for every kind of step. Every failure
   of a hook makes the task `CANCELLED` (see Hook outcomes). On interruption the task is left
   unchanged.
@@ -89,9 +94,10 @@ environment variables, handle signals, or interact with the terminal.
   not the processes the command starts. The tasks stay `ACTIVE`. The queue locks of the
   interrupted steps are released when the steps end.
 - Graceful stop starts no new steps, so it takes no new queue locks, and stops the server after all
-  running steps finish and their results are saved. A step run stopped during a `before` hook lets
-  the hook finish and does not start the step or the remaining hooks; a step run stopped during the
-  step or an `after` hook finishes the step and its `after` hooks and saves the result.
+  running steps finish and their results, returned properties included, are saved. A step run
+  stopped during a `before` hook lets the hook finish and does not start the step or the remaining
+  hooks; a step run stopped during the step or an `after` hook finishes the step and its `after`
+  hooks and saves the result.
 - Reload reads and validates the workflow file specified by `--workflow`. On success the in-memory
   workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
   logged and the current workflow is kept. A running step run, its hooks included, finishes with
@@ -145,8 +151,9 @@ When the runner reaches a step, it runs the step run:
   may be a hook and also a dependency or target step elsewhere; as a dependency or target step it is
   added to the passed steps as usual.
 - Each hook and the step render their templates with the task properties as stored when they
-  start, so a value set by an earlier hook with `garage tasks set-property` is visible to later
-  hooks, `when`, and the step's prompt, command and queue names.
+  start, so a value returned by an earlier hook (see Step output) or set by it with
+  `garage tasks set-property` is visible to later hooks, `when`, and the step's prompt, command and
+  queue names.
 - After each hook process and after the step process, the runner reads the fresh task. If it is no
   longer `ACTIVE`, the step run stops and the task is left as it is.
 - A step run that does not complete (postponed, interrupted, stopped because the task changed, or
@@ -169,7 +176,8 @@ variables as the step prompt (see Template for prompts): the fresh task properti
 - An expression must evaluate to a boolean (`true` or `false`). Any other value, including the
   strings `"true"`/`"false"`, numbers and `none`, is a condition error naming the step and the
   expression. `garage tasks set-property` stores strings, so conditions compare with strings, e.g.
-  `spec.exists == 'true'`.
+  `spec.exists == 'true'`. A `boolean` output property is stored as a JSON boolean, so a condition
+  uses it directly, e.g. `review.has_issues`.
 - Expressions are evaluated in declared order and stop at the first that is false or fails. If all
   are true (or `when` is empty), the step runs.
 - A condition error makes the task `DRAFT` for the step itself and `CANCELLED` for a hook.
@@ -184,17 +192,18 @@ variables as the step prompt (see Template for prompts): the fresh task properti
 - Success: the next hook, `when`, or the step runs.
 - Failure: every failure of a hook makes the task `CANCELLED`, whatever its executor: its process
   fails (a non-zero exit code, an unknown exit status, a failure to start, or any failed outcome of
-  a `claude` hook); its start checks fail (render error, missing variable, invalid task override or
-  `git_worktree` of a `claude` hook, blank queue name); one of its own `when` expressions fails; it
-  crashes; or one of its own hooks fails. The step and the remaining hooks do not run. A step whose
-  `after` hook failed is not added to the passed steps.
+  a `claude` hook); it returns a `failed` result, an output that does not match its declaration, or
+  properties that cannot be saved (see Step output); its start checks fail (render error, missing
+  variable, invalid task override or `git_worktree` of a `claude` hook, blank queue name); one of
+  its own `when` expressions fails; it crashes; or one of its own hooks fails. The step and the
+  remaining hooks do not run. A step whose `after` hook failed is not added to the passed steps.
 - Postponement: a hook is postponed when its project directory is missing, one of its queues is
   held by another step, or its `cmd` process was killed by a signal Garage did not send. The task
   is postponed (see Processing delay); the step is not added to the passed steps. On the next pick
   the whole step run starts again from the first `before` hook, and the step itself runs again even
   if it had already succeeded before an `after` hook was postponed.
-- Cancel event: the running hook process gets the signal; the task stays `ACTIVE` and the step is
-  not passed. No further hook or step starts.
+- Cancel event: the running hook process gets the signal; the task stays `ACTIVE`, the step is not
+  passed and the hook's output properties are not saved. No further hook or step starts.
 - Graceful stop: during a `before` hook, the hook finishes, the step does not start, and the task
   stays `ACTIVE`, logged as interrupted. During the step or an `after` hook, the step and its
   remaining `after` hooks finish and the result is saved.
@@ -251,6 +260,59 @@ at the same time.
   task may take the queue. The step's locks are not held across its hooks, and a busy queue is not
   waited for.
 
+##### Step output
+
+A step can declare the properties it returns in `output_properties` (see Garage workflow). A
+`claude` or `cmd` step or hook with output properties ends with one output object; Garage checks it
+against the declaration and saves the returned properties in the task. A step without output
+properties (or with an empty list) passes or fails by its exit code; its stdout is not parsed. A
+grouping step ignores its output properties: it returns nothing and saves nothing.
+
+```json
+{
+  "result": "success",
+  "summary": "The pull request targets release/1.2.",
+  "properties": {"git_target_branch": "release/1.2", "review": {"has_issues": true}}
+}
+```
+
+- `result` is `success` or `failed`. `summary` is a string describing what the step did or why it
+  failed: required for a `claude` step, optional for a `cmd` step. `properties` holds the declared
+  properties, nested by their dotted names: `review.has_issues` is returned as
+  `{"review": {"has_issues": true}}`. No other key is allowed.
+- A `success` result must contain every declared property, each with a value of its declared type
+  (`string`, `boolean` or `number`), and no undeclared property, at every level. A `number` accepts
+  integers and floats and is stored as returned (`3` stays `3`, `2.5` stays `2.5`). Garage checks
+  this itself for both executors.
+- A `failed` result may omit `properties`; properties in it are ignored.
+- A `claude` step reads the object from `structured_output` of the final `result` event of the
+  Claude Code event stream (see Step execution). A `cmd` step prints the object on its stdout and
+  writes its logs to stderr; after exit code 0 its whole stdout is parsed as one JSON document,
+  which must be an object. Whitespace around it, blank lines included, is ignored; any other text
+  (a log line, a second object) is invalid.
+- The outcome is decided only after the process succeeds: a non-zero exit code, a signal, an
+  unknown exit status or a failure to start is handled as for any step, and the object is not read.
+  After exit code 0, a `failed` result or an output that does not match the declaration (no object,
+  a missing or undeclared property, a value of another type) fails the step like a failed process:
+  the task becomes `CANCELLED`, for a step and for a hook, the step is not added to the passed steps
+  and no property is saved. A `claude` step that exits with code 0 without `structured_output`
+  fails.
+- On `success` the properties are saved right after the step or hook process ends, before the next
+  hook, `when` or step, so they see them within the same step run. They are written into the fresh
+  task properties in the transaction of the runner, only while the task is `ACTIVE`; if it is no
+  longer `ACTIVE`, nothing is saved and the task is left as it is.
+- Each property is written like `garage tasks set-property` writes its key: missing objects on the
+  path are created, an existing final key is replaced whatever its value, all other keys at every
+  level are kept, and a task without properties gets a properties object. A stored flat key
+  containing dots (e.g. `"review.has_issues"`) stays a separate key. Unlike `set-property`, values
+  keep their declared type: a `boolean` is stored as a JSON boolean, a `number` as a JSON number.
+- The save fails like `set-property` fails: when a stored value on the path, other than the final
+  key, exists and is not an object (e.g. `{"review": "x"}` for `review.has_issues`), or the stored
+  properties are not an object. Then no property is saved, the step or hook fails and the task
+  becomes `CANCELLED`.
+- A cancel event saves no property: the step or hook is interrupted as usual. A graceful stop lets
+  it finish and saves its properties.
+
 ##### Processing delay
 
 - Each task has a `next_process_at` time. A new task gets its creation time.
@@ -273,7 +335,7 @@ Each task carries free-form JSON properties. Workflow authors use them as prompt
 workflow can set default properties for all tasks (see Default properties).
 
 - `tasks add --properties` sets the initial properties; `tasks update --properties` replaces the
-  whole object.
+  whole object. Steps and hooks add the properties they return (see Step output).
 - `tasks set-property` sets one property as a string and keeps all other keys at every level,
   creating the properties object if the task has none. A dot in `--key` separates nested object
   keys: `--key a.b.c` sets key `c` inside object `b` inside object `a`. Missing objects on the path
@@ -322,14 +384,21 @@ template variable for every step.
 
 The server logs task lifecycle, step lifecycle and hook lifecycle lines. `<task>` is
 `task <id> '<name>'` or `task <id>` when the task has no name. `<outcome>` is the result of the
-step or hook: `success`, `exit code <n>`, `signal <n>`, `unknown exit status`, `interrupted`, or the
-error text. In hook lines `<step>` is the step that lists the hook; for a nested hook, it is the
-hook that lists it.
+step or hook: `success`, `exit code <n>`, `signal <n>`, `unknown exit status`, `interrupted`,
+`failed result` for a `failed` output object, `invalid output: <error>` for an output that does not
+match the declaration, `failed to save properties: <error>` for returned properties that cannot be
+saved, or the error text. In hook lines `<step>` is the step that lists the hook; for a nested
+hook, it is the hook that lists it.
 
 - Task run starts: `<task>: started, target step '<target>'`.
 - Step starts: `<task>: step '<step>' started`.
 - Step finishes: `<task>: step '<step>' finished: <outcome>`. It is logged when the step itself
-  ends, before its `after` hooks run.
+  ends, before its `after` hooks run. For a step or hook that returns properties, the finish line is
+  logged after the properties are saved, so a failed save shows as its outcome.
+- Step summary: `<task>: step '<step>' summary: <summary>`, or
+  `<task>: hook '<hook>' of step '<step>' summary: <summary>` for a hook. It is logged right before
+  the finish line of a step or hook with output properties whose output object has a summary, for
+  both `success` and `failed` results.
 - Step skipped: `<task>: step '<step>' skipped: condition '<expression>' is false`.
 - Step condition error: `<task>: step '<step>' condition '<expression>' failed: <error>`.
 - Step crashes: `<task>: step '<step>' crashed`.
@@ -345,8 +414,15 @@ hook that lists it.
 - Result cannot be saved: `<task>: <line>, failed to save the result after <n> attempts: <error>`,
   where `<line>` is the step or hook finish line, or the step skipped line, without `<task>: `.
 - Save retry: `<task>: <line>, failed to save (attempt <i>/<n>): <error>`.
-- Claude output header: `<task>: step '<step>' claude output`, or
-  `<task>: hook '<hook>' of step '<step>' claude output` for a hook.
+- Claude progress: every `claude` step and hook logs Claude's messages as they arrive, instead
+  of printing its output after the step. `<unit>` is `step '<step>'`, or
+  `hook '<hook>' of step '<step>'` for a hook, so each line names its task and step.
+    - Text message: `<task>: <unit> claude: <line>`, one log line per non-blank line of the text.
+    - Tool call: `<task>: <unit> claude tool: <tool> <input>`, where `<input>` is the tool input as
+      compact JSON, cut to 200 characters followed by `...`.
+    - A stdout line that is not a JSON object is logged as a text message; other events (the
+      system, user and result events) log nothing.
+    - Claude stderr: `<task>: <unit> claude stderr: <line>`, one log line per non-blank line.
 - Command output header: `<task>: step '<step>' cmd output`, or
   `<task>: hook '<hook>' of step '<step>' cmd output` for a hook.
 - Target step passed: `<task>: finished, now FINISHED: target step '<target>' passed`.
@@ -401,14 +477,27 @@ executor is a grouping step.
 properties merged with the workflow default properties as template variables (see Template for
 prompts) and passes the result to the executor. The executor runs Claude Code in non-interactive
 mode with `auto` permission mode in the project directory, using the model and effort resolved for
-the step (see Task overrides) and the task's `git_worktree` (see Git worktree). The model is passed
+the step (see Task overrides) and the task's `git_worktree` (see Git worktree). Every `claude` step
+runs with `--output-format stream-json --verbose`: Claude Code writes one JSON event per line, and
+Garage logs Claude's text messages and tool calls as they arrive (see Logging). For a step with
+output properties Garage builds a JSON Schema from the declaration and passes it with
+`--json-schema` (see Output schema). The model is passed
 to Claude Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage,
 decides whether it exists. A step whose model Claude Code rejects fails like any other failed step.
-Exit code 0 is success; any other outcome (a non-zero exit code, a signal, an unknown exit status,
-or a failure to start, including a project directory that disappeared after the start checks)
-fails the step and makes the task `CANCELLED`, keeping its passed steps, like a failed `cmd` step.
-This applies to every `claude` step, as a dependency or as the target step, with or without hooks.
-Its output is printed after the step under the Claude output header.
+Without output properties, exit code 0 is success; any other outcome (a non-zero exit code, a
+signal, an unknown exit status, or a failure to start, including a project directory that
+disappeared after the start checks) fails the step and makes the task `CANCELLED`, keeping its
+passed steps, like a failed `cmd` step. With output properties, exit code 0 is not enough: the
+output object in `structured_output` of the final `result` event decides the outcome, and a missing
+object fails the step (see Step output). This applies to every `claude` step, as a dependency or as
+the target step, with or without hooks. Its output is not printed after the step.
+
+**Output schema.** The schema passed with `--json-schema` is an object that requires `result` (a
+string, `success` or `failed`) and `summary` (a string) and allows no other key. Its optional
+`properties` object requires every declared property and allows no other one; a dotted name becomes
+a nested object schema with the same rules, and each property has its declared type and its
+`description`, if any. The schema has no `oneOf`, `anyOf` or `allOf` at the top level, which Claude
+Code rejects, so it cannot require `properties` for a `success` result: Garage checks that itself.
 
 **`cmd` step.** The server renders the `cmd` template with the same variables as a Claude prompt.
 Rendered values are inserted as they are, without shell escaping. The executor runs the rendered
@@ -420,7 +509,8 @@ stdin. Task overrides and `git_worktree` are ignored. After the command ends, it
 to the server stdout and its stderr to the server stderr, under the command output header; nothing
 is printed when both are empty. Output is not streamed while the command runs.
 
-- Exit code 0 is success: the step passes as described in Garage runner.
+- Exit code 0 is success: the step passes as described in Garage runner. For a step with output
+  properties, its stdout must then hold a valid `success` output object (see Step output).
 - A non-zero exit code, an unknown exit status, or a failure to start the command (including a
   project directory that disappeared after the start checks) makes the task `CANCELLED`, keeping
   its passed steps.
@@ -488,10 +578,12 @@ All environment variables are read by `garage-cli` and passed to libraries as co
 #### Garage executor
 
 Runs a step process in a given directory and returns its stdout, stderr and exit status. A cancel
-handle sends `SIGINT` or `SIGTERM` to the started process.
+handle sends `SIGINT` or `SIGTERM` to the started process. On request it also sends each line of
+stdout and stderr to the caller as the line arrives.
 
-- Claude request: runs Claude Code in non-interactive mode in `auto` permission mode with the
-  model, effort and optional worktree, and passes the prompt on stdin.
+- Claude request: runs Claude Code in non-interactive mode in `auto` permission mode with
+  `--output-format stream-json --verbose`, the model, effort, optional worktree and optional JSON
+  Schema (`--json-schema`), and passes the prompt on stdin.
 - Command request: runs `/bin/sh -c <command>` with stdin closed, inheriting the environment.
 
 Library: `garage-executor`
@@ -507,7 +599,8 @@ Output: Workflow model
 
 The workflow file has `[[steps]]` and an optional `[properties]` block. Each step names its
 executor in its own block, `[steps.claude]` or `[steps.cmd]`; a step with neither block is a
-grouping step. A step can list hooks in `before` and `after` and conditions in `when`.
+grouping step. A step can list hooks in `before` and `after`, conditions in `when`, and the
+properties it returns in `output_properties`.
 
 ```toml
 [[steps]]
@@ -553,6 +646,31 @@ when = ["git_worktree is defined"]
 
 [steps.cmd]
 cmd = "git worktree add '.claude/worktrees/{{ git_worktree }}'"
+
+[[steps]]
+name = "resolve_target_branch"
+
+[[steps.output_properties]]
+name = "git_target_branch"
+description = "Branch the pull request is merged into"
+
+[[steps.output_properties]]
+name = "review.has_issues"
+type = "boolean"
+
+[steps.claude]
+prompt = "Resolve the branch that the pull request {{ github_pull_request_url }} targets."
+
+[[steps]]
+name = "resolve_with_cmd"
+output_properties = ["git_target_branch"]
+
+[steps.cmd]
+cmd = """
+set -e
+branch=$(gh pr view '{{ github_pull_request_url }}' --json baseRefName --jq .baseRefName)
+jq -nc --arg branch "$branch" '{result: "success", properties: {git_target_branch: $branch}}'
+"""
 ```
 
 Step keys (any other key, including the step-level `prompt`, `model` and `effort` of earlier
@@ -575,6 +693,11 @@ versions, is rejected):
   is skipped and counted as passed.
 - `after` (opt, default empty) - list of step names run right after the step as hooks, only when it
   ran and succeeded. They log and verify the step's work.
+- `output_properties` (opt, default empty) - list of the properties the step returns (see Step
+  output). An entry is a property name (string) or a table with `name` (required, string), `type`
+  (opt, `string` by default, one of `string`, `boolean`, `number`) and `description` (opt, string,
+  passed to Claude in the output schema; it has no effect on a `cmd` step). A dot in a name
+  separates nested object keys, as in `tasks set-property`.
 - `claude` (opt) - the `[steps.claude]` block.
 - `cmd` (opt) - the `[steps.cmd]` block.
 
@@ -594,6 +717,21 @@ workflow violations:
   that is not an array, an entry that is not a string, a blank entry (empty or whitespace only), or
   an entry with invalid syntax is a validation error naming the step.
 - Hooks and conditions cannot be set from task properties or `[properties]`.
+
+`output_properties` is validated for every kind of step, a grouping step included, and each of
+these is a validation error naming the step and the entry position, reported together with the
+other workflow violations:
+
+- a value that is not an array, or an entry that is neither a string nor a table;
+- a name that `tasks set-property` rejects as a key: a name with an empty part (`.a`, `a.`, `a..b`,
+  or an empty name) or with `garage` as its first part (`garage`, `garage.key`);
+- an entry table without `name`, a `name`, `type` or `description` that is not a string, a `type`
+  other than `string`, `boolean` and `number`, or any other key in the table;
+- a name declared twice;
+- two names where one is the path of the other (`review` and `review.has_issues`), since the output
+  object cannot hold both a value and nested keys under `review`.
+
+Output properties cannot be set from task properties or `[properties]`.
 
 `[steps.claude]` keys (any other key is rejected):
 

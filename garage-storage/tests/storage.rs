@@ -973,6 +973,7 @@ async fn save_step_result_saves_when_active() {
             Some(StepResultUpdate {
                 status: TaskStatus::Finished,
                 passed_steps: vec!["s1".to_owned()],
+                properties: None,
             })
         })
         .await
@@ -984,6 +985,54 @@ async fn save_step_result_saves_when_active() {
     assert_eq!(saved.status, TaskStatus::Finished);
     assert_eq!(saved.passed_steps, ["s1"]);
     assert_eq!(task(&f.storage, created.id).await, saved);
+}
+
+#[tokio::test]
+async fn save_step_result_replaces_properties_only_when_given() {
+    let (f, created) = one_task(Some(json!({"a": 1}))).await;
+    f.storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+
+    let kept = f
+        .storage
+        .save_step_result(created.id, |fresh| {
+            Some(StepResultUpdate {
+                status: TaskStatus::Active,
+                passed_steps: fresh.passed_steps.clone(),
+                properties: None,
+            })
+        })
+        .await
+        .unwrap();
+    let replaced = f
+        .storage
+        .save_step_result(created.id, |fresh| {
+            Some(StepResultUpdate {
+                status: TaskStatus::Active,
+                passed_steps: fresh.passed_steps.clone(),
+                properties: Some(json!({"a": 1, "review": {"has_issues": true}, "count": 2.5})),
+            })
+        })
+        .await
+        .unwrap();
+
+    let SaveStepResult::Saved(kept) = kept else {
+        panic!("expected Saved, got {kept:?}");
+    };
+    assert_eq!(kept.properties, Some(json!({"a": 1})));
+    let SaveStepResult::Saved(replaced) = replaced else {
+        panic!("expected Saved, got {replaced:?}");
+    };
+    assert_eq!(
+        replaced.properties,
+        Some(json!({"a": 1, "review": {"has_issues": true}, "count": 2.5}))
+    );
+    assert_eq!(task(&f.storage, created.id).await, replaced);
 }
 
 #[tokio::test]
@@ -1062,6 +1111,7 @@ async fn save_step_result_only_writes_status_and_passed_steps() {
             Some(StepResultUpdate {
                 status: TaskStatus::Finished,
                 passed_steps: vec!["s1".to_owned()],
+                properties: None,
             })
         })
         .await
@@ -1109,6 +1159,7 @@ async fn save_step_result_with_null_passed_steps() {
             Some(StepResultUpdate {
                 status: TaskStatus::Finished,
                 passed_steps: vec!["s1".to_owned()],
+                properties: None,
             })
         })
         .await
@@ -1144,6 +1195,7 @@ async fn save_step_result_decide_sees_fresh_state() {
             Some(StepResultUpdate {
                 status: TaskStatus::Active,
                 passed_steps: passed,
+                properties: None,
             })
         })
         .await
@@ -1166,6 +1218,7 @@ async fn save_step_result_not_found() {
             Some(StepResultUpdate {
                 status: TaskStatus::Draft,
                 passed_steps: Vec::new(),
+                properties: None,
             })
         })
         .await
@@ -1675,6 +1728,7 @@ async fn edits_keep_next_process_at() {
             Some(StepResultUpdate {
                 status: TaskStatus::Active,
                 passed_steps: fresh.passed_steps.clone(),
+                properties: None,
             })
         })
         .await

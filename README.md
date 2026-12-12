@@ -59,6 +59,7 @@ A step with neither block is a grouping step that only runs its dependencies.
 ```toml
 [[steps]]
 name = "prd"
+output_properties = ["prd_path"]
 
 [steps.claude]
 prompt = "/prd {{ proposal_path }}"
@@ -85,16 +86,23 @@ cmd = "./scripts/verify.sh"
 name = "checkout"
 when = ["target_branch is defined"]
 
+[[steps.output_properties]]
+name = "git.checked_out"
+type = "boolean"
+
 [steps.cmd]
-cmd = "git checkout {{ target_branch }}"
+cmd = """
+git checkout {{ target_branch }} >&2 &&
+echo '{"result": "success", "properties": {"git": {"checked_out": true}}}'
+"""
 
 [[steps]]
 name = "fast_development"
 dependencies = ["prd", "implement_prd", "verify_quality"]
 ```
 
-Each step supports `name`, `dependencies`, `queues`, at most one executor block, hooks and
-conditions:
+Each step supports `name`, `dependencies`, `queues`, at most one executor block, hooks,
+conditions and output properties:
 
 - `[steps.claude]` — `prompt` (required), `model`, and `effort`. The prompt is a `minijinja`
   template with task properties as variables.
@@ -103,6 +111,11 @@ conditions:
   `echo "Hello, \"$ENV_GREETING\"!"`.
 - `before`, `after` — steps to run right before and after the step as hooks.
 - `when` — `minijinja` conditions over the task properties. If one is false, the step is skipped.
+- `output_properties` — properties the step returns: a name, or a table with `name`, `type`
+  (`string`, `boolean` or `number`) and `description`. The step ends with an output object
+  `{"result": "success" | "failed", "summary": "...", "properties": {...}}`, and Garage saves the
+  properties in the task. A `claude` step returns it as structured output, a `cmd` step prints it
+  on stdout.
 
 #### Default properties
 

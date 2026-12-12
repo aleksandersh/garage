@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use garage_common::{Effort, Model, ParseEffortError, ParseModelError};
+
+use crate::output::{self, OutputProperty, OutputPropertyProblem};
 use minijinja::Environment;
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -27,6 +29,7 @@ pub struct Step {
     before: Vec<String>,
     when: Vec<String>,
     after: Vec<String>,
+    output_properties: Vec<OutputProperty>,
 }
 
 impl Step {
@@ -56,6 +59,10 @@ impl Step {
 
     pub fn after(&self) -> &[String] {
         &self.after
+    }
+
+    pub fn output_properties(&self) -> &[OutputProperty] {
+        &self.output_properties
     }
 }
 
@@ -228,6 +235,17 @@ pub enum Violation {
         condition: String,
         message: String,
     },
+    #[error("{step}: output_properties must be an array, got {value_type}")]
+    OutputPropertiesNotArray {
+        step: StepRef,
+        value_type: &'static str,
+    },
+    #[error("{step}: output property #{position}: {problem}")]
+    InvalidOutputProperty {
+        step: StepRef,
+        position: usize,
+        problem: OutputPropertyProblem,
+    },
     #[error("properties.{key}: {problem}")]
     InvalidProperty {
         key: String,
@@ -269,6 +287,7 @@ struct StepEntry {
     before: Option<toml::Value>,
     when: Option<toml::Value>,
     after: Option<toml::Value>,
+    output_properties: Option<toml::Value>,
     claude: Option<ClaudeEntry>,
     cmd: Option<CmdEntry>,
 }
@@ -416,6 +435,8 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
             &step,
             &mut violations,
         );
+        let output_properties =
+            validate_output_properties(entry.output_properties.as_ref(), &step, &mut violations);
         steps.push(Step {
             name: entry.name.clone(),
             executor,
@@ -424,6 +445,7 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
             before,
             when,
             after,
+            output_properties,
         });
     }
     violations.extend(cycle_violations(&steps, &first_by_name));
@@ -661,6 +683,33 @@ fn validate_conditions(
     conditions
 }
 
+fn validate_output_properties(
+    value: Option<&toml::Value>,
+    step: &StepRef,
+    violations: &mut Vec<Violation>,
+) -> Vec<OutputProperty> {
+    let entries = match value {
+        None => return Vec::new(),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(other) => {
+            violations.push(Violation::OutputPropertiesNotArray {
+                step: step.clone(),
+                value_type: other.type_str(),
+            });
+            return Vec::new();
+        }
+    };
+    let (properties, problems) = output::parse(entries);
+    violations.extend(problems.into_iter().map(|(position, problem)| {
+        Violation::InvalidOutputProperty {
+            step: step.clone(),
+            position,
+            problem,
+        }
+    }));
+    properties
+}
+
 fn first_index_by_name(entries: &[StepEntry]) -> HashMap<&str, usize> {
     let mut first_by_name = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -776,7 +825,11 @@ fn cycle_path(names: &[String]) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use garage_common::{NamedEnum, ParseWorktreeNameError, WorktreeNameRule};
+    use garage_common::{
+        NamedEnum, ParsePropertyKeyError, ParseWorktreeNameError, WorktreeNameRule,
+    };
+
+    use crate::output::{OutputType, ParseOutputTypeError};
     use serde_json::json;
     use tempfile::TempDir;
 
@@ -2566,6 +2619,360 @@ cmd.cmd = "git worktree add '.claude/worktrees/{{ git_worktree }}'"
                     position: 1,
                 },
                 Violation::HookCycle(vec!["b".to_owned()]),
+            ]
+        );
+    }
+
+    fn with_outputs(outputs: &str) -> String {
+        format!("[[steps]]\nname = \"a\"\n{outputs}\ncmd.cmd = \"x\"\n")
+    }
+
+    fn output_problems(outputs: &str) -> Vec<(usize, OutputPropertyProblem)> {
+        violations(&with_outputs(outputs))
+            .into_iter()
+            .map(|violation| match violation {
+                Violation::InvalidOutputProperty {
+                    step,
+                    position,
+                    problem,
+                } => {
+                    assert_eq!(step, at(1, "a"));
+                    (position, problem)
+                }
+                other => panic!("unexpected violation {other:?}"),
+            })
+            .collect()
+    }
+
+    fn outputs(step: &Step) -> Vec<(String, OutputType, Option<&str>)> {
+        step.output_properties()
+            .iter()
+            .map(|property| {
+                (
+                    property.key().to_string(),
+                    property.output_type(),
+                    property.description(),
+                )
+            })
+            .collect()
+    }
+
+    const OUTPUTS: &str = r#"
+[[steps]]
+name = "resolve_target_branch"
+
+[[steps.output_properties]]
+name = "git_target_branch"
+description = "Branch the pull request is merged into"
+
+[[steps.output_properties]]
+name = "review.has_issues"
+type = "boolean"
+description = "Whether the review found blocking issues"
+
+[[steps.output_properties]]
+name = "count"
+type = "number"
+
+[[steps.output_properties]]
+name = "review.notes"
+type = "string"
+
+[steps.claude]
+prompt = "Resolve the branch"
+
+[[steps]]
+name = "resolve_with_cmd"
+output_properties = ["git_target_branch", "specs.proposal_path"]
+
+[steps.cmd]
+cmd = "x"
+
+[[steps]]
+name = "group"
+output_properties = ["ignored"]
+"#;
+
+    #[test]
+    fn parses_output_properties_as_names_and_tables() {
+        let workflow = parse(OUTPUTS);
+
+        assert_eq!(
+            outputs(workflow.step("resolve_target_branch").unwrap()),
+            [
+                (
+                    "git_target_branch".to_owned(),
+                    OutputType::String,
+                    Some("Branch the pull request is merged into")
+                ),
+                (
+                    "review.has_issues".to_owned(),
+                    OutputType::Boolean,
+                    Some("Whether the review found blocking issues")
+                ),
+                ("count".to_owned(), OutputType::Number, None),
+                ("review.notes".to_owned(), OutputType::String, None),
+            ]
+        );
+        assert_eq!(
+            outputs(workflow.step("resolve_with_cmd").unwrap()),
+            [
+                ("git_target_branch".to_owned(), OutputType::String, None),
+                ("specs.proposal_path".to_owned(), OutputType::String, None),
+            ]
+        );
+        let key = workflow
+            .step("resolve_with_cmd")
+            .unwrap()
+            .output_properties()[1]
+            .key();
+        assert_eq!(key.parents(), ["specs"]);
+        assert_eq!(key.name(), "proposal_path");
+    }
+
+    #[test]
+    fn steps_without_output_properties_have_none() {
+        let workflow = parse(EXECUTORS);
+
+        for step in workflow.steps() {
+            assert!(step.output_properties().is_empty(), "{}", step.name());
+        }
+        assert_eq!(
+            parse(&with_outputs("output_properties = []"))
+                .step("a")
+                .unwrap()
+                .output_properties(),
+            []
+        );
+    }
+
+    #[test]
+    fn grouping_step_may_list_valid_output_properties() {
+        let workflow = parse(OUTPUTS);
+
+        let group = workflow.step("group").unwrap();
+        assert_eq!(group.executor(), None);
+        assert_eq!(group.output_properties().len(), 1);
+    }
+
+    #[test]
+    fn grouping_step_with_an_invalid_output_property_is_rejected() {
+        let found = violations("[[steps]]\nname = \"group\"\noutput_properties = [\"a.\"]\n");
+
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(
+            found[0].to_string(),
+            "step #1 'group': output property #1: invalid property key 'a.': each '.'-separated part must be non-empty"
+        );
+    }
+
+    #[test]
+    fn rejects_output_property_names_that_set_property_rejects() {
+        let found = output_problems(
+            r#"output_properties = [".a", "a.", "a..b", "", "garage", "garage.key", { name = "x." }]"#,
+        );
+
+        let invalid = |key: &str| {
+            OutputPropertyProblem::InvalidName(ParsePropertyKeyError {
+                key: key.to_owned(),
+            })
+        };
+        assert_eq!(
+            found,
+            [
+                (1, invalid(".a")),
+                (2, invalid("a.")),
+                (3, invalid("a..b")),
+                (4, invalid("")),
+                (5, OutputPropertyProblem::ReservedName("garage".to_owned())),
+                (
+                    6,
+                    OutputPropertyProblem::ReservedName("garage.key".to_owned())
+                ),
+                (7, invalid("x.")),
+            ]
+        );
+        assert_eq!(
+            Violation::InvalidOutputProperty {
+                step: at(1, "a"),
+                position: 6,
+                problem: OutputPropertyProblem::ReservedName("garage.key".to_owned()),
+            }
+            .to_string(),
+            "step #1 'a': output property #6: name 'garage.key' starts with 'garage', which is reserved for Garage"
+        );
+    }
+
+    #[test]
+    fn garage_as_a_nested_output_property_name_is_allowed() {
+        let workflow = parse(&with_outputs(r#"output_properties = ["a.garage"]"#));
+
+        assert_eq!(
+            workflow.step("a").unwrap().output_properties()[0]
+                .key()
+                .to_string(),
+            "a.garage"
+        );
+    }
+
+    #[test]
+    fn rejects_duplicate_output_properties() {
+        let found = output_problems(
+            r#"output_properties = ["prd_path", { name = "prd_path", type = "number" }]"#,
+        );
+
+        assert_eq!(
+            found,
+            [(
+                2,
+                OutputPropertyProblem::Duplicate {
+                    name: "prd_path".to_owned(),
+                    first: 1,
+                }
+            )]
+        );
+        assert_eq!(
+            found[0].1.to_string(),
+            "name 'prd_path' is already declared by output property #1"
+        );
+    }
+
+    #[test]
+    fn rejects_an_output_property_that_is_the_path_of_another() {
+        for (outputs, name, other) in [
+            (
+                r#"output_properties = ["review", "review.has_issues"]"#,
+                "review.has_issues",
+                "review",
+            ),
+            (r#"output_properties = ["a.b.c", "a"]"#, "a", "a.b.c"),
+        ] {
+            let found = output_problems(outputs);
+
+            assert_eq!(
+                found,
+                [(
+                    2,
+                    OutputPropertyProblem::Conflict {
+                        name: name.to_owned(),
+                        other: other.to_owned(),
+                        position: 1,
+                    }
+                )],
+                "{outputs}"
+            );
+        }
+        assert!(
+            parse(&with_outputs(
+                r#"output_properties = ["review.notes", "review.has_issues", "reviewer"]"#
+            ))
+            .step("a")
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_output_property_tables() {
+        let found = output_problems(
+            r#"output_properties = [
+    { name = "a", type = "array" },
+    { name = "b", format = "x" },
+    { type = "boolean" },
+    { name = "c", description = 5 },
+    { name = 1 },
+    { name = "d", type = true },
+]"#,
+        );
+
+        assert_eq!(
+            found,
+            [
+                (
+                    1,
+                    OutputPropertyProblem::UnknownType(ParseOutputTypeError::new(
+                        "array".to_owned()
+                    ))
+                ),
+                (2, OutputPropertyProblem::UnknownKey("format".to_owned())),
+                (3, OutputPropertyProblem::MissingName),
+                (4, OutputPropertyProblem::DescriptionNotString("integer")),
+                (5, OutputPropertyProblem::NameNotString("integer")),
+                (6, OutputPropertyProblem::TypeNotString("boolean")),
+            ]
+        );
+        let messages: Vec<String> = found
+            .iter()
+            .map(|(_, problem)| problem.to_string())
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                "invalid type 'array': expected one of string, boolean, number",
+                "unknown key 'format', expected name, type or description",
+                "name is required",
+                "description must be a string, got integer",
+                "name must be a string, got integer",
+                "type must be a string, got boolean",
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_output_properties_that_are_not_an_array_of_names_or_tables() {
+        assert_eq!(
+            violations(&with_outputs("output_properties = \"prd_path\"")),
+            [Violation::OutputPropertiesNotArray {
+                step: at(1, "a"),
+                value_type: "string",
+            }]
+        );
+        assert_eq!(
+            violations(&with_outputs("output_properties = \"prd_path\""))[0].to_string(),
+            "step #1 'a': output_properties must be an array, got string"
+        );
+        assert_eq!(
+            output_problems("output_properties = [1, [\"a\"]]"),
+            [
+                (1, OutputPropertyProblem::NotNameOrTable("integer")),
+                (2, OutputPropertyProblem::NotNameOrTable("array")),
+            ]
+        );
+    }
+
+    #[test]
+    fn output_property_violations_are_reported_with_the_others() {
+        let source = [
+            "[[steps]]\nname = \"a\"\nqueues = [\"\"]\noutput_properties = [\"x\", \"x\"]\ndependencies = [\"y\"]\n\n"
+                .to_owned(),
+            "[[steps]]\nname = \"b\"\noutput_properties = [\"garage\"]\nclaude.prompt = \"\"\n".to_owned(),
+        ]
+        .concat();
+
+        assert_eq!(
+            violations(&source),
+            [
+                Violation::UnknownDependency {
+                    step: at(1, "a"),
+                    dependency: "y".to_owned(),
+                },
+                Violation::BlankQueue {
+                    step: at(1, "a"),
+                    position: 1,
+                },
+                Violation::InvalidOutputProperty {
+                    step: at(1, "a"),
+                    position: 2,
+                    problem: OutputPropertyProblem::Duplicate {
+                        name: "x".to_owned(),
+                        first: 1,
+                    },
+                },
+                Violation::BlankPrompt(at(2, "b")),
+                Violation::InvalidOutputProperty {
+                    step: at(2, "b"),
+                    position: 1,
+                    problem: OutputPropertyProblem::ReservedName("garage".to_owned()),
+                },
             ]
         );
     }

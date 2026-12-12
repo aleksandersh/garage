@@ -15,7 +15,7 @@ pub use named_enum::{NamedEnum, ParseNamedEnumError};
 pub use project::{NewProject, Project, ProjectFilter};
 pub use property_key::{
     EFFORT_PROPERTY, GIT_WORKTREE_PROPERTY, MODEL_PROPERTY, ParsePropertyKeyError, PropertyKey,
-    RESERVED_PROPERTY, has_reserved_property,
+    RESERVED_PROPERTY, SetPropertyError, has_reserved_property, set_properties,
 };
 pub use storage_config::StorageConfig;
 pub use task::{

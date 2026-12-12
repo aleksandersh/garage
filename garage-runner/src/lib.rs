@@ -1,4 +1,6 @@
+mod output;
 mod pool;
+mod progress;
 mod properties;
 mod queues;
 mod runner;

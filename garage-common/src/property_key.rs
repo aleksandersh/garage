@@ -1,7 +1,7 @@
 use std::fmt;
 use std::str::FromStr;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 pub const RESERVED_PROPERTY: &str = "garage";
 pub const MODEL_PROPERTY: &str = "model";
@@ -72,6 +72,50 @@ impl FromStr for PropertyKey {
 #[error("invalid property key '{key}': each '.'-separated part must be non-empty")]
 pub struct ParsePropertyKeyError {
     pub key: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SetPropertyError {
+    #[error("properties are not a JSON object")]
+    PropertiesNotObject,
+    #[error("property '{0}' is not a JSON object")]
+    PropertyNotObject(String),
+}
+
+pub fn set_properties<'a>(
+    properties: Option<Value>,
+    entries: impl IntoIterator<Item = (&'a PropertyKey, Value)>,
+) -> Result<Value, SetPropertyError> {
+    let mut root = match properties {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(properties)) => properties,
+        Some(_) => return Err(SetPropertyError::PropertiesNotObject),
+    };
+    for (key, value) in entries {
+        set_in(&mut root, key, value)?;
+    }
+    Ok(Value::Object(root))
+}
+
+fn set_in(
+    root: &mut Map<String, Value>,
+    key: &PropertyKey,
+    value: Value,
+) -> Result<(), SetPropertyError> {
+    let mut object = root;
+    for (depth, parent) in key.parents().iter().enumerate() {
+        let child = object
+            .entry(parent.as_str())
+            .or_insert_with(|| Value::Object(Map::new()));
+        let Value::Object(child) = child else {
+            return Err(SetPropertyError::PropertyNotObject(
+                key.parent_path(depth + 1),
+            ));
+        };
+        object = child;
+    }
+    object.insert(key.name().to_owned(), value);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -164,6 +208,78 @@ mod tests {
             "x.garage.y",
         ] {
             assert!(!key(text).is_reserved(), "{text}");
+        }
+    }
+
+    fn set(
+        properties: Option<Value>,
+        entries: &[(&str, Value)],
+    ) -> Result<Value, SetPropertyError> {
+        let keys: Vec<PropertyKey> = entries.iter().map(|(text, _)| key(text)).collect();
+        set_properties(
+            properties,
+            keys.iter()
+                .zip(entries.iter().map(|(_, value)| value.clone())),
+        )
+    }
+
+    #[test]
+    fn set_properties_creates_missing_objects_and_keeps_other_keys() {
+        let result = set(
+            Some(json!({"review": {"notes": "x"}, "a": 1})),
+            &[
+                ("review.has_issues", json!(true)),
+                ("prd_path", json!("/p")),
+            ],
+        );
+
+        assert_eq!(
+            result,
+            Ok(json!({"review": {"notes": "x", "has_issues": true}, "a": 1, "prd_path": "/p"}))
+        );
+    }
+
+    #[test]
+    fn set_properties_gives_a_task_without_properties_an_object() {
+        for properties in [None, Some(Value::Null)] {
+            assert_eq!(
+                set(properties, &[("a.b", json!(3))]),
+                Ok(json!({"a": {"b": 3}}))
+            );
+        }
+    }
+
+    #[test]
+    fn set_properties_replaces_the_final_key_and_keeps_flat_dotted_keys() {
+        assert_eq!(
+            set(
+                Some(json!({"review.has_issues": "old", "x": {"y": {"z": 1}}})),
+                &[("review.has_issues", json!(true)), ("x.y", json!(2.5))],
+            ),
+            Ok(
+                json!({"review.has_issues": "old", "review": {"has_issues": true}, "x": {"y": 2.5}})
+            )
+        );
+    }
+
+    #[test]
+    fn set_properties_fails_on_a_value_on_the_path_that_is_not_an_object() {
+        assert_eq!(
+            set(
+                Some(json!({"review": "x"})),
+                &[("review.has_issues", json!(true))]
+            ),
+            Err(SetPropertyError::PropertyNotObject("review".to_owned()))
+        );
+        assert_eq!(
+            set(Some(json!({"a": {"b": 1}})), &[("a.b.c", json!(true))]),
+            Err(SetPropertyError::PropertyNotObject("a.b".to_owned()))
+        );
+        for properties in [json!([1]), json!("x"), json!(3)] {
+            assert_eq!(
+                set(Some(properties), &[("a", json!(1))]),
+                Err(SetPropertyError::PropertiesNotObject)
+            );
         }
     }
 

@@ -727,12 +727,12 @@ async fn log_shows_the_run_start_the_hook_and_then_the_step() {
             "task 1: step 's' started\n",
             "task 1: hook 'h' of step 's' started\n",
             "task 1: hook 'h' of step 's' finished: success\n",
-            "task 1: step 's' claude output\n",
+            "task 1: step 's' claude: said s\n",
             "task 1: step 's' finished: success\n",
             "task 1: finished, now FINISHED: target step 's' passed\n",
         ),
     );
-    assert_eq!(support::stdout(&output), "said s\n");
+    assert_eq!(support::stdout(&output), "");
 }
 
 #[tokio::test]

@@ -9,18 +9,24 @@ use std::time::Duration;
 
 use anyhow::{Context, anyhow};
 use chrono::{TimeDelta, Utc};
-use garage_common::{ProjectFilter, RESERVED_PROPERTY, Task, TaskFilter, TaskStatus};
-use garage_executor::{ClaudeRequest, CommandRequest, Executor, ExitStatus, Output, Request};
+use garage_common::{
+    ProjectFilter, PropertyKey, RESERVED_PROPERTY, SetPropertyError, Task, TaskFilter, TaskStatus,
+    set_properties,
+};
+use garage_executor::{ClaudeRequest, CommandRequest, Executor, ExitStatus, Line, Output, Request};
 use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
-use garage_workflow::{Step, StepExecutor, Workflow};
+use garage_workflow::{OutputProperty, Step, StepExecutor, Workflow};
 use minijinja::value::{Serde, ValueKind};
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value, json};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+use tokio::sync::mpsc::UnboundedReceiver;
 use tracing::{error, info, warn};
 
+use crate::output::{self, OutputError, StepOutput, StepResult, Summary};
 use crate::pool::{ReloadResult, Shutdown, StopRequester, Worker};
+use crate::progress::ClaudeProgress;
 use crate::properties::TaskProperties;
 use crate::queues::{QueueLocks, Queues};
 use crate::step_run::{Condition, Next, StepRun, Unit};
@@ -346,28 +352,46 @@ impl Server {
             return Err(RunState::Ended);
         }
         let keeps_locks = !unit.is_hook() && run.step(unit).after().is_empty();
+        let declared = run.step(unit).output_properties().to_vec();
         self.set_running(task.id, unit, Some(locks));
         if unit.is_hook() {
             info!("{label}: {unit} started");
         } else {
             run.mark_main_started();
         }
-        let outcome = self.execute(&label, unit, request, shutdown).await;
+        let outcome = self
+            .execute(&label, unit, request, &declared, shutdown)
+            .await;
+        if let Some(summary) = outcome.summary() {
+            info!("{label}: {unit} summary: {summary}");
+        }
         let finished = format!("{unit} finished: {outcome}");
-        info!("{label}: {finished}");
         let stop = shutdown.stop_requester();
         match outcome.verdict() {
             Verdict::Passed => {
                 if !keeps_locks {
                     self.set_running(task.id, run.main(), None);
                 }
-                *task = self.refresh(task, unit, &finished, &stop).await?;
+                let properties = outcome.into_properties();
+                *task = if properties.is_empty() {
+                    info!("{label}: {finished}");
+                    self.refresh(task, unit, &finished, &stop).await?
+                } else {
+                    self.save_properties(task, unit, &properties, &finished, &stop)
+                        .await?
+                };
                 Ok(())
             }
-            Verdict::Failed => Err(self
-                .save_failure(task, unit, TaskStatus::Cancelled, &finished, &stop)
-                .await),
-            Verdict::Kept => Err(self.save_kept(task, unit, &outcome, &finished, &stop).await),
+            Verdict::Failed => {
+                info!("{label}: {finished}");
+                Err(self
+                    .save_failure(task, unit, TaskStatus::Cancelled, &finished, &stop)
+                    .await)
+            }
+            Verdict::Kept => {
+                info!("{label}: {finished}");
+                Err(self.save_kept(task, unit, &outcome, &finished, &stop).await)
+            }
         }
     }
 
@@ -387,10 +411,13 @@ impl Server {
         label: &str,
         unit: &Unit,
         request: Request,
+        declared: &[OutputProperty],
         shutdown: &mut Shutdown,
     ) -> Outcome {
         let process = Process::of(&request);
-        let executor = Executor::new(request);
+        let mut executor = Executor::new(request);
+        let mut lines = (process == Process::Claude).then(|| executor.lines());
+        let mut progress = ClaudeProgress::default();
         let cancel = executor.cancel_handle();
         let mut execution = pin!(executor.run());
         let result = loop {
@@ -400,35 +427,48 @@ impl Server {
                 signal = shutdown.cancelled() => {
                     cancel.send(signal);
                 }
+                Some(line) = next_line(&mut lines) => log_progress(label, unit, &mut progress, &line),
             }
         };
-        match result {
-            Ok(output) => {
-                if let Err(err) = self.print_output(label, unit, process, &output).await {
-                    error!("{label}: failed to print {} output: {err}", process.name());
-                }
-                if shutdown.is_cancelled() {
-                    Outcome::Interrupted
-                } else {
-                    Outcome::Exited(process, output.status)
-                }
+        if let Some(lines) = &mut lines {
+            while let Ok(line) = lines.try_recv() {
+                log_progress(label, unit, &mut progress, &line);
             }
-            Err(err) => Outcome::Failed(err.into()),
+        }
+        let output = match result {
+            Ok(output) => output,
+            Err(err) => return Outcome::Failed(err.into()),
+        };
+        if process == Process::Cmd
+            && let Err(err) = self.print_output(label, unit, &output).await
+        {
+            error!("{label}: failed to print {} output: {err}", process.name());
+        }
+        if shutdown.is_cancelled() {
+            return Outcome::Interrupted;
+        }
+        if declared.is_empty() || output.status != ExitStatus::Code(0) {
+            return Outcome::Exited(process, output.status);
+        }
+        let returned = match process {
+            Process::Claude => progress
+                .structured_output()
+                .ok_or(OutputError::NoStructuredOutput)
+                .and_then(|value| output::from_value(value, declared, Summary::Required)),
+            Process::Cmd => output::from_stdout(&output.stdout, declared),
+        };
+        match returned {
+            Ok(returned) => Outcome::Returned(returned),
+            Err(err) => Outcome::InvalidOutput(err),
         }
     }
 
-    async fn print_output(
-        &self,
-        label: &str,
-        unit: &Unit,
-        process: Process,
-        output: &Output,
-    ) -> io::Result<()> {
+    async fn print_output(&self, label: &str, unit: &Unit, output: &Output) -> io::Result<()> {
         if output.stdout.is_empty() && output.stderr.is_empty() {
             return Ok(());
         }
         let _printing = self.output.lock().await;
-        info!("{label}: {unit} {} output", process.name());
+        info!("{label}: {unit} {} output", Process::Cmd.name());
         let mut stdout = tokio::io::stdout();
         stdout.write_all(&output.stdout).await?;
         stdout.flush().await?;
@@ -495,6 +535,62 @@ impl Server {
                 Err(RunState::Ended)
             }
             None => Err(RunState::Open),
+        }
+    }
+
+    async fn save_properties(
+        &self,
+        task: &Task,
+        unit: &Unit,
+        properties: &[(PropertyKey, Value)],
+        finished: &str,
+        stopper: &StopRequester,
+    ) -> Result<Task, RunState> {
+        let conflict = sync::Mutex::new(None);
+        let result = self
+            .settle(
+                task,
+                finished,
+                |fresh| {
+                    let values = properties.iter().map(|(key, value)| (key, value.clone()));
+                    let (update, error) = match set_properties(fresh.properties.clone(), values) {
+                        Ok(saved) => (
+                            StepResultUpdate {
+                                status: TaskStatus::Active,
+                                passed_steps: fresh.passed_steps.clone(),
+                                properties: Some(saved),
+                            },
+                            None,
+                        ),
+                        Err(err) => (
+                            failed_state(&fresh.passed_steps, TaskStatus::Cancelled),
+                            Some(err),
+                        ),
+                    };
+                    *conflict.lock().expect("conflict lock") = error;
+                    Some(update)
+                },
+                stopper,
+            )
+            .await;
+        let conflict = conflict.into_inner().expect("conflict lock");
+        let label = task_label(task.id, task.name.as_deref());
+        match (result, conflict) {
+            (None, _) => Err(RunState::Open),
+            (Some(SaveStepResult::Saved(saved)), Some(err)) => {
+                info!("{label}: {unit} finished: {}", Outcome::SaveFailed(err));
+                info!("{label}: finished, now {}: {unit} failed", saved.status);
+                Err(RunState::Ended)
+            }
+            (Some(SaveStepResult::Saved(fresh) | SaveStepResult::Unchanged(fresh)), _) => {
+                info!("{label}: {finished}");
+                if fresh.status == TaskStatus::Active {
+                    Ok(fresh)
+                } else {
+                    log_status_changed(&fresh, unit);
+                    Err(RunState::Ended)
+                }
+            }
         }
     }
 
@@ -638,6 +734,19 @@ impl Server {
                 stopper.request_stop();
             }
         }
+    }
+}
+
+async fn next_line(lines: &mut Option<UnboundedReceiver<Line>>) -> Option<Line> {
+    match lines {
+        Some(lines) => lines.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn log_progress(label: &str, unit: &Unit, progress: &mut ClaudeProgress, line: &Line) {
+    for message in progress.read(line) {
+        info!("{label}: {unit} {message}");
     }
 }
 
@@ -805,12 +914,15 @@ impl Templates {
                 let prompt = self
                     .render(claude.prompt(), task, &properties.variables)
                     .context("failed to render prompt")?;
+                let declared = step.output_properties();
                 let request = ClaudeRequest {
                     prompt,
                     model: properties.model_for(step.name(), claude.model()).clone(),
                     effort: properties.effort_for(step.name(), claude.effort()),
                     dir,
                     worktree: properties.worktree.clone(),
+                    json_schema: (!declared.is_empty())
+                        .then(|| output::schema(declared).to_string()),
                 };
                 (Request::Claude(request), properties.variables)
             }
@@ -872,6 +984,9 @@ impl Process {
 #[derive(Debug)]
 enum Outcome {
     Exited(Process, ExitStatus),
+    Returned(StepOutput),
+    InvalidOutput(OutputError),
+    SaveFailed(SetPropertyError),
     Interrupted,
     Failed(anyhow::Error),
 }
@@ -886,9 +1001,34 @@ enum Verdict {
 impl Outcome {
     fn verdict(&self) -> Verdict {
         match self {
-            Self::Exited(_, ExitStatus::Code(0)) => Verdict::Passed,
+            Self::Exited(_, ExitStatus::Code(0))
+            | Self::Returned(StepOutput {
+                result: StepResult::Success(_),
+                ..
+            }) => Verdict::Passed,
             Self::Interrupted | Self::Exited(Process::Cmd, ExitStatus::Signal(_)) => Verdict::Kept,
-            Self::Exited(..) | Self::Failed(..) => Verdict::Failed,
+            Self::Exited(..)
+            | Self::Returned(_)
+            | Self::InvalidOutput(_)
+            | Self::SaveFailed(_)
+            | Self::Failed(..) => Verdict::Failed,
+        }
+    }
+
+    fn summary(&self) -> Option<&str> {
+        match self {
+            Self::Returned(output) => output.summary.as_deref(),
+            _ => None,
+        }
+    }
+
+    fn into_properties(self) -> Vec<(PropertyKey, Value)> {
+        match self {
+            Self::Returned(StepOutput {
+                result: StepResult::Success(properties),
+                ..
+            }) => properties,
+            _ => Vec::new(),
         }
     }
 }
@@ -896,10 +1036,17 @@ impl Outcome {
 impl fmt::Display for Outcome {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Exited(_, ExitStatus::Code(0)) => f.write_str("success"),
+            Self::Exited(_, ExitStatus::Code(0))
+            | Self::Returned(StepOutput {
+                result: StepResult::Success(_),
+                ..
+            }) => f.write_str("success"),
             Self::Exited(_, ExitStatus::Code(code)) => write!(f, "exit code {code}"),
             Self::Exited(_, ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
             Self::Exited(_, ExitStatus::Unknown) => f.write_str("unknown exit status"),
+            Self::Returned(_) => f.write_str("failed result"),
+            Self::InvalidOutput(err) => write!(f, "invalid output: {err}"),
+            Self::SaveFailed(err) => write!(f, "failed to save properties: {err}"),
             Self::Interrupted => f.write_str("interrupted"),
             Self::Failed(err) => f.write_str(&garage_common::format_error(err.as_ref())),
         }
@@ -919,6 +1066,7 @@ fn passed_state(passed_steps: &[String], step_name: &str, target_step: &str) -> 
     StepResultUpdate {
         status,
         passed_steps,
+        properties: None,
     }
 }
 
@@ -926,6 +1074,7 @@ fn failed_state(passed_steps: &[String], status: TaskStatus) -> StepResultUpdate
     StepResultUpdate {
         status,
         passed_steps: passed_steps.to_vec(),
+        properties: None,
     }
 }
 
@@ -959,6 +1108,7 @@ mod tests {
         StepResultUpdate {
             status,
             passed_steps: names(passed_steps),
+            properties: None,
         }
     }
 
@@ -1503,6 +1653,80 @@ mod tests {
         ] {
             assert_eq!(outcome.verdict(), Verdict::Kept, "{outcome}");
         }
+    }
+
+    fn returned(result: StepResult, summary: Option<&str>) -> Outcome {
+        Outcome::Returned(StepOutput {
+            result,
+            summary: summary.map(str::to_owned),
+        })
+    }
+
+    #[test]
+    fn returned_output_decides_the_verdict() {
+        let key: PropertyKey = "prd_path".parse().unwrap();
+        let success = returned(
+            StepResult::Success(vec![(key.clone(), json!("/p"))]),
+            Some("Wrote the PRD."),
+        );
+        let failed = returned(StepResult::Failed, Some("The pull request does not exist."));
+
+        assert_eq!(success.verdict(), Verdict::Passed);
+        assert_eq!(success.summary(), Some("Wrote the PRD."));
+        assert_eq!(success.to_string(), "success");
+        assert_eq!(failed.verdict(), Verdict::Failed);
+        assert_eq!(failed.summary(), Some("The pull request does not exist."));
+        assert_eq!(failed.to_string(), "failed result");
+        assert_eq!(failed.into_properties(), Vec::new());
+        assert_eq!(success.into_properties(), vec![(key, json!("/p"))]);
+    }
+
+    #[test]
+    fn invalid_output_and_failed_save_fail_the_step() {
+        let invalid = Outcome::InvalidOutput(OutputError::MissingProperty("prd_path".to_owned()));
+        let save = Outcome::SaveFailed(SetPropertyError::PropertyNotObject("review".to_owned()));
+
+        assert_eq!(invalid.verdict(), Verdict::Failed);
+        assert_eq!(
+            invalid.to_string(),
+            "invalid output: property 'prd_path' is missing"
+        );
+        assert_eq!(save.verdict(), Verdict::Failed);
+        assert_eq!(
+            save.to_string(),
+            "failed to save properties: property 'review' is not a JSON object"
+        );
+        assert_eq!(invalid.summary(), None);
+    }
+
+    #[test]
+    fn claude_step_with_output_properties_gets_a_json_schema() {
+        let toml = "[[steps]]\nname = \"prd\"\noutput_properties = [\"prd_path\"]\n\n[steps.claude]\nprompt = \"Hi\"\n\n[[steps]]\nname = \"plain\"\nclaude.prompt = \"Hi\"\n";
+        let workflow = Workflow::from_toml_str(toml).unwrap();
+
+        let Request::Claude(with) = render_step(toml, "prd", &task("prd", None))
+            .unwrap()
+            .request
+        else {
+            panic!("expected a claude request");
+        };
+        let Request::Claude(without) = render_step(toml, "plain", &task("plain", None))
+            .unwrap()
+            .request
+        else {
+            panic!("expected a claude request");
+        };
+
+        let schema: Value = serde_json::from_str(with.json_schema.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            schema,
+            output::schema(workflow.step("prd").unwrap().output_properties())
+        );
+        assert_eq!(
+            schema["properties"]["properties"]["required"],
+            json!(["prd_path"])
+        );
+        assert_eq!(without.json_schema, None);
     }
 
     fn condition(when: &str, properties: Option<Value>) -> Condition {
