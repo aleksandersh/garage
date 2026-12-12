@@ -11,7 +11,7 @@ In software development, writing code and covering it with tests takes up only p
 feature development lifecycle. The full process also includes: defining the task, designing,
 refactoring, working with git, creating pull requests, and so on.
 
-Intuitively, experienced developers have always structured their work as a pipeline. Sometimes it’s
+Intuitively, experienced developers have always structured their work as a pipeline. Sometimes it's
 even useful to break down research stages into clear, understandable steps.
 
 This task can be solved using agent skills, but it is difficult to achieve a deterministic result
@@ -22,7 +22,7 @@ The Garage tool allows you to describe this process in the form of a determinist
 
 ## Usage
 
-### Server (`garage run`)
+### Server
 
 The `run` subcommand polls the database for active tasks and runs them concurrently.
 
@@ -76,22 +76,33 @@ prompt = "/implement-prd {{ prd_path }}"
 [[steps]]
 name = "verify_quality"
 dependencies = ["implement_prd"]
+before = ["checkout"]
 
 [steps.cmd]
-cmd = "git checkout {{ git.target_branch }} && ./scripts/verify.sh"
+cmd = "./scripts/verify.sh"
+
+[[steps]]
+name = "checkout"
+when = ["target_branch is defined"]
+
+[steps.cmd]
+cmd = "git checkout {{ target_branch }}"
 
 [[steps]]
 name = "fast_development"
 dependencies = ["prd", "implement_prd", "verify_quality"]
 ```
 
-Each step supports `name`, `dependencies`, `queues`, and at most one executor block:
+Each step supports `name`, `dependencies`, `queues`, at most one executor block, hooks and
+conditions:
 
 - `[steps.claude]` — `prompt` (required), `model`, and `effort`. The prompt is a `minijinja`
-  template with task properties as variables. A failed Claude step makes the task `DRAFT`.
+  template with task properties as variables.
 - `[steps.cmd]` — `cmd` (required), a `minijinja` template rendered like a prompt. The command
   runs through `/bin/sh` in the project directory with the server's environment and no stdin, e.g.
   `echo "Hello, \"$ENV_GREETING\"!"`.
+- `before`, `after` — steps to run right before and after the step as hooks.
+- `when` — `minijinja` conditions over the task properties. If one is false, the step is skipped.
 
 #### Default properties
 
@@ -107,8 +118,7 @@ git_base_branch = "origin/main"
 #### Template variables
 
 Each top-level key of the task properties, or of the workflow `[properties]` when the task does not
-set it, is available as a template variable, e.g. `{{ git.branch }}`. A missing variable makes the
-task `DRAFT`.
+set it, is available as a template variable, e.g. `{{ git.branch }}`.
 
 `git_worktree` is a template variable too. Besides naming the git worktree Claude creates and works
 in (`claude -w <git_worktree>`) for `claude` steps, it can be used in prompts and commands, e.g.

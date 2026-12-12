@@ -3,7 +3,8 @@
 Garage CLI is an agentic workflow execution engine. It stores tasks in SQLite, reads multi-step
 workflow definitions from TOML, resolves step dependencies, and executes each step with its
 executor: Claude Code in non-interactive mode or a system command. A step without an executor only
-groups its dependencies.
+groups its dependencies. A step can run other steps right before and after it as hooks, and run
+only on a condition.
 
 ## Architecture
 
@@ -13,14 +14,15 @@ The system has four parts:
   passed steps, and properties. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
   executors (`claude` with its prompt, model and effort, or `cmd` with its command), dependencies,
-  queues, and default task properties. Renders step prompts and commands as `minijinja` templates
+  hooks (`before`, `after`), conditions (`when`), queues, and default task properties. Renders step
+  prompts and commands as `minijinja` templates and evaluates conditions as `minijinja` expressions
   with task properties as variables.
 - **Runner** — polls storage for active tasks that are ready to run, resolves the next step for
-  each task using the workflow, renders and executes step prompts and commands via the executor,
-  and writes results back to storage. Runs up to N tasks concurrently, each in its own Claude or
-  command process. Holds in-memory locks on the execution queues of running steps and postpones
-  tasks that cannot start yet. Receives storage configuration and stop/reload events as explicit
-  parameters from the CLI.
+  each task using the workflow, runs its hooks, checks its conditions, renders and executes step
+  prompts and commands via the executor, and writes results back to storage. Runs up to N tasks
+  concurrently, each in its own Claude or command process. Holds in-memory locks on the execution
+  queues of running steps and postpones tasks that cannot start yet. Receives storage configuration
+  and stop/reload events as explicit parameters from the CLI.
 - **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
   operations as `projects` and `tasks` subcommands. Reads all environment variables and owns
   keyboard/terminal handling (raw mode, stdin reading, double-Esc and standalone `r` detection),
@@ -52,29 +54,33 @@ environment variables, handle signals, or interact with the terminal.
 - The runner picks only `ACTIVE` tasks whose `next_process_at` is not later than the current time
   (see Processing delay).
 - Up to N tasks run simultaneously (concurrency is set by the CLI), each in its own Claude or
-  command process. A `cmd` step takes a slot like a `claude` step. The single polling loop
-  dispatches tasks and waits for a free slot when all slots are taken. A task that is already
-  running is skipped. A postponed task does not take a slot; the slot stays free for other ready
-  tasks.
+  command process. A `cmd` step takes a slot like a `claude` step. A step run, its hooks included,
+  takes one slot; its hooks run one after another. The single polling loop dispatches tasks and
+  waits for a free slot when all slots are taken. A task that is already running is skipped. A task
+  postponed before anything of its step run started does not take a slot; the slot stays free for
+  other ready tasks.
 - For a task it runs the next step towards the task's target step (see Target step and
-  dependencies). Before the step starts, the task passes the start checks (see Start checks). The
-  step runs with its executor (see Step execution): a `claude` step renders its prompt with the
-  task properties and runs Claude in the project directory; a `cmd` step renders its command and
-  runs it in the project directory; a grouping step runs nothing and passes at once.
-- After a step finishes, the runner saves the result in a single transaction: it reads the current
-  task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and writes
-  only status and passed steps. Target step, properties, name, and project are never written by the
-  runner, so changes made to them during a step are preserved.
+  dependencies) as a step run: the step's `before` hooks, its `when` conditions, the step itself
+  and its `after` hooks (see Step hooks and conditions). Before the step starts, the task passes the
+  start checks (see Start checks). The step runs with its executor (see Step execution): a `claude`
+  step renders its prompt with the task properties and runs Claude in the project directory; a
+  `cmd` step renders its command and runs it in the project directory; a grouping step runs nothing
+  and passes at once.
+- After a step run finishes, the runner saves the result in a single transaction: it reads the
+  current task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and
+  writes only status and passed steps. Target step, properties, name, and project are never written
+  by the runner, so changes made to them during a step are preserved.
 - On success the step is added to the task's current passed steps. When the finished step equals the
   task's current target step, the task becomes `FINISHED`; otherwise it stays `ACTIVE`. On failure
-  of a `claude` step the task becomes `DRAFT`; on failure of a `cmd` step it becomes `CANCELLED`
-  (see Step execution). A failed start check that makes the task `DRAFT` does so for every step. On
-  interruption the task is left unchanged.
+  of a `claude` or `cmd` step process the task becomes `CANCELLED` (see Step execution). A failed
+  start check or condition of the step makes the task `DRAFT` for every kind of step. Every failure
+  of a hook makes the task `CANCELLED` (see Hook outcomes). On interruption the task is left
+  unchanged.
 - If the task is no longer `ACTIVE` when the result is saved, the result is discarded and the task
   is left as it is.
 - If running a step crashes, the runner reads the fresh task and sets it to `DRAFT` only if it is
-  still `ACTIVE`, using the same transactional approach. The task is not run again until the server
-  restarts.
+  still `ACTIVE`, using the same transactional approach; if a hook crashes, it sets the task to
+  `CANCELLED` the same way. The task is not run again until the server restarts.
 - Stop and reload events arrive through the injected `EventSource` trait. The CLI implements this
   trait by combining Unix signal listeners (SIGINT, SIGTERM for cancel; SIGUSR1 for reload) with
   keyboard input (double-Esc for graceful stop; standalone `r` for reload).
@@ -83,12 +89,15 @@ environment variables, handle signals, or interact with the terminal.
   not the processes the command starts. The tasks stay `ACTIVE`. The queue locks of the
   interrupted steps are released when the steps end.
 - Graceful stop starts no new steps, so it takes no new queue locks, and stops the server after all
-  running steps finish and their results are saved.
+  running steps finish and their results are saved. A step run stopped during a `before` hook lets
+  the hook finish and does not start the step or the remaining hooks; a step run stopped during the
+  step or an `after` hook finishes the step and its `after` hooks and saves the result.
 - Reload reads and validates the workflow file specified by `--workflow`. On success the in-memory
   workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
-  logged and the current workflow is kept. A running step finishes with the workflow it started
-  with; the new workflow, including its default properties and step queues, applies only to
-  subsequent task picks, also for further steps of already active tasks. A running step keeps the
+  logged and the current workflow is kept. A running step run, its hooks included, finishes with
+  the workflow it started with; the new workflow, including its default properties, step queues,
+  hooks and conditions, applies only to subsequent task picks, also for further steps of already
+  active tasks. A running step keeps the
   queue locks it took. When the server is idle, a successful reload makes it check for tasks right
   away instead of waiting the remaining poll interval; a failed reload does not.
 
@@ -105,26 +114,113 @@ Library: `garage-runner`
 - Passed dependencies are skipped. The target step always runs.
 - Dependency order is the same for every kind of step: a grouping step runs its dependencies like
   any step and is skipped when it has already passed as a dependency.
+- A passed dependency is skipped entirely: its hooks and conditions do not run. A dependency that
+  has not passed and the target step run with their hooks and conditions (see Step hooks and
+  conditions). The step's dependencies run before its `before` hooks, as separate steps with their
+  own hooks; its conditions affect only the step itself, not its dependencies.
+
+##### Step hooks and conditions
+
+A step can run other steps right before it (`before`), right after it (`after`), and run only on a
+condition (`when`) (see Garage workflow). Hooks are ordinary workflow steps referenced by name.
+
+When the runner reaches a step, it runs the step run:
+
+1. Each `before` hook in declared order.
+2. The `when` expressions in declared order (see Conditions).
+3. The step itself, with its start checks, if all `when` expressions are true.
+4. Each `after` hook in declared order, only if the step ran and succeeded.
+5. The result is saved.
+
+- A hook runs as the step it names: with that step's executor (`claude`, `cmd` or grouping), start
+  checks, queues, model and effort resolution (including `<hook>.model` and `<hook>.effort`
+  overrides), `git_worktree` handling, and output printing. Only its failure outcome differs (see
+  Hook outcomes).
+- A hook's own `before`, `when` and `after` apply when it runs as a hook. A hook whose `when` is
+  false is skipped and counts as succeeded; its own `after` hooks do not run. A hook's own
+  `dependencies` are not run and not checked when it runs as a hook.
+- Hooks run every time the step runs: on each pick, after a postponement, after an interruption,
+  after a server restart, and after the task is made `ACTIVE` again. A hook is never added to the
+  passed steps. A step listed more than once in `before` or `after` runs for each entry. Any step
+  may be a hook and also a dependency or target step elsewhere; as a dependency or target step it is
+  added to the passed steps as usual.
+- Each hook and the step render their templates with the task properties as stored when they
+  start, so a value set by an earlier hook with `garage tasks set-property` is visible to later
+  hooks, `when`, and the step's prompt, command and queue names.
+- After each hook process and after the step process, the runner reads the fresh task. If it is no
+  longer `ACTIVE`, the step run stops and the task is left as it is.
+- A step run that does not complete (postponed, interrupted, stopped because the task changed, or
+  ended by a failure after which the task is made `ACTIVE` again) runs again in full on the next
+  pick: the `before` hooks, `when`, the step and the `after` hooks all run again, even if the step
+  itself had already succeeded.
+- Processes started by Garage inherit the server's environment unchanged: Garage does not set
+  `GARAGE_DB_URL` for them and does not put the `garage` binary on their `PATH`. For a hook calling
+  `garage tasks set-property` to update the task being run, `garage` must be on `PATH` and
+  `GARAGE_DB_URL` must reach the server's database from the project directory, e.g.
+  `sqlite:///abs/path/garage.db`. With the default relative `sqlite://garage.db`, a hook running in
+  the project directory opens a different database.
+
+**Conditions.** Each `when` expression is a `minijinja` expression evaluated with the same
+variables as the step prompt (see Template for prompts): the fresh task properties, read after the
+`before` hooks, merged with the workflow default properties, plus the `garage` object.
+
+- The `is defined` test (`git_worktree is defined`) checks for a variable without failing. Any other
+  use of a missing variable is a condition error.
+- An expression must evaluate to a boolean (`true` or `false`). Any other value, including the
+  strings `"true"`/`"false"`, numbers and `none`, is a condition error naming the step and the
+  expression. `garage tasks set-property` stores strings, so conditions compare with strings, e.g.
+  `spec.exists == 'true'`.
+- Expressions are evaluated in declared order and stop at the first that is false or fails. If all
+  are true (or `when` is empty), the step runs.
+- A condition error makes the task `DRAFT` for the step itself and `CANCELLED` for a hook.
+- If one is false, the step is skipped: it renders nothing, does not check the project directory,
+  takes no queue locks, starts no process, and its `after` hooks do not run. It is added to the
+  passed steps; the task becomes `FINISHED` if it is the target step, otherwise it stays `ACTIVE`
+  and the next step continues the same task run. A hook skipped this way is not added to the passed
+  steps and counts as succeeded.
+
+**Hook outcomes.**
+
+- Success: the next hook, `when`, or the step runs.
+- Failure: every failure of a hook makes the task `CANCELLED`, whatever its executor: its process
+  fails (a non-zero exit code, an unknown exit status, a failure to start, or any failed outcome of
+  a `claude` hook); its start checks fail (render error, missing variable, invalid task override or
+  `git_worktree` of a `claude` hook, blank queue name); one of its own `when` expressions fails; it
+  crashes; or one of its own hooks fails. The step and the remaining hooks do not run. A step whose
+  `after` hook failed is not added to the passed steps.
+- Postponement: a hook is postponed when its project directory is missing, one of its queues is
+  held by another step, or its `cmd` process was killed by a signal Garage did not send. The task
+  is postponed (see Processing delay); the step is not added to the passed steps. On the next pick
+  the whole step run starts again from the first `before` hook, and the step itself runs again even
+  if it had already succeeded before an `after` hook was postponed.
+- Cancel event: the running hook process gets the signal; the task stays `ACTIVE` and the step is
+  not passed. No further hook or step starts.
+- Graceful stop: during a `before` hook, the hook finishes, the step does not start, and the task
+  stays `ACTIVE`, logged as interrupted. During the step or an `after` hook, the step and its
+  remaining `after` hooks finish and the result is saved.
+- All status writes use the transactional rule of the runner: the fresh task is read and written
+  only if it is still `ACTIVE`.
 
 ##### Start checks
 
-When a task is picked for a `claude` or `cmd` step, the runner checks it in this order and stops at
-the first failure:
+When a task reaches a `claude` or `cmd` step or hook, the runner checks it in this order and stops
+at the first failure:
 
 1. For a `claude` step, resolve the task overrides and worktree, and render the step prompt. For a
    `cmd` step, render the command. Then render the step queue names (see Execution queues). A
-   failure makes the task `DRAFT`.
+   failure makes the task `DRAFT` for the step and `CANCELLED` for a hook.
 2. Check the project directory: it must exist and be a directory. If it does not exist, is not a
    directory, or cannot be accessed, the task is postponed. This applies to every step, with or
    without queues.
 3. Lock the step queues. If a lock fails, the task is postponed.
 
 A task that fails a check does not start the step and takes no queue locks. If the project
-directory disappears after the check, when the process is started, the step fails: the task becomes
-`DRAFT` for a `claude` step and `CANCELLED` for a `cmd` step.
+directory disappears after the check, when the process is started, the step fails and the task
+becomes `CANCELLED`.
 
 A grouping step has no start checks: it renders nothing, does not check the project directory,
-takes no queue locks and is never postponed.
+takes no queue locks and is never postponed. A step skipped by its `when` has no start checks
+either.
 
 ##### Execution queues
 
@@ -134,7 +230,7 @@ at the same time.
 - Each `queues` entry is rendered as a `minijinja` template with the same variables as the step
   prompt (see Template for prompts). A missing variable makes the task `DRAFT`. An entry that
   renders to a blank string (empty or whitespace only) makes the task `DRAFT` with an error naming
-  the step and the entry.
+  the step and the entry. For a hook, both make the task `CANCELLED` (see Hook outcomes).
 - Rendered names are compared exactly (case-sensitive, not trimmed). Entries that render to the same
   name count as one queue.
 - Before a step starts, the task locks all the step's rendered queues in ascending sorted order of
@@ -148,19 +244,24 @@ at the same time.
   queue is free.
 - A step holds its locks until it ends: success, failure, interruption, or crash. The locks are
   released after the step result has been saved, discarded, or has failed to save, so a queue never
-  stays locked after its step ends.
-- Locks are per step. Between two steps of the same task, another task may take the queue.
+  stays locked after its step ends. A step with `after` hooks releases its locks when its process
+  ends, before its `after` hooks run.
+- Locks are per step and per hook. A hook takes and releases its own queue locks like a step.
+  Between two steps of the same task, between two hooks, or between a hook and the step, another
+  task may take the queue. The step's locks are not held across its hooks, and a busy queue is not
+  waited for.
 
 ##### Processing delay
 
 - Each task has a `next_process_at` time. A new task gets its creation time.
-- A task is postponed when its project directory cannot be found or a queue lock fails (see Start
-  checks), or when the command of a `cmd` step is killed by a signal Garage did not send (see Step
-  execution). The runner then sets its `next_process_at` to now + 30 seconds and changes nothing
-  else: the task stays `ACTIVE`, and status, passed steps, target step, properties, name, and
-  project are kept.
+- A task is postponed when the project directory of its step or hook cannot be found or a queue
+  lock fails (see Start checks), or when the command of a `cmd` step or hook is killed by a signal
+  Garage did not send (see Step execution). The runner then sets its `next_process_at` to now + 30
+  seconds and changes nothing else: the task stays `ACTIVE`, and status, passed steps, target step,
+  properties, name, and project are kept.
 - A postponed task is picked again at the first poll at or after its `next_process_at` and runs the
-  start checks again. A task postponed after a killed command runs the same step again.
+  start checks again. A task postponed after a killed command runs the same step again. A postponed
+  step run starts again from its first `before` hook.
 - `next_process_at` is never set from the CLI. `tasks update` and `tasks set-property` keep it, also
   when `tasks update` changes the status: a postponed task set to `DRAFT` and back to `ACTIVE` still
   waits until its `next_process_at`.
@@ -206,56 +307,90 @@ step runs.
   `claude-opus-6-0`, `opus`). When a `claude` step runs, a blank or non-string `model` override
   makes the task `DRAFT` with an error naming the override key (`model` or `<step>.model`).
 - When a `claude` step runs, an unknown effort override makes the task `DRAFT`.
+- Overrides of a `claude` hook are resolved the same way, with `<hook>.model` and `<hook>.effort`
+  for the hook's own step name. An invalid override makes the task `CANCELLED` when the hook runs.
 
 ##### Git worktree
 
 The `git_worktree` top-level key of the task properties names a git worktree for Claude to create
 and work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT` when a `claude`
-step runs. A `cmd` step ignores `git_worktree`: it runs in the project directory, and an invalid
-name does not make the task `DRAFT`. `git_worktree` stays a template variable for every step.
+step runs and `CANCELLED` when a `claude` hook runs. A `cmd` step ignores `git_worktree`: it runs in
+the project directory, and an invalid name does not make the task `DRAFT`. `git_worktree` stays a
+template variable for every step.
 
 ##### Logging
 
-The server logs task lifecycle and step lifecycle lines. `<task>` is `task <id> '<name>'` or
-`task <id>` when the task has no name. `<outcome>` is the result of the step: `success`,
-`exit code <n>`, `signal <n>`, `unknown exit status`, `interrupted`, or the error text.
+The server logs task lifecycle, step lifecycle and hook lifecycle lines. `<task>` is
+`task <id> '<name>'` or `task <id>` when the task has no name. `<outcome>` is the result of the
+step or hook: `success`, `exit code <n>`, `signal <n>`, `unknown exit status`, `interrupted`, or the
+error text. In hook lines `<step>` is the step that lists the hook; for a nested hook, it is the
+hook that lists it.
 
 - Task run starts: `<task>: started, target step '<target>'`.
 - Step starts: `<task>: step '<step>' started`.
-- Step finishes, result saved: `<task>: step '<step>' finished: <outcome>`.
+- Step finishes: `<task>: step '<step>' finished: <outcome>`. It is logged when the step itself
+  ends, before its `after` hooks run.
+- Step skipped: `<task>: step '<step>' skipped: condition '<expression>' is false`.
+- Step condition error: `<task>: step '<step>' condition '<expression>' failed: <error>`.
 - Step crashes: `<task>: step '<step>' crashed`.
+- Hook starts: `<task>: hook '<hook>' of step '<step>' started`.
+- Hook finishes: `<task>: hook '<hook>' of step '<step>' finished: <outcome>`.
+- Hook skipped: `<task>: hook '<hook>' of step '<step>' skipped: condition '<expression>' is
+  false`.
+- Hook condition error: `<task>: hook '<hook>' of step '<step>' condition '<expression>' failed:
+  <error>`.
+- Hook crashes: `<task>: hook '<hook>' of step '<step>' crashed`.
 - Step finishes, result discarded: `<task>: step '<step>' finished: <outcome>, task changed during
   the run, result discarded`.
-- Step finishes, result cannot be saved: `<task>: step '<step>' finished: <outcome>, failed to save
-  the result after <n> attempts: <error>`.
-- Save retry: `<task>: step '<step>' finished: <outcome>, failed to save (attempt <i>/<n>):
-  <error>`.
-- Claude output header: `<task>: step '<step>' claude output`.
-- Command output header: `<task>: step '<step>' cmd output`.
+- Result cannot be saved: `<task>: <line>, failed to save the result after <n> attempts: <error>`,
+  where `<line>` is the step or hook finish line, or the step skipped line, without `<task>: `.
+- Save retry: `<task>: <line>, failed to save (attempt <i>/<n>): <error>`.
+- Claude output header: `<task>: step '<step>' claude output`, or
+  `<task>: hook '<hook>' of step '<step>' claude output` for a hook.
+- Command output header: `<task>: step '<step>' cmd output`, or
+  `<task>: hook '<hook>' of step '<step>' cmd output` for a hook.
 - Target step passed: `<task>: finished, now FINISHED: target step '<target>' passed`.
-- Step failed: `<task>: finished, now DRAFT: step '<step>' failed` (a `claude` step, or a failed
-  start check of any step).
-- Command failed: `<task>: finished, now CANCELLED: step '<step>' failed`.
+- Step failed: `<task>: finished, now CANCELLED: step '<step>' failed` for a failed `claude` or
+  `cmd` step process; `<task>: finished, now DRAFT: step '<step>' failed` for a failed start check
+  or condition error of the step.
 - Step crashed: `<task>: finished, now DRAFT: step '<step>' crashed`.
+- Hook failed (any failure except a crash): `<task>: finished, now CANCELLED: hook '<hook>' of step
+  '<step>' failed`.
+- Hook crashed: `<task>: finished, now CANCELLED: hook '<hook>' of step '<step>' crashed`.
 - Status changed during the run: `<task>: finished, now <STATUS>: status changed during step
-  '<step>'`.
-- Server stopped during the step: `<task>: stopped, still ACTIVE: step '<step>' interrupted`.
+  '<step>'`, or `... status changed during hook '<hook>' of step '<step>'` when the change is
+  found after a hook.
+- Server stopped during the step: `<task>: stopped, still ACTIVE: step '<step>' interrupted`. It is
+  also logged when a graceful stop ends a step run after a `before` hook, before the step starts.
+- Server stopped during a hook: `<task>: stopped, still ACTIVE: hook '<hook>' of step '<step>'
+  interrupted`.
 - Command killed by a signal Garage did not send: `<task>: stopped, still ACTIVE: step '<step>'
-  killed by a signal, postponed`.
+  killed by a signal, postponed`, or `<task>: stopped, still ACTIVE: hook '<hook>' of step
+  '<step>' killed by a signal, postponed` for a hook.
+- Hook postponed after the step run has started: `<task>: stopped, still ACTIVE: hook '<hook>' of
+  step '<step>' postponed`.
+- Step postponed by its start checks after its `before` hooks ran: `<task>: stopped, still ACTIVE:
+  step '<step>' postponed`.
 
-A postponement is not logged. It does not start a task run and does not end one: no task start line
-and no step start line are logged for the postponed attempt. They are logged when the step actually
+The task start line and the step start line are logged when the first process of the step run
+starts (the first hook or the step that passes its start checks), when the step is skipped, or when
+the step run fails before any process starts. Skipped hooks and grouping hooks before that point
+are logged right after these lines. A step run postponed before anything started logs nothing: a
+postponement then does not start a task run and does not end one, and no task start line and no
+step start line are logged for the postponed attempt. They are logged when the step run actually
 starts after the start checks pass.
 
 A grouping step logs the usual step start line and `step '<step>' finished: success`, without an
-output header.
+output header. A grouping hook logs its hook start line and `hook '<hook>' of step '<step>'
+finished: success`.
 
 A task run starts when the server begins the first step of a task and ends when the target step
-passes, a step fails or crashes, the task status changes during a step, the server stops during a
-step, or a command is killed by a signal. A dependency that passes, including a grouping step, does
-not end the run; the next step continues the same run without
-a new task start line. After a restart, the first step of an active task begins a new run. A
-discarded result or a result that cannot be saved does not end the run.
+passes, a step or hook fails or crashes, the task status changes during a step run, the server
+stops during a step run, a command is killed by a signal, or a step run is postponed after it has
+started. A dependency that passes, including a grouping step or a step skipped by its `when`, does
+not end the run; the next step continues the same run without a new task start line. After a
+restart, the first step of an active task begins a new run. A discarded result or a result that
+cannot be saved does not end the run.
 
 ##### Step execution
 
@@ -269,8 +404,11 @@ mode with `auto` permission mode in the project directory, using the model and e
 the step (see Task overrides) and the task's `git_worktree` (see Git worktree). The model is passed
 to Claude Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage,
 decides whether it exists. A step whose model Claude Code rejects fails like any other failed step.
-Exit code 0 is success; any other outcome fails the step and makes the task `DRAFT`. Its output is
-printed after the step under the Claude output header.
+Exit code 0 is success; any other outcome (a non-zero exit code, a signal, an unknown exit status,
+or a failure to start, including a project directory that disappeared after the start checks)
+fails the step and makes the task `CANCELLED`, keeping its passed steps, like a failed `cmd` step.
+This applies to every `claude` step, as a dependency or as the target step, with or without hooks.
+Its output is printed after the step under the Claude output header.
 
 **`cmd` step.** The server renders the `cmd` template with the same variables as a Claude prompt.
 Rendered values are inserted as they are, without shell escaping. The executor runs the rendered
@@ -292,9 +430,13 @@ is printed when both are empty. Output is not streamed while the command runs.
   for the command to finish and saves its result. A crash makes the task `DRAFT`, as for a
   `claude` step. The result is saved with the same transactional rules as a `claude` step.
 
+A `claude` or `cmd` step that runs as a hook has the same executor, but every failure of it makes
+the task `CANCELLED` (see Hook outcomes).
+
 **Grouping step.** When the runner reaches a grouping step, all its dependencies have passed. The
-step completes at once without starting any process: it is added to the passed steps, and the task
-becomes `FINISHED` if it is the target step, otherwise it stays `ACTIVE`.
+step completes at once without starting any process: after its `after` hooks succeed it is added to
+the passed steps, and the task becomes `FINISHED` if it is the target step, otherwise it stays
+`ACTIVE`. A grouping step used as a hook completes at once and counts as succeeded.
 
 ##### CLI
 
@@ -365,7 +507,7 @@ Output: Workflow model
 
 The workflow file has `[[steps]]` and an optional `[properties]` block. Each step names its
 executor in its own block, `[steps.claude]` or `[steps.cmd]`; a step with neither block is a
-grouping step.
+grouping step. A step can list hooks in `before` and `after` and conditions in `when`.
 
 ```toml
 [[steps]]
@@ -386,6 +528,31 @@ cmd = "git checkout {{ git.target_branch }}"
 [[steps]]
 name = "fast_development"
 dependencies = ["prd", "implement_prd", "verify_quality"]
+
+[[steps]]
+name = "review_spec"
+before = ["prepare_environment", "checkout_branch", "detect_spec"]
+when = ["spec.exists == 'true'"]
+after = ["log_changes", "verify_review"]
+
+[steps.claude]
+prompt = "/review-spec {{ spec_file }}"
+
+[[steps]]
+name = "detect_spec"
+
+[steps.cmd]
+cmd = """
+if [ -f '{{ spec_file }}' ]; then found=true; else found=false; fi
+garage tasks set-property --id {{ garage.task_id }} --key spec.exists "$found" > /dev/null
+"""
+
+[[steps]]
+name = "create_worktree"
+when = ["git_worktree is defined"]
+
+[steps.cmd]
+cmd = "git worktree add '.claude/worktrees/{{ git_worktree }}'"
 ```
 
 Step keys (any other key, including the step-level `prompt`, `model` and `effort` of earlier
@@ -400,11 +567,33 @@ versions, is rejected):
   only), or an entry with invalid template syntax is a validation error naming the step, reported
   together with the other workflow violations. Queues cannot be set from task properties or
   `[properties]`. A grouping step may list queues under the same rules; they are ignored.
+- `before` (opt, default empty) - list of step names run right before the step as hooks (see Step
+  hooks and conditions). They prepare everything the step needs and may set task properties for
+  `when`.
+- `when` (opt, default empty) - list of `minijinja` expressions over the task properties, checked
+  after the `before` hooks. All of them must be true for the step to run; if any is false, the step
+  is skipped and counted as passed.
+- `after` (opt, default empty) - list of step names run right after the step as hooks, only when it
+  ran and succeeded. They log and verify the step's work.
 - `claude` (opt) - the `[steps.claude]` block.
 - `cmd` (opt) - the `[steps.cmd]` block.
 
 A step with both `[steps.claude]` and `[steps.cmd]` is a validation error naming the step, reported
 together with the other workflow violations.
+
+Hooks and conditions are validated for every kind of step and reported together with the other
+workflow violations:
+
+- Each `before` and `after` entry must name an existing step. A value that is not an array, an entry
+  that is not a string, or an unknown step name is a validation error naming the step.
+- A step must not reach itself through hook references (e.g. `a.before = ["a"]`, or
+  `a.after = ["b"]` and `b.before = ["a"]`). Such a hook cycle is a validation error naming the
+  steps. Dependencies do not count for hook cycles.
+- A step may be listed more than once in `before` or `after`; each entry runs.
+- Each `when` entry must be a non-blank string with valid `minijinja` expression syntax. A value
+  that is not an array, an entry that is not a string, a blank entry (empty or whitespace only), or
+  an entry with invalid syntax is a validation error naming the step.
+- Hooks and conditions cannot be set from task properties or `[properties]`.
 
 `[steps.claude]` keys (any other key is rejected):
 
@@ -476,6 +665,10 @@ Use `minijinja` library.
 - A missing variable makes the task `DRAFT`.
 - Step `queues` entries and the `cmd` of a `[steps.cmd]` block are rendered with the same variables
   as the step prompt. A missing variable in them makes the task `DRAFT` too.
+- Step `when` expressions are evaluated with the same variables as the step prompt (see Step hooks
+  and conditions).
+- A missing variable in a hook's prompt, command or queue names makes the task `CANCELLED` (see
+  Hook outcomes).
 
 #### Garage storage
 

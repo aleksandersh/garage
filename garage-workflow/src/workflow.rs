@@ -24,6 +24,9 @@ pub struct Step {
     executor: Option<StepExecutor>,
     dependencies: Vec<String>,
     queues: Vec<String>,
+    before: Vec<String>,
+    when: Vec<String>,
+    after: Vec<String>,
 }
 
 impl Step {
@@ -41,6 +44,18 @@ impl Step {
 
     pub fn queues(&self) -> &[String] {
         &self.queues
+    }
+
+    pub fn before(&self) -> &[String] {
+        &self.before
+    }
+
+    pub fn when(&self) -> &[String] {
+        &self.when
+    }
+
+    pub fn after(&self) -> &[String] {
+        &self.after
     }
 }
 
@@ -173,11 +188,66 @@ pub enum Violation {
     },
     #[error("dependencies form a cycle: {}", cycle_path(.0))]
     DependencyCycle(Vec<String>),
+    #[error("{step}: {kind} must be an array of step names, got {value_type}")]
+    HooksNotArray {
+        step: StepRef,
+        kind: HookKind,
+        value_type: &'static str,
+    },
+    #[error("{step}: {kind} hook #{position} must be a string, got {value_type}")]
+    HookNotString {
+        step: StepRef,
+        kind: HookKind,
+        position: usize,
+        value_type: &'static str,
+    },
+    #[error("{step}: {kind} hook '{hook}' does not match any step name")]
+    UnknownHook {
+        step: StepRef,
+        kind: HookKind,
+        hook: String,
+    },
+    #[error("hooks form a cycle: {}", cycle_path(.0))]
+    HookCycle(Vec<String>),
+    #[error("{step}: when must be an array of strings, got {value_type}")]
+    ConditionsNotArray {
+        step: StepRef,
+        value_type: &'static str,
+    },
+    #[error("{step}: condition #{position} must be a string, got {value_type}")]
+    ConditionNotString {
+        step: StepRef,
+        position: usize,
+        value_type: &'static str,
+    },
+    #[error("{step}: condition #{position} must contain a non-whitespace character")]
+    BlankCondition { step: StepRef, position: usize },
+    #[error("{step}: condition '{condition}' has invalid expression syntax: {message}")]
+    InvalidCondition {
+        step: StepRef,
+        condition: String,
+        message: String,
+    },
     #[error("properties.{key}: {problem}")]
     InvalidProperty {
         key: String,
         problem: PropertyProblem,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookKind {
+    Before,
+    After,
+}
+
+impl fmt::Display for HookKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Before => "before",
+            Self::After => "after",
+        })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -196,6 +266,9 @@ struct StepEntry {
     #[serde(default)]
     dependencies: Vec<String>,
     queues: Option<toml::Value>,
+    before: Option<toml::Value>,
+    when: Option<toml::Value>,
+    after: Option<toml::Value>,
     claude: Option<ClaudeEntry>,
     cmd: Option<CmdEntry>,
 }
@@ -328,18 +401,32 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
             }
         }
         let queues = validate_queues(entry.queues.as_ref(), &step, &mut violations);
+        let before = validate_hooks(
+            entry.before.as_ref(),
+            HookKind::Before,
+            &first_by_name,
+            &step,
+            &mut violations,
+        );
+        let when = validate_conditions(entry.when.as_ref(), &step, &mut violations);
+        let after = validate_hooks(
+            entry.after.as_ref(),
+            HookKind::After,
+            &first_by_name,
+            &step,
+            &mut violations,
+        );
         steps.push(Step {
             name: entry.name.clone(),
             executor,
             dependencies: entry.dependencies.clone(),
             queues,
+            before,
+            when,
+            after,
         });
     }
-    violations.extend(
-        find_dependency_cycles(&entries, &first_by_name)
-            .into_iter()
-            .map(Violation::DependencyCycle),
-    );
+    violations.extend(cycle_violations(&steps, &first_by_name));
     if violations.is_empty() {
         Ok(Workflow {
             steps,
@@ -463,6 +550,117 @@ fn validate_queues(
     queues
 }
 
+fn cycle_violations(steps: &[Step], first_by_name: &HashMap<&str, usize>) -> Vec<Violation> {
+    let names: Vec<&str> = steps.iter().map(|step| step.name.as_str()).collect();
+    let dependencies: Vec<Vec<&str>> = steps
+        .iter()
+        .map(|step| step.dependencies.iter().map(String::as_str).collect())
+        .collect();
+    let hooks: Vec<Vec<&str>> = steps
+        .iter()
+        .map(|step| {
+            step.before
+                .iter()
+                .chain(&step.after)
+                .map(String::as_str)
+                .collect()
+        })
+        .collect();
+    let dependency_cycles = find_cycles(&names, &dependencies, first_by_name)
+        .into_iter()
+        .map(Violation::DependencyCycle);
+    let hook_cycles = find_cycles(&names, &hooks, first_by_name)
+        .into_iter()
+        .map(Violation::HookCycle);
+    dependency_cycles.chain(hook_cycles).collect()
+}
+
+fn validate_hooks(
+    value: Option<&toml::Value>,
+    kind: HookKind,
+    first_by_name: &HashMap<&str, usize>,
+    step: &StepRef,
+    violations: &mut Vec<Violation>,
+) -> Vec<String> {
+    let entries = match value {
+        None => return Vec::new(),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(other) => {
+            violations.push(Violation::HooksNotArray {
+                step: step.clone(),
+                kind,
+                value_type: other.type_str(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut hooks = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let toml::Value::String(hook) = entry else {
+            violations.push(Violation::HookNotString {
+                step: step.clone(),
+                kind,
+                position: index + 1,
+                value_type: entry.type_str(),
+            });
+            continue;
+        };
+        if !first_by_name.contains_key(hook.as_str()) {
+            violations.push(Violation::UnknownHook {
+                step: step.clone(),
+                kind,
+                hook: hook.clone(),
+            });
+        }
+        hooks.push(hook.clone());
+    }
+    hooks
+}
+
+fn validate_conditions(
+    value: Option<&toml::Value>,
+    step: &StepRef,
+    violations: &mut Vec<Violation>,
+) -> Vec<String> {
+    let entries = match value {
+        None => return Vec::new(),
+        Some(toml::Value::Array(entries)) => entries,
+        Some(other) => {
+            violations.push(Violation::ConditionsNotArray {
+                step: step.clone(),
+                value_type: other.type_str(),
+            });
+            return Vec::new();
+        }
+    };
+    let mut conditions = Vec::with_capacity(entries.len());
+    for (index, entry) in entries.iter().enumerate() {
+        let position = index + 1;
+        let toml::Value::String(condition) = entry else {
+            violations.push(Violation::ConditionNotString {
+                step: step.clone(),
+                position,
+                value_type: entry.type_str(),
+            });
+            continue;
+        };
+        if is_blank(condition) {
+            violations.push(Violation::BlankCondition {
+                step: step.clone(),
+                position,
+            });
+        } else if let Err(err) = Environment::new().compile_expression(condition) {
+            violations.push(Violation::InvalidCondition {
+                step: step.clone(),
+                condition: condition.clone(),
+                message: template_error_message(&err, "condition"),
+            });
+        }
+        conditions.push(condition.clone());
+    }
+    conditions
+}
+
 fn first_index_by_name(entries: &[StepEntry]) -> HashMap<&str, usize> {
     let mut first_by_name = HashMap::new();
     for (index, entry) in entries.iter().enumerate() {
@@ -480,67 +678,61 @@ enum Color {
     Black,
 }
 
-fn find_dependency_cycles(
-    entries: &[StepEntry],
+fn find_cycles(
+    names: &[&str],
+    edges: &[Vec<&str>],
     first_by_name: &HashMap<&str, usize>,
 ) -> Vec<Vec<String>> {
-    let mut color = vec![Color::White; entries.len()];
-    let mut cycles = Vec::new();
-    for start in 0..entries.len() {
-        if color[start] == Color::White {
-            let mut path = Vec::new();
-            dfs_dependencies(
-                entries,
-                first_by_name,
-                start,
-                &mut color,
-                &mut path,
-                &mut cycles,
-            );
+    let mut search = CycleSearch {
+        names,
+        edges,
+        first_by_name,
+        color: vec![Color::White; names.len()],
+        path: Vec::new(),
+        cycles: Vec::new(),
+    };
+    for start in 0..names.len() {
+        if search.color[start] == Color::White {
+            search.visit(start);
         }
     }
-    cycles
+    search.cycles
 }
 
-fn dfs_dependencies(
-    entries: &[StepEntry],
-    first_by_name: &HashMap<&str, usize>,
-    node: usize,
-    color: &mut [Color],
-    path: &mut Vec<usize>,
-    cycles: &mut Vec<Vec<String>>,
-) {
-    color[node] = Color::Gray;
-    path.push(node);
-    for dependency_name in &entries[node].dependencies {
-        if let Some(&dependency_index) = first_by_name.get(dependency_name.as_str()) {
-            match color[dependency_index] {
-                Color::White => {
-                    dfs_dependencies(
-                        entries,
-                        first_by_name,
-                        dependency_index,
-                        color,
-                        path,
-                        cycles,
-                    );
-                }
+struct CycleSearch<'a> {
+    names: &'a [&'a str],
+    edges: &'a [Vec<&'a str>],
+    first_by_name: &'a HashMap<&'a str, usize>,
+    color: Vec<Color>,
+    path: Vec<usize>,
+    cycles: Vec<Vec<String>>,
+}
+
+impl CycleSearch<'_> {
+    fn visit(&mut self, node: usize) {
+        self.color[node] = Color::Gray;
+        self.path.push(node);
+        for name in &self.edges[node] {
+            let Some(&next) = self.first_by_name.get(name) else {
+                continue;
+            };
+            match self.color[next] {
+                Color::White => self.visit(next),
                 Color::Gray => {
-                    if let Some(cycle_start) = path.iter().position(|&i| i == dependency_index) {
-                        cycles.push(
-                            path[cycle_start..]
-                                .iter()
-                                .map(|&i| entries[i].name.clone())
-                                .collect(),
-                        );
+                    if let Some(cycle_start) = self.path.iter().position(|&i| i == next) {
+                        let cycle = self.path[cycle_start..]
+                            .iter()
+                            .map(|&i| self.names[i].to_owned())
+                            .collect();
+                        self.cycles.push(cycle);
                     }
                 }
                 Color::Black => {}
             }
         }
+        self.path.pop();
+        self.color[node] = Color::Black;
     }
-    path.pop();
-    color[node] = Color::Black;
 }
 
 fn is_blank(text: &str) -> bool {
@@ -2083,6 +2275,297 @@ dependencies = ["prd", "implement_prd", "verify_quality"]
                     dependency: "nowhere".to_owned(),
                 },
                 Violation::DependencyCycle(vec!["group".to_owned(), "run".to_owned()]),
+            ]
+        );
+    }
+
+    const HOOKS: &str = r#"
+[[steps]]
+name = "review_spec"
+before = ["prepare_environment", "checkout_branch", "detect_spec"]
+when = ["spec.exists == 'true'"]
+after = ["log_changes", "verify_review"]
+[steps.claude]
+prompt = "/review-spec {{ spec_file }}"
+
+[[steps]]
+name = "prepare_environment"
+cmd.cmd = "./prepare.sh"
+
+[[steps]]
+name = "checkout_branch"
+cmd.cmd = "git checkout"
+
+[[steps]]
+name = "detect_spec"
+cmd.cmd = "./detect.sh"
+
+[[steps]]
+name = "log_changes"
+dependencies = ["detect_spec"]
+
+[[steps]]
+name = "verify_review"
+before = ["detect_spec", "detect_spec"]
+claude.prompt = "/verify"
+
+[[steps]]
+name = "create_worktree"
+when = ["git_worktree is defined"]
+cmd.cmd = "git worktree add '.claude/worktrees/{{ git_worktree }}'"
+"#;
+
+    fn with_hooks(keys: &str) -> String {
+        format!(
+            "[[steps]]\nname = \"a\"\n{keys}\n\n[[steps]]\nname = \"verify\"\ncmd.cmd = \"x\"\n"
+        )
+    }
+
+    #[test]
+    fn parses_hooks_and_conditions_in_declared_order() {
+        let workflow = parse(HOOKS);
+
+        let review = workflow.step("review_spec").unwrap();
+        assert_eq!(
+            review.before(),
+            ["prepare_environment", "checkout_branch", "detect_spec"]
+        );
+        assert_eq!(review.when(), ["spec.exists == 'true'"]);
+        assert_eq!(review.after(), ["log_changes", "verify_review"]);
+        assert_eq!(
+            workflow.step("verify_review").unwrap().before(),
+            ["detect_spec", "detect_spec"]
+        );
+        assert_eq!(
+            workflow.step("create_worktree").unwrap().when(),
+            ["git_worktree is defined"]
+        );
+    }
+
+    #[test]
+    fn steps_without_hooks_and_conditions_have_none() {
+        let workflow = parse(EXECUTORS);
+
+        for step in workflow.steps() {
+            assert!(step.before().is_empty(), "{}", step.name());
+            assert!(step.when().is_empty(), "{}", step.name());
+            assert!(step.after().is_empty(), "{}", step.name());
+        }
+        let empty = parse(&with_hooks("before = []\nwhen = []\nafter = []"));
+        let step = empty.step("a").unwrap();
+        assert!(step.before().is_empty() && step.when().is_empty() && step.after().is_empty());
+    }
+
+    #[test]
+    fn hooks_are_not_dependencies() {
+        let workflow = parse(HOOKS);
+
+        assert_eq!(
+            dependency_names(&workflow, "review_spec"),
+            Vec::<String>::new()
+        );
+        assert_eq!(dependency_names(&workflow, "log_changes"), ["detect_spec"]);
+    }
+
+    #[test]
+    fn rejects_unknown_hooks_together_with_other_violations() {
+        let source = [
+            "[[steps]]\nname = \"a\"\nbefore = [\"missing\", \"b\"]\nafter = [\"gone\"]\nclaude.prompt = \"\"\n\n".to_owned(),
+            step("b", "Hi"),
+        ]
+        .concat();
+
+        let violations = violations(&source);
+
+        assert_eq!(
+            violations,
+            [
+                Violation::BlankPrompt(at(1, "a")),
+                Violation::UnknownHook {
+                    step: at(1, "a"),
+                    kind: HookKind::Before,
+                    hook: "missing".to_owned(),
+                },
+                Violation::UnknownHook {
+                    step: at(1, "a"),
+                    kind: HookKind::After,
+                    hook: "gone".to_owned(),
+                },
+            ]
+        );
+        assert_eq!(
+            violations[1].to_string(),
+            "step #1 'a': before hook 'missing' does not match any step name"
+        );
+        assert_eq!(
+            violations[2].to_string(),
+            "step #1 'a': after hook 'gone' does not match any step name"
+        );
+    }
+
+    #[test]
+    fn rejects_hooks_that_are_not_an_array_of_strings() {
+        let found = violations(&with_hooks("after = \"verify\"\nbefore = [\"verify\", 1]"));
+
+        assert_eq!(
+            found,
+            [
+                Violation::HookNotString {
+                    step: at(1, "a"),
+                    kind: HookKind::Before,
+                    position: 2,
+                    value_type: "integer",
+                },
+                Violation::HooksNotArray {
+                    step: at(1, "a"),
+                    kind: HookKind::After,
+                    value_type: "string",
+                },
+            ]
+        );
+        assert_eq!(
+            found[0].to_string(),
+            "step #1 'a': before hook #2 must be a string, got integer"
+        );
+        assert_eq!(
+            found[1].to_string(),
+            "step #1 'a': after must be an array of step names, got string"
+        );
+        assert_eq!(
+            violations(&with_hooks("after = [1]")),
+            [Violation::HookNotString {
+                step: at(1, "a"),
+                kind: HookKind::After,
+                position: 1,
+                value_type: "integer",
+            }]
+        );
+    }
+
+    #[test]
+    fn rejects_hook_cycles_naming_the_steps() {
+        let found = violations(
+            "[[steps]]\nname = \"a\"\nbefore = [\"b\"]\n\n[[steps]]\nname = \"b\"\nafter = [\"a\"]\ncmd.cmd = \"x\"\n",
+        );
+
+        assert_eq!(
+            found,
+            [Violation::HookCycle(vec!["a".to_owned(), "b".to_owned()])]
+        );
+        assert_eq!(
+            found[0].to_string(),
+            "hooks form a cycle: 'a' -> 'b' -> 'a'"
+        );
+        assert_eq!(
+            violations("[[steps]]\nname = \"a\"\nbefore = [\"a\"]\n"),
+            [Violation::HookCycle(vec!["a".to_owned()])]
+        );
+    }
+
+    #[test]
+    fn hooks_and_dependencies_on_the_same_steps_are_no_cycle() {
+        let workflow = parse(
+            "[[steps]]\nname = \"a\"\nbefore = [\"b\"]\n\n[[steps]]\nname = \"b\"\ndependencies = [\"a\"]\ncmd.cmd = \"x\"\n",
+        );
+
+        assert_eq!(workflow.step("a").unwrap().before(), ["b"]);
+    }
+
+    #[test]
+    fn rejects_blank_and_invalid_conditions() {
+        let violations = violations(&with_hooks(
+            "when = [\"  \", \"spec.exists ==\", \"ok\", 1]",
+        ));
+
+        assert_eq!(violations.len(), 3, "{violations:?}");
+        assert_eq!(
+            violations[0],
+            Violation::BlankCondition {
+                step: at(1, "a"),
+                position: 1,
+            }
+        );
+        assert!(
+            matches!(
+                &violations[1],
+                Violation::InvalidCondition { step, condition, .. }
+                    if *step == at(1, "a") && condition == "spec.exists =="
+            ),
+            "{violations:?}"
+        );
+        assert_eq!(
+            violations[2],
+            Violation::ConditionNotString {
+                step: at(1, "a"),
+                position: 4,
+                value_type: "integer",
+            }
+        );
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'a': condition #1 must contain a non-whitespace character"
+        );
+        assert!(
+            violations[1].to_string().starts_with(
+                "step #1 'a': condition 'spec.exists ==' has invalid expression syntax: "
+            ),
+            "{}",
+            violations[1]
+        );
+    }
+
+    #[test]
+    fn rejects_conditions_that_are_not_an_array() {
+        let violations = violations(&with_hooks("when = \"ok\""));
+
+        assert_eq!(
+            violations,
+            [Violation::ConditionsNotArray {
+                step: at(1, "a"),
+                value_type: "string",
+            }]
+        );
+        assert_eq!(
+            violations[0].to_string(),
+            "step #1 'a': when must be an array of strings, got string"
+        );
+    }
+
+    #[test]
+    fn hook_and_condition_violations_are_reported_with_the_others() {
+        let source = [
+            "[properties]\neffort = \"extreme\"\n\n".to_owned(),
+            "[[steps]]\nname = \"a\"\nbefore = [\"x\"]\nwhen = [\"\"]\ndependencies = [\"y\"]\n\n"
+                .to_owned(),
+            "[[steps]]\nname = \"b\"\nafter = [\"b\"]\nqueues = [\"\"]\n\n".to_owned(),
+        ]
+        .concat();
+
+        assert_eq!(
+            violations(&source),
+            [
+                Violation::InvalidProperty {
+                    key: "effort".to_owned(),
+                    problem: PropertyProblem::Effort(ParseEffortError::new("extreme".to_owned())),
+                },
+                Violation::UnknownDependency {
+                    step: at(1, "a"),
+                    dependency: "y".to_owned(),
+                },
+                Violation::UnknownHook {
+                    step: at(1, "a"),
+                    kind: HookKind::Before,
+                    hook: "x".to_owned(),
+                },
+                Violation::BlankCondition {
+                    step: at(1, "a"),
+                    position: 1,
+                },
+                Violation::BlankQueue {
+                    step: at(2, "b"),
+                    position: 1,
+                },
+                Violation::HookCycle(vec!["b".to_owned()]),
             ]
         );
     }

@@ -3,6 +3,7 @@ mod properties;
 mod queues;
 mod runner;
 mod server;
+mod step_run;
 
 pub use garage_executor::CancelSignal;
 pub use pool::{Event, EventSource, ReloadResult, Stop};

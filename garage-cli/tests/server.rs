@@ -13,7 +13,7 @@ use support::{
 };
 use tempfile::TempDir;
 
-const WAIT_FOR_SIGNAL: &str = r#"touch "$dir/ready"; exec sleep 30"#;
+const WAIT_FOR_SIGNAL: &str = r#"trap 'exit 130' INT; touch "$dir/ready"; exec sleep 30"#;
 const WAIT_FOR_RELEASE: &str =
     r#"touch "$dir/ready"; while [ ! -e "$dir/release" ]; do sleep 0.05; done"#;
 const GREETING: &str = "My name is Alex. What is yours?";
@@ -462,7 +462,7 @@ async fn model_rejected_by_claude_fails_the_step() {
     let task = f.task(Some("code"), None).await;
     let server = f.spawn_with_interval(1, &[]);
 
-    let drafted = f.wait_for(task.id, TaskStatus::Draft, "code").await;
+    let cancelled = f.wait_for(task.id, TaskStatus::Cancelled, "code").await;
 
     let stderr = stderr(&server.stop().await);
     assert!(
@@ -470,14 +470,14 @@ async fn model_rejected_by_claude_fails_the_step() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("task 1: finished, now DRAFT: step 'prd' failed"),
+        stderr.contains("task 1: finished, now CANCELLED: step 'prd' failed"),
         "{stderr}"
     );
     assert_eq!(
         f.runs(),
         ["-p --model claude-opus-9-9 --effort xhigh --permission-mode auto"]
     );
-    assert_eq!(drafted.passed_steps, Vec::<String>::new());
+    assert_eq!(cancelled.passed_steps, Vec::<String>::new());
 }
 
 #[tokio::test]
@@ -788,7 +788,7 @@ async fn runs_dependencies_in_order_before_target_step() {
 }
 
 #[tokio::test]
-async fn failed_dependency_drafts_task_keeping_passed_steps() {
+async fn failed_dependency_cancels_task_keeping_passed_steps() {
     let f = Fixture::new(&format!(
         r#"if [ "$prompt" = "{CHECKOUT_BRANCH}" ] && [ ! -e "$dir/failed" ]; then touch "$dir/failed"; exit 3; fi"#
     ))
@@ -797,8 +797,10 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
     let task = f.task(Some("write_code"), feature()).await;
     let server = f.spawn_with_interval(1, &[]);
 
-    let drafted = f.wait_for(task.id, TaskStatus::Draft, "write_code").await;
-    assert_eq!(drafted.passed_steps, ["create_worktree"]);
+    let cancelled = f
+        .wait_for(task.id, TaskStatus::Cancelled, "write_code")
+        .await;
+    assert_eq!(cancelled.passed_steps, ["create_worktree"]);
     f.storage
         .update_task(TaskUpdate {
             id: task.id,
@@ -816,7 +818,7 @@ async fn failed_dependency_drafts_task_keeping_passed_steps() {
         stripped.contains(concat!(
             "task 1: step 'checkout_branch' started\n",
             "task 1: step 'checkout_branch' finished: exit code 3\n",
-            "task 1: finished, now DRAFT: step 'checkout_branch' failed\n",
+            "task 1: finished, now CANCELLED: step 'checkout_branch' failed\n",
         )),
         "{stripped}"
     );
@@ -1289,12 +1291,12 @@ async fn runs_prompt_without_variables_when_properties_are_missing() {
 }
 
 #[tokio::test]
-async fn non_zero_exit_drafts_task_on_its_step() {
+async fn non_zero_exit_cancels_task_on_its_step() {
     let f = Fixture::new("exit 3").await;
     let task = f.task(Some("greeting"), alex()).await;
     let server = f.spawn_with_interval(1, &[]);
 
-    f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
+    f.wait_for(task.id, TaskStatus::Cancelled, "greeting").await;
 
     let stderr = stderr(&server.stop().await);
     assert!(
@@ -1302,14 +1304,14 @@ async fn non_zero_exit_drafts_task_on_its_step() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("task 1: finished, now DRAFT: step 'greeting' failed"),
+        stderr.contains("task 1: finished, now CANCELLED: step 'greeting' failed"),
         "{stderr}"
     );
     assert_eq!(f.prompts(), [GREETING]);
 }
 
 #[tokio::test]
-async fn missing_claude_drafts_tasks_and_keeps_running() {
+async fn missing_claude_cancels_tasks_and_keeps_running() {
     let f = Fixture::new("").await;
     let empty = TempDir::new().unwrap();
     let one = f.task(Some("farewell"), None).await;
@@ -1321,8 +1323,8 @@ async fn missing_claude_drafts_tasks_and_keeps_running() {
             .env("PATH", empty.path()),
     );
 
-    f.wait_for(one.id, TaskStatus::Draft, "farewell").await;
-    f.wait_for(two.id, TaskStatus::Draft, "greeting").await;
+    f.wait_for(one.id, TaskStatus::Cancelled, "farewell").await;
+    f.wait_for(two.id, TaskStatus::Cancelled, "greeting").await;
 
     assert!(server.is_running());
     let stderr = stderr(&server.stop().await);
@@ -1330,13 +1332,13 @@ async fn missing_claude_drafts_tasks_and_keeps_running() {
 }
 
 #[tokio::test]
-async fn empty_rendered_prompt_drafts_task() {
+async fn empty_rendered_prompt_cancels_task() {
     let f = Fixture::new("").await;
     f.workflow(&step("echo", "{{ user_name }}"));
     let task = f.task(Some("echo"), Some(json!({"user_name": ""}))).await;
     let server = f.spawn_with_interval(1, &[]);
 
-    f.wait_for(task.id, TaskStatus::Draft, "echo").await;
+    f.wait_for(task.id, TaskStatus::Cancelled, "echo").await;
 
     let stderr = stderr(&server.stop().await);
     assert!(!f.started());
@@ -1348,7 +1350,7 @@ async fn reactivated_task_reruns_failed_step() {
     let f = Fixture::new(r#"[ -e "$dir/failed" ] || { touch "$dir/failed"; exit 3; }"#).await;
     let task = f.task(Some("farewell"), None).await;
     let server = f.spawn_with_interval(1, &[]);
-    f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
+    f.wait_for(task.id, TaskStatus::Cancelled, "farewell").await;
 
     f.storage
         .update_task(TaskUpdate {
@@ -1581,13 +1583,13 @@ async fn double_esc_saves_failure_of_running_step_then_exits() {
         "{stderr}"
     );
     assert!(
-        stderr.contains("task 1: finished, now DRAFT: step 'greeting' failed"),
+        stderr.contains("task 1: finished, now CANCELLED: step 'greeting' failed"),
         "{stderr}"
     );
     let saved = f.get(running.id).await;
     assert_eq!(
         (saved.status, saved.target_step.as_deref()),
-        (TaskStatus::Draft, Some("greeting"))
+        (TaskStatus::Cancelled, Some("greeting"))
     );
     assert!(saved.passed_steps.is_empty(), "{:?}", saved.passed_steps);
 }
@@ -1867,7 +1869,8 @@ async fn does_not_run_same_task_twice_concurrently() {
 
 #[tokio::test]
 async fn signal_stops_all_concurrent_tasks() {
-    let f = Fixture::new(r#"touch "$dir/started_${prompt}"; exec sleep 30"#).await;
+    let f =
+        Fixture::new(r#"trap 'exit 130' INT; touch "$dir/started_${prompt}"; exec sleep 30"#).await;
     f.workflow(&step("run", "{{ name }}"));
     let a = f.task(Some("run"), Some(json!({"name": "a"}))).await;
     let b = f.task(Some("run"), Some(json!({"name": "b"}))).await;
@@ -2406,7 +2409,7 @@ async fn task_finish_line_on_failed_dependency() {
     let task = f.task(Some("farewell"), alex()).await;
     let server = f.spawn_with_interval(1, &[]);
 
-    f.wait_for(task.id, TaskStatus::Draft, "farewell").await;
+    f.wait_for(task.id, TaskStatus::Cancelled, "farewell").await;
 
     let stripped = strip_timestamps(&stderr(&server.stop().await));
     assert!(
@@ -2414,7 +2417,7 @@ async fn task_finish_line_on_failed_dependency() {
             "task 1: started, target step 'farewell'\n",
             "task 1: step 'greeting' started\n",
             "task 1: step 'greeting' finished: exit code 3\n",
-            "task 1: finished, now DRAFT: step 'greeting' failed\n",
+            "task 1: finished, now CANCELLED: step 'greeting' failed\n",
         )),
         "{stripped}"
     );
@@ -3141,13 +3144,13 @@ async fn failed_step_frees_its_queue() {
     f.wait_postponed(b.id, b.next_process_at).await;
 
     release(&f, "a");
-    f.wait_for(a.id, TaskStatus::Draft, "run").await;
+    f.wait_for(a.id, TaskStatus::Cancelled, "run").await;
     f.make_ready(b.id).await;
     f.wait_for(b.id, TaskStatus::Finished, "run").await;
 
     let stderr = stderr(&server.stop().await);
     assert!(
-        stderr.contains("task 1: finished, now DRAFT: step 'run' failed"),
+        stderr.contains("task 1: finished, now CANCELLED: step 'run' failed"),
         "{stderr}"
     );
     assert_eq!(f.prompts(), ["a", "b"]);
