@@ -2,6 +2,7 @@ mod effort;
 mod error;
 mod model;
 pub mod named_enum;
+mod permission_mode;
 mod project;
 mod property_key;
 mod storage_config;
@@ -12,6 +13,7 @@ pub use effort::{Effort, ParseEffortError};
 pub use error::format_error;
 pub use model::{Model, ParseModelError};
 pub use named_enum::{NamedEnum, ParseNamedEnumError};
+pub use permission_mode::{ParsePermissionModeError, PermissionMode};
 pub use project::{NewProject, Project, ProjectFilter};
 pub use property_key::{
     EFFORT_PROPERTY, GIT_WORKTREE_PROPERTY, MODEL_PROPERTY, ParsePropertyKeyError, PropertyKey,

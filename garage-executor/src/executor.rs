@@ -5,7 +5,7 @@ use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 
-use garage_common::{Effort, Model, WorktreeName};
+use garage_common::{Effort, Model, PermissionMode, WorktreeName};
 use rustix::process::{Pid, Signal, kill_process};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
@@ -13,7 +13,6 @@ use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const PROGRAM: &str = "claude";
 const SHELL: &str = "/bin/sh";
-const PERMISSION_MODE: &str = "auto";
 const OUTPUT_FORMAT: &str = "stream-json";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,6 +67,7 @@ pub struct ClaudeRequest {
     pub prompt: String,
     pub model: Model,
     pub effort: Effort,
+    pub permission_mode: PermissionMode,
     pub dir: PathBuf,
     pub worktree: Option<WorktreeName>,
     pub json_schema: Option<String>,
@@ -79,6 +79,7 @@ impl ClaudeRequest {
             prompt,
             model: Model::default(),
             effort: Effort::default(),
+            permission_mode: PermissionMode::default(),
             dir,
             worktree: None,
             json_schema: None,
@@ -94,7 +95,7 @@ impl ClaudeRequest {
             "--effort",
             self.effort.as_str(),
             "--permission-mode",
-            PERMISSION_MODE,
+            self.permission_mode.as_str(),
             "--output-format",
             OUTPUT_FORMAT,
             "--verbose",
@@ -434,6 +435,7 @@ mod tests {
         let request = ClaudeRequest::new("hi".to_owned(), dir.path().to_owned());
         assert_eq!(request.model.as_str(), "claude-opus-5-5");
         assert_eq!(request.effort, Effort::Xhigh);
+        assert_eq!(request.permission_mode.as_str(), "auto");
         assert_eq!(request.dir, dir.path());
         assert_eq!(request.worktree, None);
         assert_eq!(request.json_schema, None);
@@ -531,6 +533,28 @@ mod tests {
                 String::from_utf8(output.stdout).unwrap(),
                 format!(
                     "-p\n--model\n{model}\n--effort\nxhigh\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn passes_any_permission_mode_to_claude_unchanged() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+
+        for mode in ["acceptEdits", "plan", "someFutureMode", "PLAN", " plan "] {
+            let output = stub
+                .run(ClaudeRequest {
+                    permission_mode: mode.parse().unwrap(),
+                    ..stub.request("hi")
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!(
+                    "-p\n--model\nclaude-opus-5-5\n--effort\nxhigh\n--permission-mode\n{mode}\n--output-format\nstream-json\n--verbose\n"
                 )
             );
         }

@@ -14,10 +14,10 @@ The system has four parts:
 - **Storage** — SQLite-backed persistence for projects and tasks. Tracks task status, target step,
   passed steps, and properties. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
-  executors (`claude` with its prompt, model and effort, or `cmd` with its command), dependencies,
-  hooks (`before`, `after`), conditions (`when`), queues, output properties, and default task
-  properties. Renders step prompts and commands as `minijinja` templates and evaluates conditions
-  as `minijinja` expressions with task properties as variables.
+  executors (`claude` with its prompt, model, effort and permission mode, or `cmd` with its
+  command), dependencies, hooks (`before`, `after`), conditions (`when`), queues, output
+  properties, and default task properties. Renders step prompts and commands as `minijinja`
+  templates and evaluates conditions as `minijinja` expressions with task properties as variables.
 - **Runner** — polls storage for active tasks that are ready to run, resolves the next step for
   each task using the workflow, runs its hooks, checks its conditions, renders and executes step
   prompts and commands via the executor, logs Claude's progress as it arrives, reads and validates
@@ -102,9 +102,9 @@ environment variables, handle signals, or interact with the terminal.
   workflow is replaced and the server logs `workflow '<path>' loaded`. On failure the errors are
   logged and the current workflow is kept. A running step run, its hooks included, finishes with
   the workflow it started with; the new workflow, including its default properties, step queues,
-  hooks and conditions, applies only to subsequent task picks, also for further steps of already
-  active tasks. A running step keeps the
-  queue locks it took. When the server is idle, a successful reload makes it check for tasks right
+  permission modes, hooks and conditions, applies only to subsequent task picks, also for further
+  steps of already active tasks. A running step keeps its permission mode and the queue locks it
+  took. When the server is idle, a successful reload makes it check for tasks right
   away instead of waiting the remaining poll interval; a failed reload does not.
 
 Library: `garage-runner`
@@ -140,8 +140,8 @@ When the runner reaches a step, it runs the step run:
 
 - A hook runs as the step it names: with that step's executor (`claude`, `cmd` or grouping), start
   checks, queues, model and effort resolution (including `<hook>.model` and `<hook>.effort`
-  overrides), `git_worktree` handling, and output printing. Only its failure outcome differs (see
-  Hook outcomes).
+  overrides), permission mode, `git_worktree` handling, and output printing. Only its failure
+  outcome differs (see Hook outcomes).
 - A hook's own `before`, `when` and `after` apply when it runs as a hook. A hook whose `when` is
   false is skipped and counts as succeeded; its own `after` hooks do not run. A hook's own
   `dependencies` are not run and not checked when it runs as a hook.
@@ -371,6 +371,9 @@ step runs.
 - When a `claude` step runs, an unknown effort override makes the task `DRAFT`.
 - Overrides of a `claude` hook are resolved the same way, with `<hook>.model` and `<hook>.effort`
   for the hook's own step name. An invalid override makes the task `CANCELLED` when the hook runs.
+- The permission mode cannot be overridden. `permission_mode` keys in the task properties, top-level
+  or under a step name, are ordinary properties and template variables: they neither change the
+  mode nor make the task `DRAFT`.
 
 ##### Git worktree
 
@@ -476,14 +479,18 @@ executor is a grouping step.
 **`claude` step.** The server renders the step's prompt template via `minijinja` with the task
 properties merged with the workflow default properties as template variables (see Template for
 prompts) and passes the result to the executor. The executor runs Claude Code in non-interactive
-mode with `auto` permission mode in the project directory, using the model and effort resolved for
-the step (see Task overrides) and the task's `git_worktree` (see Git worktree). Every `claude` step
+mode with the step's permission mode (`--permission-mode <mode>`, `auto` unless the step sets
+`permission_mode`) in the project directory, using the model and effort resolved for the step (see
+Task overrides) and the task's `git_worktree` (see Git worktree). Every `claude` step
 runs with `--output-format stream-json --verbose`: Claude Code writes one JSON event per line, and
 Garage logs Claude's text messages and tool calls as they arrive (see Logging). For a step with
 output properties Garage builds a JSON Schema from the declaration and passes it with
 `--json-schema` (see Output schema). The model is passed
 to Claude Code exactly as written (no case change, trimming, or aliasing); Claude Code, not Garage,
 decides whether it exists. A step whose model Claude Code rejects fails like any other failed step.
+The permission mode is passed the same way, exactly as written; a step whose permission mode
+Claude Code rejects fails like any other failed step, and a hook like any other failed hook. A
+`claude` hook runs with the permission mode of its own step, not of the step that lists it.
 Without output properties, exit code 0 is success; any other outcome (a non-zero exit code, a
 signal, an unknown exit status, or a failure to start, including a project directory that
 disappeared after the start checks) fails the step and makes the task `CANCELLED`, keeping its
@@ -581,9 +588,9 @@ Runs a step process in a given directory and returns its stdout, stderr and exit
 handle sends `SIGINT` or `SIGTERM` to the started process. On request it also sends each line of
 stdout and stderr to the caller as the line arrives.
 
-- Claude request: runs Claude Code in non-interactive mode in `auto` permission mode with
-  `--output-format stream-json --verbose`, the model, effort, optional worktree and optional JSON
-  Schema (`--json-schema`), and passes the prompt on stdin.
+- Claude request: runs Claude Code in non-interactive mode with `--output-format stream-json
+  --verbose`, the permission mode (`--permission-mode`, `auto` by default), the model, effort,
+  optional worktree and optional JSON Schema (`--json-schema`), and passes the prompt on stdin.
 - Command request: runs `/bin/sh -c <command>` with stdin closed, inheriting the environment.
 
 Library: `garage-executor`
@@ -610,6 +617,7 @@ dependencies = ["prd"]
 [steps.claude]
 model = "claude-opus-5-5"
 effort = "medium"
+permission_mode = "acceptEdits"
 prompt = "/implement-prd {{ prd_path }}"
 
 [[steps]]
@@ -742,6 +750,13 @@ Output properties cannot be set from task properties or `[properties]`.
   them. A blank or non-string model is a validation error.
 - `effort` (opt, default `effort` in `[properties]`, else `xhigh`) - one of `low`, `medium`, `high`,
   `xhigh`, `max`. An unknown effort is a validation error.
+- `permission_mode` (opt, default `auto`) - the Claude Code permission mode of the step, passed as
+  `--permission-mode` exactly as written, e.g. `acceptEdits`, `plan` or `bypassPermissions`. Any
+  non-blank string is accepted: Garage keeps no list of known modes, so new modes can be used as
+  soon as Claude Code supports them. A blank (empty or whitespace only) or non-string
+  `permission_mode` is a validation error naming the step, reported together with the other
+  workflow violations. It cannot be set from task properties or `[properties]`, and is an unknown
+  key at the step level and in `[steps.cmd]`.
 
 `[steps.cmd]` keys (any other key is rejected):
 
@@ -767,7 +782,8 @@ git_base_branch = "origin/main"
   not apply to `cmd` and grouping steps. They are not template variables. The default model is
   passed to Claude Code exactly as written.
 - Every other key is a default task property, used when the task properties do not have the key,
-  e.g. as a template variable or as `git_worktree`.
+  e.g. as a template variable or as `git_worktree`. A `permission_mode` key is such an ordinary
+  property: it does not change the permission mode of any step.
 - The task's own properties win. Objects are merged recursively: when both the default and the task
   have an object under the same key, the task gets the keys of both, and on a conflict at any level
   the task value wins. When either value is not an object, the task value replaces the default

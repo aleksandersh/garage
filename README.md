@@ -64,6 +64,7 @@ output_properties = ["prd_path"]
 [steps.claude]
 prompt = "/prd {{ proposal_path }}"
 effort = "high"
+permission_mode = "acceptEdits"
 
 [[steps]]
 name = "implement_prd"
@@ -104,8 +105,9 @@ dependencies = ["prd", "implement_prd", "verify_quality"]
 Each step supports `name`, `dependencies`, `queues`, at most one executor block, hooks,
 conditions and output properties:
 
-- `[steps.claude]` — `prompt` (required), `model`, and `effort`. The prompt is a `minijinja`
-  template with task properties as variables.
+- `[steps.claude]` — `prompt` (required), `model`, `effort` and `permission_mode` (`auto` by
+  default, passed to Claude Code as `--permission-mode`). The prompt is a `minijinja` template
+  with task properties as variables.
 - `[steps.cmd]` — `cmd` (required), a `minijinja` template rendered like a prompt. The command
   runs through `/bin/sh` in the project directory with the server's environment and no stdin, e.g.
   `echo "Hello, \"$ENV_GREETING\"!"`.

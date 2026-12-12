@@ -5,7 +5,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use garage_common::{Effort, Model, ParseEffortError, ParseModelError};
+use garage_common::{
+    Effort, Model, ParseEffortError, ParseModelError, ParsePermissionModeError, PermissionMode,
+};
 
 use crate::output::{self, OutputProperty, OutputPropertyProblem};
 use minijinja::Environment;
@@ -77,6 +79,7 @@ pub struct ClaudeStep {
     prompt: String,
     model: Model,
     effort: Effort,
+    permission_mode: PermissionMode,
 }
 
 impl ClaudeStep {
@@ -90,6 +93,10 @@ impl ClaudeStep {
 
     pub fn effort(&self) -> Effort {
         self.effort
+    }
+
+    pub fn permission_mode(&self) -> &PermissionMode {
+        &self.permission_mode
     }
 }
 
@@ -160,6 +167,16 @@ pub enum Violation {
     UnknownEffort {
         step: StepRef,
         error: ParseEffortError,
+    },
+    #[error("{step}: {error}")]
+    InvalidPermissionMode {
+        step: StepRef,
+        error: ParsePermissionModeError,
+    },
+    #[error("{step}: permission_mode must be a string, got {value_type}")]
+    PermissionModeNotString {
+        step: StepRef,
+        value_type: &'static str,
     },
     #[error("{0}: cmd is required in [steps.cmd]")]
     MissingCmd(StepRef),
@@ -298,6 +315,7 @@ struct ClaudeEntry {
     prompt: String,
     model: Option<String>,
     effort: Option<String>,
+    permission_mode: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -493,11 +511,39 @@ fn validate_claude(
         });
         Effort::default()
     });
+    let permission_mode =
+        validate_permission_mode(entry.permission_mode.as_ref(), step, violations);
     ClaudeStep {
         prompt: entry.prompt.clone(),
         model,
         effort,
+        permission_mode,
     }
+}
+
+fn validate_permission_mode(
+    value: Option<&toml::Value>,
+    step: &StepRef,
+    violations: &mut Vec<Violation>,
+) -> PermissionMode {
+    let parsed = match value {
+        None => return PermissionMode::default(),
+        Some(toml::Value::String(mode)) => {
+            mode.parse()
+                .map_err(|error| Violation::InvalidPermissionMode {
+                    step: step.clone(),
+                    error,
+                })
+        }
+        Some(other) => Err(Violation::PermissionModeNotString {
+            step: step.clone(),
+            value_type: other.type_str(),
+        }),
+    };
+    parsed.unwrap_or_else(|violation| {
+        violations.push(violation);
+        PermissionMode::default()
+    })
 }
 
 fn validate_cmd(entry: &CmdEntry, step: &StepRef, violations: &mut Vec<Violation>) -> CmdStep {
@@ -1214,6 +1260,151 @@ prompt = "Implement {{ prd_file }} PRD."
         }
     }
 
+    fn with_permission_mode(value: &str) -> String {
+        format!(
+            "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.permission_mode = {value}\n"
+        )
+    }
+
+    #[test]
+    fn claude_steps_default_to_auto_permission_mode() {
+        let workflow = parse(&step("a", "Hi"));
+
+        assert_eq!(
+            claude(&workflow.steps()[0]).permission_mode().as_str(),
+            "auto"
+        );
+    }
+
+    #[test]
+    fn accepts_any_non_blank_permission_mode_unchanged() {
+        for mode in [
+            "acceptEdits",
+            "plan",
+            "bypassPermissions",
+            "someFutureMode",
+            "PLAN",
+            " plan ",
+        ] {
+            let workflow = parse(&with_permission_mode(&format!("\"{mode}\"")));
+
+            assert_eq!(
+                claude(&workflow.steps()[0]).permission_mode().as_str(),
+                mode
+            );
+        }
+    }
+
+    #[test]
+    fn permission_mode_applies_only_to_its_own_step() {
+        let workflow = parse(&format!(
+            "{}\n{}",
+            with_permission_mode("\"plan\""),
+            step("b", "Hi")
+        ));
+
+        assert_eq!(
+            claude(&workflow.steps()[0]).permission_mode().as_str(),
+            "plan"
+        );
+        assert_eq!(
+            claude(&workflow.steps()[1]).permission_mode().as_str(),
+            "auto"
+        );
+    }
+
+    #[test]
+    fn rejects_blank_permission_modes() {
+        for value in ["\"\"", "\"   \"", "\"\\t\""] {
+            let violations = violations(&with_permission_mode(value));
+
+            assert_eq!(
+                violations,
+                [Violation::InvalidPermissionMode {
+                    step: at(1, "a"),
+                    error: ParsePermissionModeError::Blank,
+                }],
+                "{value}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                "step #1 'a': permission_mode must contain a non-whitespace character"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_permission_modes() {
+        for (value, value_type) in [
+            ("1", "integer"),
+            ("true", "boolean"),
+            ("[\"plan\"]", "array"),
+            ("{ mode = \"plan\" }", "table"),
+        ] {
+            let violations = violations(&with_permission_mode(value));
+
+            assert_eq!(
+                violations,
+                [Violation::PermissionModeNotString {
+                    step: at(1, "a"),
+                    value_type,
+                }],
+                "{value}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                format!("step #1 'a': permission_mode must be a string, got {value_type}")
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_permission_mode_outside_claude_block() {
+        for source in [
+            "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\npermission_mode = \"plan\"\n",
+            "[[steps]]\nname = \"a\"\ncmd.cmd = \"echo\"\ncmd.permission_mode = \"plan\"\n",
+            "[[steps]]\nname = \"a\"\npermission_mode = \"plan\"\n",
+        ] {
+            let message = parse_error(source);
+
+            assert!(
+                message.contains("unknown field `permission_mode`"),
+                "{source:?}: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn reports_invalid_permission_mode_with_other_violations() {
+        let source = [
+            "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nclaude.permission_mode = \" \"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
+            "[[steps]]\nname = \"plan\"\nclaude.prompt = \"Plan\"\nclaude.permission_mode = 1\nclaude.effort = \"extreme\"\n\n".to_owned(),
+        ]
+        .concat();
+
+        assert_eq!(
+            violations(&source),
+            [
+                Violation::InvalidPermissionMode {
+                    step: at(1, "work"),
+                    error: ParsePermissionModeError::Blank,
+                },
+                Violation::UnknownDependency {
+                    step: at(1, "work"),
+                    dependency: "nowhere".to_owned(),
+                },
+                Violation::UnknownEffort {
+                    step: at(2, "plan"),
+                    error: ParseEffortError::new("extreme".to_owned()),
+                },
+                Violation::PermissionModeNotString {
+                    step: at(2, "plan"),
+                    value_type: "integer",
+                },
+            ]
+        );
+    }
+
     #[test]
     fn rejects_unknown_efforts() {
         for effort in ["extreme", "HIGH"] {
@@ -1556,6 +1747,20 @@ effort = "high"
 
             assert_eq!(claude(&workflow.steps()[0]).effort(), effort);
         }
+    }
+
+    #[test]
+    fn permission_mode_in_properties_is_an_ordinary_property() {
+        let workflow = parse(&with_properties("permission_mode = \"plan\""));
+
+        assert_eq!(
+            workflow.properties(),
+            &json_object(json!({"permission_mode": "plan"}))
+        );
+        assert_eq!(
+            claude(&workflow.steps()[0]).permission_mode().as_str(),
+            "auto"
+        );
     }
 
     #[test]

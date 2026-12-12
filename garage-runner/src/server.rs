@@ -919,6 +919,7 @@ impl Templates {
                     prompt,
                     model: properties.model_for(step.name(), claude.model()).clone(),
                     effort: properties.effort_for(step.name(), claude.effort()),
+                    permission_mode: claude.permission_mode().clone(),
                     dir,
                     worktree: properties.worktree.clone(),
                     json_schema: (!declared.is_empty())
@@ -1584,6 +1585,25 @@ mod tests {
         };
         assert_eq!(request.model.as_str(), "m");
         assert_eq!(request.effort, garage_common::Effort::Low);
+    }
+
+    #[test]
+    fn claude_step_uses_its_own_permission_mode_whatever_the_properties() {
+        let toml = "[properties]\npermission_mode = \"dontAsk\"\n\n[[steps]]\nname = \"prd\"\n\n[steps.claude]\nprompt = \"Hi\"\npermission_mode = \"acceptEdits\"\n\n[[steps]]\nname = \"code\"\n\n[steps.claude]\nprompt = \"Hi\"\n";
+        let properties = json!({
+            "permission_mode": "plan",
+            "prd": {"permission_mode": "plan"},
+            "code": {"permission_mode": "plan"},
+        });
+
+        for (step, expected) in [("prd", "acceptEdits"), ("code", "auto")] {
+            let rendered = render_step(toml, step, &task(step, Some(properties.clone()))).unwrap();
+
+            let Request::Claude(request) = rendered.request else {
+                panic!("expected a claude request");
+            };
+            assert_eq!(request.permission_mode.as_str(), expected, "{step}");
+        }
     }
 
     #[test]
