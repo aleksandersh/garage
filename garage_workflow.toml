@@ -1,0 +1,57 @@
+[properties]
+model = "claude-opus-5-5"
+effort = "high"
+
+[[steps]]
+name = "prd"
+
+[steps.claude]
+prompt = """
+/prd {{ proposal_path }}
+
+After writing the PRD, record its absolute path in the task by running from the repository root:
+`target/release/garage tasks set-property --id {{ garage.task_id }} \
+--key prd_path <absolute path of the PRD>`
+"""
+
+[[steps]]
+name = "implement_prd"
+dependencies = ["prd"]
+
+[steps.claude]
+prompt = "/implement-prd {{ prd_path }}"
+
+[[steps]]
+name = "verify_quality"
+dependencies = ["implement_prd"]
+
+[steps.claude]
+prompt = "/verify-quality {{ prd_path }}"
+effort = "medium"
+
+[[steps]]
+name = "fast_development"
+dependencies = ["verify_quality"]
+
+[steps.claude]
+prompt = """
+The PRD `{{ prd_path }}` is implemented and verified in the uncommitted changes (`git status`, \
+`git diff` and new untracked files). Do not change any files and do not commit.
+
+Summarize the changes for a manual review: what was implemented, which files changed and why, \
+and anything the reviewer should look at closely. Finish with a suggested commit message.
+"""
+effort = "low"
+
+[[steps]]
+name = "git:commit_changes"
+dependencies = ["fast_development"]
+
+[steps.claude]
+prompt = """
+The PRD `{{ prd_path }}` has been implemented and reviewed. All changes are uncommitted.
+
+Stage all changes (including untracked files) and commit them with an appropriate commit message \
+that summarizes what was implemented.
+"""
+effort = "low"

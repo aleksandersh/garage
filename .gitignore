@@ -2,9 +2,7 @@
 *.db
 *.db-shm
 *.db-wal
-/.claude
 /.idea
 /.scripts
 /proposals
 /prd
-/garage_workflow.toml
