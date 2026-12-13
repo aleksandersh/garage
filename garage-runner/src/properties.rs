@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use garage_common::{
-    EFFORT_PROPERTY, Effort, GIT_WORKTREE_PROPERTY, MODEL_PROPERTY, Model, ParseEffortError,
-    ParseModelError, ParseWorktreeNameError, RESERVED_PROPERTY, WorktreeName,
+    EFFORT_PROPERTY, Effort, MODEL_PROPERTY, Model, ParseEffortError, ParseModelError,
+    RESERVED_PROPERTY,
 };
 use garage_workflow::Workflow;
 use serde_json::{Map, Value};
@@ -10,7 +10,6 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskProperties {
     pub variables: Map<String, Value>,
-    pub worktree: Option<WorktreeName>,
     task: Overrides,
     steps: HashMap<String, Overrides>,
 }
@@ -32,10 +31,6 @@ pub enum PropertiesError {
         key: String,
         error: ParseEffortError,
     },
-    #[error("invalid 'git_worktree': expected a string, got {0}")]
-    WorktreeNotString(String),
-    #[error("invalid 'git_worktree': {0}")]
-    Worktree(ParseWorktreeNameError),
 }
 
 impl TaskProperties {
@@ -51,10 +46,8 @@ impl TaskProperties {
             let overrides = overrides.parse(&format!("{name}."))?;
             steps.insert(name, overrides);
         }
-        let worktree = read_worktree(&variables)?;
         Ok(Self {
             variables,
-            worktree,
             task,
             steps,
         })
@@ -167,17 +160,8 @@ fn add_defaults(variables: &mut Map<String, Value>, defaults: &Map<String, Value
     }
 }
 
-fn read_worktree(variables: &Map<String, Value>) -> Result<Option<WorktreeName>, PropertiesError> {
-    match variables.get(GIT_WORKTREE_PROPERTY) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::String(name)) => name.parse().map(Some).map_err(PropertiesError::Worktree),
-        Some(other) => Err(PropertiesError::WorktreeNotString(other.to_string())),
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use garage_common::WorktreeNameRule;
     use garage_workflow::{Step, StepExecutor};
     use serde_json::json;
 
@@ -539,13 +523,16 @@ effort = "high"
 model = "claude-opus-4-6"
 effort = "low"
 git_base_branch = "origin/main"
-git_worktree = "shared"
+git_worktree = "-x"
 
 [properties.git]
+target_worktree = "../wt"
+
+[properties.repo]
 remote = "origin"
 base_branch = "origin/main"
 
-[properties.git.ci]
+[properties.repo.ci]
 retries = 3
 
 [[steps]]
@@ -582,8 +569,9 @@ effort = "high"
     fn all_defaults() -> Map<String, Value> {
         variables(json!({
             "git_base_branch": "origin/main",
-            "git_worktree": "shared",
-            "git": {"remote": "origin", "base_branch": "origin/main", "ci": {"retries": 3}},
+            "git_worktree": "-x",
+            "git": {"target_worktree": "../wt"},
+            "repo": {"remote": "origin", "base_branch": "origin/main", "ci": {"retries": 3}},
         }))
     }
 
@@ -599,7 +587,6 @@ effort = "high"
             let parsed = with_defaults(properties.as_ref());
 
             assert_eq!(parsed.variables, all_defaults(), "{properties:?}");
-            assert_eq!(parsed.worktree, Some("shared".parse().unwrap()));
         }
     }
 
@@ -612,17 +599,18 @@ effort = "high"
 
         assert_eq!(parsed.variables["git_base_branch"], json!("origin/dev"));
         assert_eq!(parsed.variables["user_name"], json!("Alex"));
-        assert_eq!(parsed.variables["git_worktree"], json!("shared"));
+        assert_eq!(parsed.variables["git_worktree"], json!("-x"));
+        assert_eq!(parsed.variables["git"], json!({"target_worktree": "../wt"}));
     }
 
     #[test]
     fn nested_objects_merge_with_task_values_winning_at_every_level() {
         let parsed = with_defaults(Some(&json!({
-            "git": {"base_branch": "origin/dev", "branch": "feature", "ci": {"cache": true}},
+            "repo": {"base_branch": "origin/dev", "branch": "feature", "ci": {"cache": true}},
         })));
 
         assert_eq!(
-            parsed.variables["git"],
+            parsed.variables["repo"],
             json!({
                 "remote": "origin",
                 "base_branch": "origin/dev",
@@ -635,28 +623,34 @@ effort = "high"
     #[test]
     fn non_object_values_replace_the_default_entirely() {
         let parsed = with_defaults(Some(&json!({
-            "git": "none",
+            "repo": "none",
             "git_base_branch": {"name": "main"},
         })));
 
-        assert_eq!(parsed.variables["git"], json!("none"));
+        assert_eq!(parsed.variables["repo"], json!("none"));
         assert_eq!(parsed.variables["git_base_branch"], json!({"name": "main"}));
         assert_eq!(
-            with_defaults(Some(&json!({"git": {"ci": [1]}}))).variables["git"]["ci"],
+            with_defaults(Some(&json!({"repo": {"ci": [1]}}))).variables["repo"]["ci"],
             json!([1])
         );
     }
 
     #[test]
-    fn task_git_worktree_wins_over_the_default() {
-        assert_eq!(
-            with_defaults(Some(&json!({"git_worktree": "feat-x"}))).worktree,
-            Some("feat-x".parse().unwrap())
-        );
-        assert_eq!(
-            with_defaults(Some(&json!({"git_worktree": null}))).worktree,
-            None
-        );
+    fn task_target_worktree_wins_over_the_default() {
+        for (properties, merged) in [
+            (
+                json!({"git": {"target_worktree": "/work/own"}}),
+                json!({"target_worktree": "/work/own"}),
+            ),
+            (json!({"git": {}}), json!({"target_worktree": "../wt"})),
+            (json!({"repo": "x"}), json!({"target_worktree": "../wt"})),
+        ] {
+            assert_eq!(
+                with_defaults(Some(&properties)).variables["git"],
+                merged,
+                "{properties}"
+            );
+        }
     }
 
     #[test]
@@ -716,77 +710,23 @@ effort = "high"
                 error: ParseModelError::Blank,
             })
         );
-        assert_eq!(
-            TaskProperties::parse(Some(&json!({"git_worktree": "-x"})), &defaults_workflow())
-                .unwrap_err()
-                .to_string(),
-            "invalid 'git_worktree': invalid worktree name '-x': must not start with '-'"
-        );
     }
 
     #[test]
-    fn git_worktree_is_read_and_stays_a_variable() {
-        let properties = parsed(&json!({"git_worktree": "feat-x", "branch": "main"}));
-
-        assert_eq!(properties.worktree, Some("feat-x".parse().unwrap()));
-        assert_eq!(
-            properties.variables,
-            variables(json!({"git_worktree": "feat-x", "branch": "main"}))
-        );
-    }
-
-    #[test]
-    fn absent_or_null_git_worktree_gives_no_worktree() {
-        for properties in [json!({"name": "fix bug"}), json!({"git_worktree": null})] {
-            assert_eq!(parsed(&properties).worktree, None, "{properties}");
-        }
-    }
-
-    #[test]
-    fn non_string_git_worktree_fails_with_its_json() {
-        let cases = [
-            (json!(42), "42"),
-            (json!({"name": "feat-x"}), "{\"name\":\"feat-x\"}"),
-            (json!(["feat-x"]), "[\"feat-x\"]"),
-            (json!(true), "true"),
-        ];
-
-        for (worktree, shown) in cases {
-            assert_eq!(
-                error(&json!({ "git_worktree": worktree })),
-                PropertiesError::WorktreeNotString(shown.to_owned())
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_git_worktree_name_fails_naming_the_broken_rule() {
-        for (name, rule) in [
-            ("", WorktreeNameRule::NonEmpty),
-            ("-x", WorktreeNameRule::NoLeadingDash),
-            ("../escape", WorktreeNameRule::NoDotSegments),
-            ("feat x", WorktreeNameRule::SegmentCharacters),
+    fn git_worktree_is_an_ordinary_property() {
+        for worktree in [
+            json!("feat-x"),
+            json!("-x"),
+            json!(42),
+            json!({"name": "x"}),
         ] {
+            let properties = json!({"git_worktree": worktree, "branch": "main"});
+
             assert_eq!(
-                error(&json!({ "git_worktree": name })),
-                PropertiesError::Worktree(ParseWorktreeNameError {
-                    name: name.to_owned(),
-                    rule,
-                })
+                parsed(&properties).variables,
+                variables(json!({"git_worktree": worktree, "branch": "main"}))
             );
         }
-    }
-
-    #[test]
-    fn worktree_errors_name_the_key_and_the_problem() {
-        assert_eq!(
-            error(&json!({"git_worktree": 42})).to_string(),
-            "invalid 'git_worktree': expected a string, got 42"
-        );
-        assert_eq!(
-            error(&json!({"git_worktree": "-x"})).to_string(),
-            "invalid 'git_worktree': invalid worktree name '-x': must not start with '-'"
-        );
     }
 
     #[test]
@@ -811,7 +751,7 @@ effort = "high"
 
     #[test]
     fn variables_include_defaults_like_parsed_properties() {
-        for properties in [None, Some(json!({"git": {"branch": "feature"}}))] {
+        for properties in [None, Some(json!({"repo": {"branch": "feature"}}))] {
             assert_eq!(
                 TaskProperties::variables(properties.as_ref(), &defaults_workflow()),
                 with_defaults(properties.as_ref()).variables,

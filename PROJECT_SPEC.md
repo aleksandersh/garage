@@ -5,14 +5,16 @@ workflow definitions from TOML, resolves step dependencies, and executes each st
 executor: Claude Code in non-interactive mode or a system command. A step without an executor only
 groups its dependencies. A step can run other steps right before and after it as hooks, and run
 only on a condition. A step can declare the properties it returns: it ends with an output object
-holding its result, a summary and those properties, which Garage saves in the task.
+holding its result, a summary and those properties, which Garage saves in the task. A task can name
+the directory of its git worktree, and every step of the task then runs in that directory.
 
 ## Architecture
 
 The system has four parts:
 
 - **Storage** — SQLite-backed persistence for projects and tasks. Tracks task status, target step,
-  passed steps, and properties. Exposed as a Rust library.
+  passed steps, and properties. Validates the `git` property and stores `git.target_worktree`
+  resolved against the task's project directory. Exposed as a Rust library.
 - **Workflow engine** — parses TOML workflow configuration into a validated model of steps, their
   executors (`claude` with its prompt, model, effort and permission mode, or `cmd` with its
   command), dependencies, hooks (`before`, `after`), conditions (`when`), queues, output
@@ -20,7 +22,7 @@ The system has four parts:
   templates and evaluates conditions as `minijinja` expressions with task properties as variables.
 - **Runner** — polls storage for active tasks that are ready to run, resolves the next step for
   each task using the workflow, runs its hooks, checks its conditions, renders and executes step
-  prompts and commands via the executor, logs Claude's progress as it arrives, reads and validates
+  prompts and commands via the executor in the task's working directory, logs Claude's progress as it arrives, reads and validates
   step output objects, and writes results and returned properties back to storage. Runs up to N
   tasks concurrently, each in its own Claude or command process. Holds in-memory locks on the
   execution queues of running steps and postpones tasks that cannot start yet. Receives storage
@@ -65,9 +67,10 @@ environment variables, handle signals, or interact with the terminal.
   dependencies) as a step run: the step's `before` hooks, its `when` conditions, the step itself
   and its `after` hooks (see Step hooks and conditions). Before the step starts, the task passes the
   start checks (see Start checks). The step runs with its executor (see Step execution): a `claude`
-  step renders its prompt with the task properties and runs Claude in the project directory; a
-  `cmd` step renders its command and runs it in the project directory; a grouping step runs nothing
-  and passes at once.
+  step renders its prompt with the task properties and runs Claude in the task's working directory;
+  a `cmd` step renders its command and runs it in the task's working directory; a grouping step runs
+  nothing and passes at once. The working directory is the project directory, or the directory in
+  `git.target_worktree` when the task sets it (see Target worktree).
 - After a step run finishes, the runner saves the result in a single transaction: it reads the
   current task, checks whether it is still `ACTIVE`, decides the new state from the fresh data, and
   writes only status and passed steps. Target step, name, and project are never written by the
@@ -76,8 +79,8 @@ environment variables, handle signals, or interact with the terminal.
 - On success the step is added to the task's current passed steps. When the finished step equals the
   task's current target step, the task becomes `FINISHED`; otherwise it stays `ACTIVE`. On failure
   of a `claude` or `cmd` step process, a `failed` result, an output that does not match the
-  declaration, or returned properties that cannot be saved, the task becomes `CANCELLED` (see Step
-  execution and Step output). A failed
+  declaration, returned properties that cannot be saved, or a failed target directory check, the
+  task becomes `CANCELLED` (see Step execution, Step output and Start checks). Any other failed
   start check or condition of the step makes the task `DRAFT` for every kind of step. Every failure
   of a hook makes the task `CANCELLED` (see Hook outcomes). On interruption the task is left
   unchanged.
@@ -140,8 +143,8 @@ When the runner reaches a step, it runs the step run:
 
 - A hook runs as the step it names: with that step's executor (`claude`, `cmd` or grouping), start
   checks, queues, model and effort resolution (including `<hook>.model` and `<hook>.effort`
-  overrides), permission mode, `git_worktree` handling, and output printing. Only its failure
-  outcome differs (see Hook outcomes).
+  overrides), permission mode, working directory (see Target worktree), and output printing. Only
+  its failure outcome differs (see Hook outcomes).
 - A hook's own `before`, `when` and `after` apply when it runs as a hook. A hook whose `when` is
   false is skipped and counts as succeeded; its own `after` hooks do not run. A hook's own
   `dependencies` are not run and not checked when it runs as a hook.
@@ -153,7 +156,8 @@ When the runner reaches a step, it runs the step run:
 - Each hook and the step render their templates with the task properties as stored when they
   start, so a value returned by an earlier hook (see Step output) or set by it with
   `garage tasks set-property` is visible to later hooks, `when`, and the step's prompt, command and
-  queue names.
+  queue names. The same holds for `git.target_worktree`: a hook that returns or sets it moves every
+  later hook and the step of the same step run into that directory.
 - After each hook process and after the step process, the runner reads the fresh task. If it is no
   longer `ACTIVE`, the step run stops and the task is left as it is.
 - A step run that does not complete (postponed, interrupted, stopped because the task changed, or
@@ -171,7 +175,7 @@ When the runner reaches a step, it runs the step run:
 variables as the step prompt (see Template for prompts): the fresh task properties, read after the
 `before` hooks, merged with the workflow default properties, plus the `garage` object.
 
-- The `is defined` test (`git_worktree is defined`) checks for a variable without failing. Any other
+- The `is defined` test (`spec_file is defined`) checks for a variable without failing. Any other
   use of a missing variable is a condition error.
 - An expression must evaluate to a boolean (`true` or `false`). Any other value, including the
   strings `"true"`/`"false"`, numbers and `none`, is a condition error naming the step and the
@@ -181,8 +185,8 @@ variables as the step prompt (see Template for prompts): the fresh task properti
 - Expressions are evaluated in declared order and stop at the first that is false or fails. If all
   are true (or `when` is empty), the step runs.
 - A condition error makes the task `DRAFT` for the step itself and `CANCELLED` for a hook.
-- If one is false, the step is skipped: it renders nothing, does not check the project directory,
-  takes no queue locks, starts no process, and its `after` hooks do not run. It is added to the
+- If one is false, the step is skipped: it renders nothing, does not check the project directory or
+  the target directory, takes no queue locks, starts no process, and its `after` hooks do not run. It is added to the
   passed steps; the task becomes `FINISHED` if it is the target step, otherwise it stays `ACTIVE`
   and the next step continues the same task run. A hook skipped this way is not added to the passed
   steps and counts as succeeded.
@@ -194,8 +198,8 @@ variables as the step prompt (see Template for prompts): the fresh task properti
   fails (a non-zero exit code, an unknown exit status, a failure to start, or any failed outcome of
   a `claude` hook); it returns a `failed` result, an output that does not match its declaration, or
   properties that cannot be saved (see Step output); its start checks fail (render error, missing
-  variable, invalid task override or `git_worktree` of a `claude` hook, blank queue name); one of
-  its own `when` expressions fails; it crashes; or one of its own hooks fails. The step and the
+  variable, invalid task override of a `claude` hook, blank queue name, failed target directory
+  check); one of its own `when` expressions fails; it crashes; or one of its own hooks fails. The step and the
   remaining hooks do not run. A step whose `after` hook failed is not added to the passed steps.
 - Postponement: a hook is postponed when its project directory is missing, one of its queues is
   held by another step, or its `cmd` process was killed by a signal Garage did not send. The task
@@ -215,21 +219,23 @@ variables as the step prompt (see Template for prompts): the fresh task properti
 When a task reaches a `claude` or `cmd` step or hook, the runner checks it in this order and stops
 at the first failure:
 
-1. For a `claude` step, resolve the task overrides and worktree, and render the step prompt. For a
-   `cmd` step, render the command. Then render the step queue names (see Execution queues). A
-   failure makes the task `DRAFT` for the step and `CANCELLED` for a hook.
+1. For a `claude` step, resolve the task overrides and render the step prompt. For a `cmd` step,
+   render the command. Then render the step queue names (see Execution queues). A failure makes the
+   task `DRAFT` for the step and `CANCELLED` for a hook.
 2. Check the project directory: it must exist and be a directory. If it does not exist, is not a
    directory, or cannot be accessed, the task is postponed. This applies to every step, with or
    without queues.
-3. Lock the step queues. If a lock fails, the task is postponed.
+3. Check the target directory when the task has `git.target_worktree` (see Target worktree). A
+   failure makes the task `CANCELLED` for a step and for a hook; it is not a postponement.
+4. Lock the step queues. If a lock fails, the task is postponed.
 
 A task that fails a check does not start the step and takes no queue locks. If the project
-directory disappears after the check, when the process is started, the step fails and the task
-becomes `CANCELLED`.
+directory or the target directory disappears after the check, when the process is started, the
+step fails and the task becomes `CANCELLED`.
 
-A grouping step has no start checks: it renders nothing, does not check the project directory,
-takes no queue locks and is never postponed. A step skipped by its `when` has no start checks
-either.
+A grouping step has no start checks: it renders nothing, does not check the project directory or
+the target directory, takes no queue locks and is never postponed. A step skipped by its `when` has
+no start checks either.
 
 ##### Execution queues
 
@@ -306,10 +312,12 @@ grouping step ignores its output properties: it returns nothing and saves nothin
   level are kept, and a task without properties gets a properties object. A stored flat key
   containing dots (e.g. `"review.has_issues"`) stays a separate key. Unlike `set-property`, values
   keep their declared type: a `boolean` is stored as a JSON boolean, a `number` as a JSON number.
+  A returned `git.target_worktree` is resolved against the project directory and stored as a
+  normalised absolute path, like any save of it (see Target worktree).
 - The save fails like `set-property` fails: when a stored value on the path, other than the final
-  key, exists and is not an object (e.g. `{"review": "x"}` for `review.has_issues`), or the stored
-  properties are not an object. Then no property is saved, the step or hook fails and the task
-  becomes `CANCELLED`.
+  key, exists and is not an object (e.g. `{"review": "x"}` for `review.has_issues`), the stored
+  properties are not an object, or a returned `git.target_worktree` is blank or holds a NUL
+  character. Then no property is saved, the step or hook fails and the task becomes `CANCELLED`.
 - A cancel event saves no property: the step or hook is interrupted as usual. A graceful stop lets
   it finish and saves its properties.
 
@@ -331,8 +339,8 @@ grouping step ignores its output properties: it returns nothing and saves nothin
 ##### Task properties
 
 Each task carries free-form JSON properties. Workflow authors use them as prompt template variables
-(see Template for prompts), and they hold the task overrides and the `git_worktree` key. The
-workflow can set default properties for all tasks (see Default properties).
+(see Template for prompts), and they hold the task overrides and the `git` key. The workflow can
+set default properties for all tasks (see Default properties).
 
 - `tasks add --properties` sets the initial properties; `tasks update --properties` replaces the
   whole object. Steps and hooks add the properties they return (see Step output).
@@ -348,9 +356,18 @@ workflow can set default properties for all tasks (see Default properties).
   `garage` (`garage`, `garage.key`) fails, and `--properties` with a top-level `garage` key fails
   without creating or changing the task. `garage` as a nested key (e.g. `{"a": {"garage": 1}}`) is
   an ordinary property.
+- The top-level `git` key is Garage's own too: when present, it is an object whose only allowed key
+  is `target_worktree` (see Target worktree). An empty object (`{"git": {}}`) is allowed.
+  `--properties` with any other `git` value fails with an error naming the key, without creating or
+  changing the task. `set-property` with a key whose first part is `git` fails unless the key is
+  exactly `git.target_worktree` and the value is valid, so `--key git`, `--key git.branch`,
+  `--key git.target_worktree.x` and a blank `--key git.target_worktree` value fail. `git` as a
+  nested key (e.g. `{"a": {"git": 1}}`) is an ordinary property.
 - Properties stored before these rules are kept as is: a stored top-level `garage` key stays in the
-  properties but is ignored for templates, and a flat key containing dots (e.g.
-  `"specs.proposal_path"`) stays a single top-level key that `set-property` keeps.
+  properties but is ignored for templates, a flat key containing dots (e.g.
+  `"specs.proposal_path"`) stays a single top-level key that `set-property` keeps, and other keys
+  stored under `git` (e.g. `{"git": {"branch": "main"}}`) are kept by `set-property` and output
+  properties, which check only what they write.
 
 ##### Task overrides
 
@@ -375,13 +392,80 @@ step runs.
   or under a step name, are ordinary properties and template variables: they neither change the
   mode nor make the task `DRAFT`.
 
-##### Git worktree
+##### Target worktree
 
-The `git_worktree` top-level key of the task properties names a git worktree for Claude to create
-and work in (`claude -w <git_worktree>`). An invalid name makes the task `DRAFT` when a `claude`
-step runs and `CANCELLED` when a `claude` hook runs. A `cmd` step ignores `git_worktree`: it runs in
-the project directory, and an invalid name does not make the task `DRAFT`. `git_worktree` stays a
-template variable for every step.
+The `git.target_worktree` task property holds the directory of the task's git worktree. A task
+without it runs every step and hook in the project directory. When it is set, every `claude` and
+`cmd` step and hook of the task, dependencies, the target step and hooks alike, runs in that
+directory instead. Garage never creates or removes a worktree or its directory, whatever the
+executor and outcome, and does not check that the directory is a git worktree.
+
+```json
+{"git": {"target_worktree": "/work/wt-7"}}
+```
+
+- `git.target_worktree` is a non-blank string (not empty or whitespace only) without a NUL
+  character. `null`, a number, a boolean, an array or an object is invalid.
+- A value that does not start with `/` is relative and is resolved against the task's project
+  directory, as if the project directory were the current directory: `./.claude/worktrees/x/` in
+  project `/p` means `/p/.claude/worktrees/x`, and `~/wt` means `/p/~/wt` (`~`, environment
+  variables and symlinks are not resolved).
+- Every resolved path, and every absolute value, is normalised lexically, without touching the file
+  system: repeated `/` are collapsed, `.` segments are removed, each `..` segment removes the
+  segment before it (a `..` at the root stays at the root), and a trailing `/` is removed.
+  `/work//wt/./a/../b/` becomes `/work/wt/b`; an absolute value that is already normalised is kept
+  unchanged.
+- The value is stored resolved and normalised however it is saved: `tasks add --properties`,
+  `tasks update --properties`, `tasks set-property --key git.target_worktree`, or the output
+  properties of a step or hook. When `tasks update` changes both `project_id` and `properties`, a
+  relative value is resolved against the directory of the new project; a `tasks update` that
+  changes only `project_id` keeps the stored value. Task output shows the stored absolute path.
+- The directory is read from the fresh task properties as stored when the step or hook starts,
+  merged with the workflow default properties, the same read as for templates. A step or hook that
+  returns `git.target_worktree` as an output property, or sets it with `garage tasks set-property`,
+  moves every step and hook that starts after it into that directory, including later hooks and the
+  step of the same step run. A running step or hook keeps the directory it started in.
+- A default from `[properties]` is never stored, so a relative default is resolved against the
+  task's project directory each time a step or hook starts.
+- `git.target_worktree` stays an ordinary template variable (`{{ git.target_worktree }}`) and `when`
+  variable. It holds the merged value as it is: the stored absolute path, or the default as written
+  in `[properties]`.
+
+**Claude worktrees.** A directory is a Claude worktree when its normalised path is
+`<project directory>/.claude/worktrees/<name>`: the path starts with the project directory and then
+`.claude/worktrees`, compared segment by segment, and `<name>` is the rest of the path. It is
+recognised by its text alone, whether or not the directory exists yet, with the project directory
+of the task when the step or hook starts. `<name>` must be a valid worktree name: at most 64
+characters, no leading `-`, `/`-separated segments of letters, digits, dots, underscores and
+dashes, no `.` or `..` segment, no `.git` segment, no `..`, and no trailing `.` or `.lock`.
+Otherwise, and for `<project directory>/.claude/worktrees` itself, the directory is an ordinary
+directory.
+
+- For a Claude worktree, a `claude` step or hook runs Claude Code in the project directory with
+  `-w <name>` (e.g. `-w feat/x` for `/p/.claude/worktrees/feat/x`). Claude Code creates the worktree
+  if it is missing.
+- For any other directory, a `claude` step or hook starts Claude Code inside that directory, without
+  `-w`.
+- A `cmd` step or hook runs its command inside the directory in both cases, without any special
+  handling, so a Claude worktree that does not exist yet fails a `cmd` step.
+
+**Target directory check.** It is the third start check (see Start checks) of every `claude` and
+`cmd` step and hook, after the project directory check and before the queues are locked. It runs
+only for a step or hook that starts a process: a grouping step and a step or hook skipped by its
+`when` do not check the directory. It fails when the merged `git.target_worktree` is present but is
+not a non-blank string without a NUL character (a value stored before these rules), or when the
+directory is not a Claude worktree used with `-w` and does not exist, is not a directory or cannot
+be accessed. A `claude` step or hook that passes `-w` does not require the worktree directory to
+exist. A failed check fails the step or hook, starts no process, takes no queue locks, and makes the
+task `CANCELLED`, for a step and for a hook. Its error is the outcome of the step or hook finish
+line, followed by the usual `finished, now CANCELLED: ... failed` line:
+
+- `git.target_worktree '<path>' does not exist`
+- `git.target_worktree '<path>' is not a directory`
+- `git.target_worktree '<path>' cannot be accessed: <error>`
+- `invalid 'git.target_worktree': expected a non-blank string, got <value as JSON>`
+
+A missing project directory still postpones the task before the target directory is checked.
 
 ##### Logging
 
@@ -480,9 +564,10 @@ executor is a grouping step.
 properties merged with the workflow default properties as template variables (see Template for
 prompts) and passes the result to the executor. The executor runs Claude Code in non-interactive
 mode with the step's permission mode (`--permission-mode <mode>`, `auto` unless the step sets
-`permission_mode`) in the project directory, using the model and effort resolved for the step (see
-Task overrides) and the task's `git_worktree` (see Git worktree). Every `claude` step
-runs with `--output-format stream-json --verbose`: Claude Code writes one JSON event per line, and
+`permission_mode`) in the task's working directory (see Target worktree): the project directory,
+the project directory with `-w <name>` for a Claude worktree, or the directory in
+`git.target_worktree`. It uses the model and effort resolved for the step (see Task overrides).
+Every `claude` step runs with `--output-format stream-json --verbose`: Claude Code writes one JSON event per line, and
 Garage logs Claude's text messages and tool calls as they arrive (see Logging). For a step with
 output properties Garage builds a JSON Schema from the declaration and passes it with
 `--json-schema` (see Output schema). The model is passed
@@ -492,7 +577,7 @@ The permission mode is passed the same way, exactly as written; a step whose per
 Claude Code rejects fails like any other failed step, and a hook like any other failed hook. A
 `claude` hook runs with the permission mode of its own step, not of the step that lists it.
 Without output properties, exit code 0 is success; any other outcome (a non-zero exit code, a
-signal, an unknown exit status, or a failure to start, including a project directory that
+signal, an unknown exit status, or a failure to start, including a project or target directory that
 disappeared after the start checks) fails the step and makes the task `CANCELLED`, keeping its
 passed steps, like a failed `cmd` step. With output properties, exit code 0 is not enough: the
 output object in `structured_output` of the final `result` event decides the outcome, and a missing
@@ -511,16 +596,17 @@ Rendered values are inserted as they are, without shell escaping. The executor r
 command through the system shell (`/bin/sh -c <command>`), so shell syntax and the server's
 environment variables work: `echo "Hello, \"$ENV_GREETING\"!"` prints the value of `ENV_GREETING`.
 The command runs with the project directory as its working directory, so
-`cmd = "./scripts/greeting.sh"` runs `<project directory>/scripts/greeting.sh`. It gets no input on
-stdin. Task overrides and `git_worktree` are ignored. After the command ends, its stdout is printed
+`cmd = "./scripts/greeting.sh"` runs `<project directory>/scripts/greeting.sh`; when the task has
+`git.target_worktree`, it runs inside that directory instead (see Target worktree). It gets no input
+on stdin. Task overrides are ignored. After the command ends, its stdout is printed
 to the server stdout and its stderr to the server stderr, under the command output header; nothing
 is printed when both are empty. Output is not streamed while the command runs.
 
 - Exit code 0 is success: the step passes as described in Garage runner. For a step with output
   properties, its stdout must then hold a valid `success` output object (see Step output).
 - A non-zero exit code, an unknown exit status, or a failure to start the command (including a
-  project directory that disappeared after the start checks) makes the task `CANCELLED`, keeping
-  its passed steps.
+  project or target directory that disappeared after the start checks) makes the task `CANCELLED`,
+  keeping its passed steps.
 - A command killed by a signal Garage did not send leaves the task unchanged and postpones it by
   30 seconds (see Processing delay); the same step runs again later.
 - A cancel event stops the command and leaves the task `ACTIVE` (interrupted); a graceful stop waits
@@ -552,7 +638,8 @@ the passed steps, and the task becomes `FINISHED` if it is the target step, othe
     - `name` - (opt) name of the task
     - `target_step` - (opt) target step of the task
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
-    - `properties` - (opt) task properties, must not have a top-level `garage` key
+    - `properties` - (opt) task properties, must not have a top-level `garage` key, and a top-level
+      `git` key must hold only a valid `target_worktree` (see Target worktree)
 -
 `garage tasks update --id ? --project_id ? --name ? --target_step ? --passed_steps [] --properties {}`
     - `id` - (required) update task by its ID
@@ -562,16 +649,18 @@ the passed steps, and the task becomes `FINISHED` if it is the target step, othe
     - `passed_steps` - (opt) replace task passed steps with a JSON array of step names if present
     - `status` - (opt) current status of the task (DRAFT,ACTIVE,FINISHED,CANCELLED)
     - `properties` - (opt) replace task properties if present, must not have a top-level `garage`
-      key
+      key, and a top-level `git` key must hold only a valid `target_worktree`; a relative
+      `target_worktree` is resolved against the new project when `project_id` is given too
 - `garage tasks set-property --id ? --key ? ?` - sets one task property, keeping the others
     - `id` - (required) update task by its ID
     - `key` - (required) key of the property, dots separate nested object keys (e.g.
-      `specs.proposal_path`), the first part must not be `garage`
+      `specs.proposal_path`), the first part must not be `garage`, and a key whose first part is
+      `git` must be exactly `git.target_worktree`
     - last positional argument - (required) value of the property, stored as a string
 
 Task output (`tasks get`, `tasks add`, `tasks update`, `tasks set-property`) shows the task
 properties in the `properties` field. It shows only the task's own properties, without the workflow
-default properties. It shows `next_process_at` as a Unix timestamp in seconds, like `created_at`.
+default properties, and `git.target_worktree` as the stored absolute path. It shows `next_process_at` as a Unix timestamp in seconds, like `created_at`.
 
 ##### Environment variables
 
@@ -584,13 +673,15 @@ All environment variables are read by `garage-cli` and passed to libraries as co
 
 #### Garage executor
 
-Runs a step process in a given directory and returns its stdout, stderr and exit status. A cancel
+Runs a step process in the working directory given with each request, separately from the project
+directory, and returns its stdout, stderr and exit status. A cancel
 handle sends `SIGINT` or `SIGTERM` to the started process. On request it also sends each line of
 stdout and stderr to the caller as the line arrives.
 
 - Claude request: runs Claude Code in non-interactive mode with `--output-format stream-json
   --verbose`, the permission mode (`--permission-mode`, `auto` by default), the model, effort,
-  optional worktree and optional JSON Schema (`--json-schema`), and passes the prompt on stdin.
+  optional Claude worktree name (`-w`, passed only for a Claude worktree) and optional JSON Schema
+  (`--json-schema`), and passes the prompt on stdin.
 - Command request: runs `/bin/sh -c <command>` with stdin closed, inheriting the environment.
 
 Library: `garage-executor`
@@ -624,7 +715,7 @@ prompt = "/implement-prd {{ prd_path }}"
 name = "checkout"
 
 [steps.cmd]
-cmd = "git checkout {{ git.target_branch }}"
+cmd = "git checkout {{ target_branch }}"
 
 [[steps]]
 name = "fast_development"
@@ -650,10 +741,14 @@ garage tasks set-property --id {{ garage.task_id }} --key spec.exists "$found" >
 
 [[steps]]
 name = "create_worktree"
-when = ["git_worktree is defined"]
+output_properties = ["git.target_worktree"]
 
 [steps.cmd]
-cmd = "git worktree add '.claude/worktrees/{{ git_worktree }}'"
+cmd = """
+set -e
+git worktree add '../wt-{{ garage.task_id }}' >&2
+jq -nc --arg dir "../wt-{{ garage.task_id }}" '{result: "success", properties: {git: {target_worktree: $dir}}}'
+"""
 
 [[steps]]
 name = "resolve_target_branch"
@@ -688,7 +783,7 @@ versions, is rejected):
 - `dependencies` (opt, default empty) - list of step names that must pass before this step runs.
   Unknown step names and dependency cycles are validation errors for every kind of step.
 - `queues` (opt, default empty) - list of execution queue names (see Execution queues), e.g.
-  `["tests", "{{ git.worktree }}-code"]`. Each entry is a `minijinja` template. A `queues` value
+  `["tests", "{{ worktree_name }}-code"]`. Each entry is a `minijinja` template. A `queues` value
   that is not an array, an entry that is not a string, an entry that is blank (empty or whitespace
   only), or an entry with invalid template syntax is a validation error naming the step, reported
   together with the other workflow violations. Queues cannot be set from task properties or
@@ -732,7 +827,9 @@ other workflow violations:
 
 - a value that is not an array, or an entry that is neither a string nor a table;
 - a name that `tasks set-property` rejects as a key: a name with an empty part (`.a`, `a.`, `a..b`,
-  or an empty name) or with `garage` as its first part (`garage`, `garage.key`);
+  or an empty name), with `garage` as its first part (`garage`, `garage.key`), or with `git` as its
+  first part other than `git.target_worktree` (`git`, `git.branch`);
+- `git.target_worktree` with a `type` other than `string`;
 - an entry table without `name`, a `name`, `type` or `description` that is not a string, a `type`
   other than `string`, `boolean` and `number`, or any other key in the table;
 - a name declared twice;
@@ -782,8 +879,12 @@ git_base_branch = "origin/main"
   not apply to `cmd` and grouping steps. They are not template variables. The default model is
   passed to Claude Code exactly as written.
 - Every other key is a default task property, used when the task properties do not have the key,
-  e.g. as a template variable or as `git_worktree`. A `permission_mode` key is such an ordinary
-  property: it does not change the permission mode of any step.
+  e.g. as a template variable or as `git.target_worktree` (see Target worktree). A
+  `permission_mode` key is such an ordinary property: it does not change the permission mode of any
+  step.
+- `git = { target_worktree = "..." }` sets the default directory of all tasks. A task that does not
+  have `git.target_worktree`, including a task with `{"git": {}}`, gets it; a relative default is
+  resolved against the task's project directory each time a step or hook starts.
 - The task's own properties win. Objects are merged recursively: when both the default and the task
   have an object under the same key, the task gets the keys of both, and on a conflict at any level
   the task value wins. When either value is not an object, the task value replaces the default
@@ -800,7 +901,9 @@ the offending key (e.g. `properties.model`), reported together with the other wo
 - `effort` that is not one of `low`, `medium`, `high`, `xhigh`, `max`;
 - a top-level `garage` key (reserved for Garage);
 - a top-level key equal to a step name (per-step settings belong in the step itself);
-- `git_worktree` that is not a string or is not a valid worktree name;
+- a `git` value that is not a table (`properties.git`), a key under `git` other than
+  `target_worktree` (`properties.git.<key>`), or a `target_worktree` that is not a non-blank string
+  without a NUL character (`properties.git.target_worktree`);
 - a TOML date/time value or a non-finite float (`nan`, `inf`) at any level, which have no JSON
   equivalent.
 
@@ -808,8 +911,8 @@ the offending key (e.g. `properties.model`), reported together with the other wo
 
 Use `minijinja` library.
 
-- Each top-level key of the task properties is a template variable, e.g. `{{ git.branch }}`,
-  except the reserved `garage` key. Task overrides are not template variables.
+- Each top-level key of the task properties is a template variable, e.g.
+  `{{ git.target_worktree }}`, except the reserved `garage` key. Task overrides are not template variables.
 - The workflow default properties are template variables like task properties (see Default
   properties): a prompt using `{{ git_base_branch }}` renders for a task that does not set it when
   `[properties]` sets it. The default `model` and `effort` are not template variables.
@@ -826,7 +929,10 @@ Use `minijinja` library.
 
 #### Garage storage
 
-Stores projects and tasks using sqlite database. Provides API for other crates.
+Stores projects and tasks using sqlite database. Provides API for other crates. Every write of
+task properties (`tasks add`, `tasks update`, `tasks set-property` and the saved output properties of
+a step) checks the `git` property and resolves `git.target_worktree` against the directory of the
+task's project, read in the same transaction as the write (see Target worktree).
 
 Library: `garage-storage`
 

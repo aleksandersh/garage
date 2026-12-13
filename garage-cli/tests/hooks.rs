@@ -276,14 +276,14 @@ async fn worktree_condition_decides_whether_the_command_runs() {
     );
     fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
     f.workflow(
-        "[[steps]]\nname = \"create_worktree\"\nwhen = [\"git_worktree is defined\"]\ncmd.cmd = \"git worktree add '.claude/worktrees/{{ git_worktree }}'\"\n\n[[steps]]\nname = \"code\"\ndependencies = [\"create_worktree\"]\ncmd.cmd = \"echo code >> ../bin/order\"\n",
+        "[[steps]]\nname = \"create_worktree\"\nwhen = [\"worktree_name is defined\"]\ncmd.cmd = \"git worktree add '.claude/worktrees/{{ worktree_name }}'\"\n\n[[steps]]\nname = \"code\"\ndependencies = [\"create_worktree\"]\ncmd.cmd = \"echo code >> ../bin/order\"\n",
     );
     let without = f.task(Some("code"), None).await;
     let server = spawn(&f);
     let finished = f.wait_for(without.id, TaskStatus::Finished, "code").await;
     assert!(!f.stub_has("git_runs"));
     let with = f
-        .task(Some("code"), Some(json!({"git_worktree": "feature"})))
+        .task(Some("code"), Some(json!({"worktree_name": "feature"})))
         .await;
     let finished_with = f.wait_for(with.id, TaskStatus::Finished, "code").await;
 
@@ -301,7 +301,7 @@ async fn worktree_condition_decides_whether_the_command_runs() {
     );
     assert_has(
         &stderr,
-        "task 1: started, target step 'code'\ntask 1: step 'create_worktree' started\ntask 1: step 'create_worktree' skipped: condition 'git_worktree is defined' is false\ntask 1: step 'code' started\n",
+        "task 1: started, target step 'code'\ntask 1: step 'create_worktree' started\ntask 1: step 'create_worktree' skipped: condition 'worktree_name is defined' is false\ntask 1: step 'code' started\n",
     );
 }
 

@@ -969,7 +969,7 @@ async fn save_step_result_saves_when_active() {
 
     let result = f
         .storage
-        .save_step_result(created.id, |_fresh| {
+        .save_step_result(created.id, |_fresh, _| {
             Some(StepResultUpdate {
                 status: TaskStatus::Finished,
                 passed_steps: vec!["s1".to_owned()],
@@ -1000,7 +1000,7 @@ async fn save_step_result_replaces_properties_only_when_given() {
 
     let kept = f
         .storage
-        .save_step_result(created.id, |fresh| {
+        .save_step_result(created.id, |fresh, _| {
             Some(StepResultUpdate {
                 status: TaskStatus::Active,
                 passed_steps: fresh.passed_steps.clone(),
@@ -1011,7 +1011,7 @@ async fn save_step_result_replaces_properties_only_when_given() {
         .unwrap();
     let replaced = f
         .storage
-        .save_step_result(created.id, |fresh| {
+        .save_step_result(created.id, |fresh, _| {
             Some(StepResultUpdate {
                 status: TaskStatus::Active,
                 passed_steps: fresh.passed_steps.clone(),
@@ -1055,7 +1055,7 @@ async fn save_step_result_unchanged_when_not_active() {
 
     let result = f
         .storage
-        .save_step_result(created.id, |_fresh| {
+        .save_step_result(created.id, |_fresh, _| {
             panic!("decide must not be called when task is not ACTIVE");
         })
         .await
@@ -1081,7 +1081,7 @@ async fn save_step_result_unchanged_when_decide_returns_none() {
 
     let result = f
         .storage
-        .save_step_result(created.id, |_fresh| None)
+        .save_step_result(created.id, |_fresh, _| None)
         .await
         .unwrap();
 
@@ -1107,7 +1107,7 @@ async fn save_step_result_only_writes_status_and_passed_steps() {
 
     let result = f
         .storage
-        .save_step_result(created.id, |_fresh| {
+        .save_step_result(created.id, |_fresh, _| {
             Some(StepResultUpdate {
                 status: TaskStatus::Finished,
                 passed_steps: vec!["s1".to_owned()],
@@ -1154,7 +1154,7 @@ async fn save_step_result_with_null_passed_steps() {
 
     let result = f
         .storage
-        .save_step_result(created.id, |fresh| {
+        .save_step_result(created.id, |fresh, _| {
             assert_eq!(fresh.passed_steps, Vec::<String>::new());
             Some(StepResultUpdate {
                 status: TaskStatus::Finished,
@@ -1187,7 +1187,7 @@ async fn save_step_result_decide_sees_fresh_state() {
 
     let result = f
         .storage
-        .save_step_result(created.id, |fresh| {
+        .save_step_result(created.id, |fresh, _| {
             assert_eq!(fresh.passed_steps, ["a"]);
             assert_eq!(fresh.target_step.as_deref(), Some("c"));
             let mut passed = fresh.passed_steps.clone();
@@ -1214,7 +1214,7 @@ async fn save_step_result_not_found() {
 
     let err = f
         .storage
-        .save_step_result(999, |_| {
+        .save_step_result(999, |_, _| {
             Some(StepResultUpdate {
                 status: TaskStatus::Draft,
                 passed_steps: Vec::new(),
@@ -1548,22 +1548,22 @@ async fn nested_garage_keys_and_git_are_ordinary_properties() {
     let updated = f
         .storage
         .update_task(TaskUpdate {
-            properties: Some(json!({"git": {"branch": "x"}})),
+            properties: Some(json!({"repo": {"branch": "x"}})),
             ..update(1)
         })
         .await
         .unwrap();
     let nested = f
         .storage
-        .set_task_property(property(1, "git.garage", json!("y")))
+        .set_task_property(property(1, "repo.garage", json!("y")))
         .await
         .unwrap();
 
     assert_eq!(created.properties, Some(json!({"a": {"garage": 1}})));
-    assert_eq!(updated.properties, Some(json!({"git": {"branch": "x"}})));
+    assert_eq!(updated.properties, Some(json!({"repo": {"branch": "x"}})));
     assert_eq!(
         nested.properties,
-        Some(json!({"git": {"branch": "x", "garage": "y"}}))
+        Some(json!({"repo": {"branch": "x", "garage": "y"}}))
     );
 }
 
@@ -1724,7 +1724,7 @@ async fn edits_keep_next_process_at() {
     assert_eq!(with_property.next_process_at, until);
     let saved = f
         .storage
-        .save_step_result(created.id, |fresh| {
+        .save_step_result(created.id, |fresh, _| {
             Some(StepResultUpdate {
                 status: TaskStatus::Active,
                 passed_steps: fresh.passed_steps.clone(),
@@ -1737,4 +1737,134 @@ async fn edits_keep_next_process_at() {
         panic!("expected Saved, got {saved:?}");
     };
     assert_eq!(saved.next_process_at, until);
+}
+
+#[tokio::test]
+async fn save_step_result_gives_the_project_directory_of_the_task() {
+    let (f, created) = one_task(None).await;
+    f.storage
+        .update_task(TaskUpdate {
+            status: Some(TaskStatus::Active),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+    let mut seen = None;
+
+    f.storage
+        .save_step_result(created.id, |_, directory| {
+            seen = Some(directory.to_owned());
+            None
+        })
+        .await
+        .unwrap();
+
+    let project = f.storage.get_project(created.project_id).await.unwrap();
+    assert_eq!(seen, Some(project.directory));
+}
+
+#[tokio::test]
+async fn tasks_store_the_target_worktree_resolved_against_their_project() {
+    let f = fixture().await;
+    f.storage
+        .create_project(project("/work/app"))
+        .await
+        .unwrap();
+    f.storage
+        .create_project(project("/work/other"))
+        .await
+        .unwrap();
+
+    let created = f
+        .storage
+        .create_task(NewTask {
+            properties: Some(json!({"git": {"target_worktree": "../wt"}})),
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+    let moved = f
+        .storage
+        .update_task(TaskUpdate {
+            project_id: Some(2),
+            properties: Some(json!({"git": {"target_worktree": "wt/./a/"}})),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+    let only_moved = f
+        .storage
+        .update_task(TaskUpdate {
+            project_id: Some(1),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+    let set = f
+        .storage
+        .set_task_property(property(created.id, "git.target_worktree", json!("..")))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        created.properties,
+        Some(json!({"git": {"target_worktree": "/work/wt"}}))
+    );
+    assert_eq!(
+        moved.properties,
+        Some(json!({"git": {"target_worktree": "/work/other/wt/a"}}))
+    );
+    assert_eq!(only_moved.properties, moved.properties);
+    assert_eq!(
+        set.properties,
+        Some(json!({"git": {"target_worktree": "/work"}}))
+    );
+}
+
+#[tokio::test]
+async fn invalid_git_properties_are_rejected_on_every_save() {
+    let (f, created) = one_task(Some(json!({"a": 1}))).await;
+
+    let added = f
+        .storage
+        .create_task(NewTask {
+            properties: Some(json!({"git": {"branch": "main"}})),
+            ..new_task(1)
+        })
+        .await
+        .unwrap_err();
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            properties: Some(json!({"git": {"target_worktree": " "}})),
+            ..update(created.id)
+        })
+        .await
+        .unwrap_err();
+    let set = f
+        .storage
+        .set_task_property(property(created.id, "git.branch", json!("main")))
+        .await
+        .unwrap_err();
+
+    for err in [added, updated, set] {
+        assert!(matches!(err, StorageError::GitProperty(_)), "{err:?}");
+    }
+    assert_eq!(all_tasks(&f.storage).await, [created]);
+}
+
+#[tokio::test]
+async fn a_target_worktree_in_a_missing_project_reports_the_project() {
+    let f = fixture().await;
+
+    let err = f
+        .storage
+        .create_task(NewTask {
+            properties: Some(json!({"git": {"target_worktree": "wt"}})),
+            ..new_task(42)
+        })
+        .await
+        .unwrap_err();
+
+    assert!(matches!(err, StorageError::ProjectNotFound(42)), "{err:?}");
 }

@@ -3,9 +3,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use garage_common::{
-    NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter, PropertyKey,
-    RESERVED_PROPERTY, SetPropertyError, StorageConfig, Task, TaskFilter, TaskProperty, TaskStatus,
-    TaskUpdate, has_reserved_property, set_properties,
+    GitPropertyError, NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter,
+    PropertyKey, RESERVED_PROPERTY, SetPropertyError, StorageConfig, Task, TaskFilter,
+    TaskProperty, TaskStatus, TaskUpdate, check_git_property, has_reserved_property,
+    resolve_git_property, set_properties,
 };
 use serde_json::Value;
 use sqlx::error::ErrorKind;
@@ -89,6 +90,8 @@ pub enum StorageError {
     PropertyNotObject { id: i64, key: String },
     #[error("property '{RESERVED_PROPERTY}' is reserved for Garage")]
     ReservedProperty,
+    #[error(transparent)]
+    GitProperty(#[from] GitPropertyError),
     #[error("stored passed steps of task {0} are not a JSON array of strings")]
     InvalidPassedSteps(i64),
     #[error("stored properties of task {id} are not valid JSON")]
@@ -196,30 +199,11 @@ impl Storage {
     }
 
     pub async fn create_task(&self, task: NewTask) -> Result<Task, StorageError> {
-        reject_reserved_property(task.properties.as_ref())?;
-        let now = now();
-        let row: TaskRow = sqlx::query_as(concat!(
-            "INSERT INTO tasks (
-                project_id, name, status, target_step, passed_steps, properties, created_at,
-                updated_at, next_process_at
-             )
-             VALUES (?, ?, ?, ?, jsonb('[]'), jsonb(?), ?, ?, ?)
-             RETURNING ",
-            task_columns!()
-        ))
-        .bind(task.project_id)
-        .bind(task.name)
-        .bind(task.status.unwrap_or_default().as_str())
-        .bind(task.target_step)
-        .bind(task.properties.map(|properties| properties.to_string()))
-        .bind(now)
-        .bind(now)
-        .bind(now)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|err| project_error(err, task.project_id))?;
-
-        row.try_into()
+        check_properties(task.properties.as_ref())?;
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result = create_task_inner(&mut conn, task).await;
+        finish_transaction(&mut conn, result).await
     }
 
     pub async fn get_tasks(&self, filter: TaskFilter) -> Result<Vec<Task>, StorageError> {
@@ -263,52 +247,20 @@ impl Storage {
     }
 
     pub async fn update_task(&self, update: TaskUpdate) -> Result<Task, StorageError> {
-        let id = update.id;
-        reject_reserved_property(update.properties.as_ref())?;
+        check_properties(update.properties.as_ref())?;
         if update.is_empty() {
-            return self.get_task(id).await;
+            return self.get_task(update.id).await;
         }
-
-        let project_id = update.project_id;
-        let row: Option<TaskRow> = sqlx::query_as(concat!(
-            "UPDATE tasks SET
-                project_id = COALESCE(?1, project_id),
-                name = COALESCE(?2, name),
-                target_step = COALESCE(?3, target_step),
-                passed_steps = COALESCE(jsonb(?4), passed_steps),
-                status = COALESCE(?5, status),
-                properties = COALESCE(jsonb(?6), properties),
-                updated_at = ?7
-             WHERE id = ?8
-             RETURNING ",
-            task_columns!()
-        ))
-        .bind(project_id)
-        .bind(update.name)
-        .bind(update.target_step)
-        .bind(
-            update
-                .passed_steps
-                .map(|passed_steps| Value::from(passed_steps).to_string()),
-        )
-        .bind(update.status.map(TaskStatus::as_str))
-        .bind(update.properties.map(|properties| properties.to_string()))
-        .bind(now())
-        .bind(id)
-        .fetch_optional(&self.pool)
-        .await
-        .map_err(|err| match project_id {
-            Some(project_id) => project_error(err, project_id),
-            None => err.into(),
-        })?;
-
-        row.ok_or(StorageError::TaskNotFound(id))?.try_into()
+        let mut conn = self.pool.acquire().await?;
+        sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
+        let result = update_task_inner(&mut conn, update).await;
+        finish_transaction(&mut conn, result).await
     }
 
     pub async fn save_step_result(
         &self,
         id: i64,
-        decide: impl FnOnce(&Task) -> Option<StepResultUpdate>,
+        decide: impl FnOnce(&Task, &str) -> Option<StepResultUpdate>,
     ) -> Result<SaveStepResult, StorageError> {
         let mut conn = self.pool.acquire().await?;
         sqlx::query("BEGIN IMMEDIATE").execute(&mut *conn).await?;
@@ -375,7 +327,7 @@ async fn select_task(conn: &mut SqliteConnection, id: i64) -> Result<Task, Stora
 async fn save_step_result_inner(
     conn: &mut SqliteConnection,
     id: i64,
-    decide: impl FnOnce(&Task) -> Option<StepResultUpdate>,
+    decide: impl FnOnce(&Task, &str) -> Option<StepResultUpdate>,
 ) -> Result<SaveStepResult, StorageError> {
     let task = select_task(conn, id).await?;
 
@@ -383,7 +335,8 @@ async fn save_step_result_inner(
         return Ok(SaveStepResult::Unchanged(task));
     }
 
-    let Some(update) = decide(&task) else {
+    let directory = select_project_directory(conn, task.project_id).await?;
+    let Some(update) = decide(&task, &directory) else {
         return Ok(SaveStepResult::Unchanged(task));
     };
 
@@ -414,7 +367,14 @@ async fn set_task_property_inner(
 ) -> Result<Task, StorageError> {
     let id = property.task_id;
     let task = select_task(conn, id).await?;
-    let properties = with_property(id, task.properties, &property.key, property.value)?;
+    let directory = select_project_directory(conn, task.project_id).await?;
+    let properties = with_property(
+        id,
+        task.properties,
+        &property.key,
+        property.value,
+        &directory,
+    )?;
 
     let row: TaskRow = sqlx::query_as(concat!(
         "UPDATE tasks SET
@@ -438,18 +398,129 @@ fn with_property(
     properties: Option<Value>,
     key: &PropertyKey,
     value: Value,
+    project_directory: &str,
 ) -> Result<Value, StorageError> {
-    set_properties(properties, [(key, value)]).map_err(|err| match err {
+    set_properties(properties, [(key, value)], project_directory).map_err(|err| match err {
         SetPropertyError::PropertiesNotObject => StorageError::PropertiesNotObject(id),
         SetPropertyError::PropertyNotObject(key) => StorageError::PropertyNotObject { id, key },
+        SetPropertyError::Git(err) => StorageError::GitProperty(err),
     })
 }
 
-fn reject_reserved_property(properties: Option<&Value>) -> Result<(), StorageError> {
-    if properties.is_some_and(has_reserved_property) {
+fn check_properties(properties: Option<&Value>) -> Result<(), StorageError> {
+    let Some(properties) = properties else {
+        return Ok(());
+    };
+    if has_reserved_property(properties) {
         return Err(StorageError::ReservedProperty);
     }
+    check_git_property(properties)?;
     Ok(())
+}
+
+async fn select_project_directory(
+    conn: &mut SqliteConnection,
+    project_id: i64,
+) -> Result<String, StorageError> {
+    sqlx::query_scalar("SELECT directory FROM projects WHERE id = ?1")
+        .bind(project_id)
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(StorageError::ProjectNotFound(project_id))
+}
+
+async fn resolved_properties(
+    conn: &mut SqliteConnection,
+    properties: Option<Value>,
+    project_id: i64,
+) -> Result<Option<String>, StorageError> {
+    let Some(mut properties) = properties else {
+        return Ok(None);
+    };
+    let directory = select_project_directory(conn, project_id).await?;
+    resolve_git_property(&mut properties, &directory);
+    Ok(Some(properties.to_string()))
+}
+
+async fn create_task_inner(
+    conn: &mut SqliteConnection,
+    task: NewTask,
+) -> Result<Task, StorageError> {
+    let properties = resolved_properties(conn, task.properties, task.project_id).await?;
+    let now = now();
+    let row: TaskRow = sqlx::query_as(concat!(
+        "INSERT INTO tasks (
+            project_id, name, status, target_step, passed_steps, properties, created_at,
+            updated_at, next_process_at
+         )
+         VALUES (?, ?, ?, ?, jsonb('[]'), jsonb(?), ?, ?, ?)
+         RETURNING ",
+        task_columns!()
+    ))
+    .bind(task.project_id)
+    .bind(task.name)
+    .bind(task.status.unwrap_or_default().as_str())
+    .bind(task.target_step)
+    .bind(properties)
+    .bind(now)
+    .bind(now)
+    .bind(now)
+    .fetch_one(&mut *conn)
+    .await
+    .map_err(|err| project_error(err, task.project_id))?;
+
+    row.try_into()
+}
+
+async fn update_task_inner(
+    conn: &mut SqliteConnection,
+    update: TaskUpdate,
+) -> Result<Task, StorageError> {
+    let id = update.id;
+    let project_id = update.project_id;
+    let properties = match update.properties {
+        None => None,
+        Some(properties) => {
+            let target_project = match project_id {
+                Some(project_id) => project_id,
+                None => select_task(conn, id).await?.project_id,
+            };
+            resolved_properties(conn, Some(properties), target_project).await?
+        }
+    };
+    let row: Option<TaskRow> = sqlx::query_as(concat!(
+        "UPDATE tasks SET
+            project_id = COALESCE(?1, project_id),
+            name = COALESCE(?2, name),
+            target_step = COALESCE(?3, target_step),
+            passed_steps = COALESCE(jsonb(?4), passed_steps),
+            status = COALESCE(?5, status),
+            properties = COALESCE(jsonb(?6), properties),
+            updated_at = ?7
+         WHERE id = ?8
+         RETURNING ",
+        task_columns!()
+    ))
+    .bind(project_id)
+    .bind(update.name)
+    .bind(update.target_step)
+    .bind(
+        update
+            .passed_steps
+            .map(|passed_steps| Value::from(passed_steps).to_string()),
+    )
+    .bind(update.status.map(TaskStatus::as_str))
+    .bind(properties)
+    .bind(now())
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+    .map_err(|err| match project_id {
+        Some(project_id) => project_error(err, project_id),
+        None => err.into(),
+    })?;
+
+    row.ok_or(StorageError::TaskNotFound(id))?.try_into()
 }
 
 fn project_error(err: sqlx::Error, project_id: i64) -> StorageError {

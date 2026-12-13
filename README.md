@@ -88,13 +88,13 @@ name = "checkout"
 when = ["target_branch is defined"]
 
 [[steps.output_properties]]
-name = "git.checked_out"
+name = "checkout.done"
 type = "boolean"
 
 [steps.cmd]
 cmd = """
 git checkout {{ target_branch }} >&2 &&
-echo '{"result": "success", "properties": {"git": {"checked_out": true}}}'
+echo '{"result": "success", "properties": {"checkout": {"done": true}}}'
 """
 
 [[steps]]
@@ -109,7 +109,8 @@ conditions and output properties:
   default, passed to Claude Code as `--permission-mode`). The prompt is a `minijinja` template
   with task properties as variables.
 - `[steps.cmd]` — `cmd` (required), a `minijinja` template rendered like a prompt. The command
-  runs through `/bin/sh` in the project directory with the server's environment and no stdin, e.g.
+  runs through `/bin/sh` in the task's working directory (the project directory unless the task
+  sets a git worktree) with the server's environment and no stdin, e.g.
   `echo "Hello, \"$ENV_GREETING\"!"`.
 - `before`, `after` — steps to run right before and after the step as hooks.
 - `when` — `minijinja` conditions over the task properties. If one is false, the step is skipped.
@@ -133,12 +134,7 @@ git_base_branch = "origin/main"
 #### Template variables
 
 Each top-level key of the task properties, or of the workflow `[properties]` when the task does not
-set it, is available as a template variable, e.g. `{{ git.branch }}`.
-
-`git_worktree` is a template variable too. Besides naming the git worktree Claude creates and works
-in (`claude -w <git_worktree>`) for `claude` steps, it can be used in prompts and commands, e.g.
-`{{ git_worktree }}`. It comes from the task properties, or from `[properties]` when the task does
-not set it.
+set it, is available as a template variable, e.g. `{{ target_branch }}`.
 
 Garage provides the reserved `garage` object, always available regardless of the task properties:
 
@@ -157,6 +153,16 @@ name = "report"
 prompt = "Summarize task {{ garage.task_id }} of project {{ garage.project_id }}"
 ```
 
+#### Git worktree
+
+The `git.target_worktree` task property names the directory of the task's git worktree. Every
+`claude` and `cmd` step and hook of the task then runs in that directory instead of the project
+directory. A step can also return it as an output property.
+
+```
+garage tasks set-property --id 1 --key git.target_worktree .claude/worktrees/feat-x
+```
+
 #### Execution queues
 
 A step can list `queues` that its step shares with other steps. Each entry is a `minijinja` template
@@ -166,7 +172,7 @@ memory. Grouping steps take no locks.
 ```toml
 [[steps]]
 name = "run_tests"
-queues = ["tests", "{{ git.worktree }}-code"]
+queues = ["tests", "{{ worktree_name }}-code"]
 
 [steps.cmd]
 cmd = "cargo test"

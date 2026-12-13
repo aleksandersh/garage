@@ -3,10 +3,11 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value};
 
+use crate::git_property::{self, GitPropertyError};
+
 pub const RESERVED_PROPERTY: &str = "garage";
 pub const MODEL_PROPERTY: &str = "model";
 pub const EFFORT_PROPERTY: &str = "effort";
-pub const GIT_WORKTREE_PROPERTY: &str = "git_worktree";
 const PART_SEPARATOR: &str = ".";
 
 pub fn has_reserved_property(properties: &Value) -> bool {
@@ -80,11 +81,14 @@ pub enum SetPropertyError {
     PropertiesNotObject,
     #[error("property '{0}' is not a JSON object")]
     PropertyNotObject(String),
+    #[error(transparent)]
+    Git(#[from] GitPropertyError),
 }
 
 pub fn set_properties<'a>(
     properties: Option<Value>,
     entries: impl IntoIterator<Item = (&'a PropertyKey, Value)>,
+    project_directory: &str,
 ) -> Result<Value, SetPropertyError> {
     let mut root = match properties {
         None | Some(Value::Null) => Map::new(),
@@ -92,6 +96,13 @@ pub fn set_properties<'a>(
         Some(_) => return Err(SetPropertyError::PropertiesNotObject),
     };
     for (key, value) in entries {
+        git_property::check_git_key(key, &value)?;
+        let value = match value {
+            Value::String(path) if git_property::is_target_worktree_key(key) => {
+                Value::String(git_property::resolve_path(project_directory, &path))
+            }
+            value => value,
+        };
         set_in(&mut root, key, value)?;
     }
     Ok(Value::Object(root))
@@ -220,6 +231,7 @@ mod tests {
             properties,
             keys.iter()
                 .zip(entries.iter().map(|(_, value)| value.clone())),
+            "/work/app",
         )
     }
 
@@ -279,6 +291,44 @@ mod tests {
             assert_eq!(
                 set(Some(properties), &[("a", json!(1))]),
                 Err(SetPropertyError::PropertiesNotObject)
+            );
+        }
+    }
+
+    #[test]
+    fn set_properties_resolves_the_target_worktree_against_the_project_directory() {
+        assert_eq!(
+            set(
+                Some(json!({"git": {"branch": "main"}, "dir": "../x"})),
+                &[
+                    ("git.target_worktree", json!("../wt/./a/")),
+                    ("dir", json!("../y"))
+                ],
+            ),
+            Ok(json!({"git": {"branch": "main", "target_worktree": "/work/wt/a"}, "dir": "../y"}))
+        );
+        assert_eq!(
+            set(None, &[("git.target_worktree", json!("/work/wt"))]),
+            Ok(json!({"git": {"target_worktree": "/work/wt"}}))
+        );
+    }
+
+    #[test]
+    fn set_properties_rejects_invalid_git_keys_and_values() {
+        for (text, value) in [
+            ("git", json!("x")),
+            ("git", json!({"target_worktree": "../wt"})),
+            ("git.branch", json!("main")),
+            ("git.target_worktree.x", json!("y")),
+            ("git.target_worktree", json!(" ")),
+            ("git.target_worktree", json!(true)),
+        ] {
+            assert!(
+                matches!(
+                    set(Some(json!({"a": 1})), &[(text, value.clone())]),
+                    Err(SetPropertyError::Git(_))
+                ),
+                "{text} = {value}"
             );
         }
     }

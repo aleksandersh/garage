@@ -871,9 +871,7 @@ fn cycle_path(names: &[String]) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use garage_common::{
-        NamedEnum, ParsePropertyKeyError, ParseWorktreeNameError, WorktreeNameRule,
-    };
+    use garage_common::{NamedEnum, ParsePropertyKeyError};
 
     use crate::output::{OutputType, ParseOutputTypeError};
     use serde_json::json;
@@ -1766,7 +1764,7 @@ effort = "high"
     #[test]
     fn converts_every_json_compatible_toml_value() {
         let workflow = parse(&format!(
-            "{}\n[properties]\n{}\n\n[properties.git]\nremote = \"origin\"\n\n[properties.git.ci]\nretries = 3\n",
+            "{}\n[properties]\n{}\n\n[properties.repo]\nremote = \"origin\"\n\n[properties.repo.ci]\nretries = 3\n",
             step("prd", "Hi"),
             "text = \"x\"\ncount = 3\nratio = 1.5\ndone = true\ntags = [\"a\", 2, [false]]\ninline = { a = { b = \"c\" } }\nlist = [{ name = \"x\" }]",
         ));
@@ -1781,19 +1779,47 @@ effort = "high"
                 "tags": ["a", 2, [false]],
                 "inline": {"a": {"b": "c"}},
                 "list": [{"name": "x"}],
-                "git": {"remote": "origin", "ci": {"retries": 3}},
+                "repo": {"remote": "origin", "ci": {"retries": 3}},
             }))
         );
     }
 
     #[test]
-    fn keeps_default_git_worktree_as_a_property() {
-        let workflow = parse(&with_properties("git_worktree = \"shared\""));
+    fn keeps_any_default_git_worktree_as_an_ordinary_property() {
+        for (value, json) in [
+            ("\"shared\"", json!("shared")),
+            ("\"-x\"", json!("-x")),
+            ("1", json!(1)),
+        ] {
+            let workflow = parse(&with_properties(&format!("git_worktree = {value}")));
 
-        assert_eq!(
-            workflow.properties(),
-            &json_object(json!({"git_worktree": "shared"}))
-        );
+            assert_eq!(
+                workflow.properties(),
+                &json_object(json!({ "git_worktree": json })),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn keeps_a_default_target_worktree() {
+        for (properties, json) in [
+            (
+                "git = { target_worktree = \"/work/wt\" }",
+                json!({"git": {"target_worktree": "/work/wt"}}),
+            ),
+            (
+                "[properties.git]\ntarget_worktree = \"../wt\"",
+                json!({"git": {"target_worktree": "../wt"}}),
+            ),
+            ("git = {}", json!({"git": {}})),
+        ] {
+            assert_eq!(
+                parse(&with_properties(properties)).properties(),
+                &json_object(json),
+                "{properties}"
+            );
+        }
     }
 
     #[test]
@@ -1913,39 +1939,62 @@ effort = "high"
     }
 
     #[test]
-    fn rejects_invalid_default_git_worktrees() {
-        assert_eq!(
-            property_violations("git_worktree = 1"),
-            [invalid(
-                "git_worktree",
-                PropertyProblem::NotString("1".to_owned())
-            )]
-        );
-        for (name, rule) in [
-            ("", WorktreeNameRule::NonEmpty),
-            ("-x", WorktreeNameRule::NoLeadingDash),
-            ("../escape", WorktreeNameRule::NoDotSegments),
-            ("feat x", WorktreeNameRule::SegmentCharacters),
+    fn rejects_invalid_default_git_properties() {
+        for (properties, key, problem, message) in [
+            (
+                "git = \"x\"",
+                "git",
+                PropertyProblem::NotTable("\"x\"".to_owned()),
+                "properties.git: expected a table, got \"x\"",
+            ),
+            (
+                "git = { branch = \"main\" }",
+                "git.branch",
+                PropertyProblem::UnknownGitKey,
+                "properties.git.branch: 'git' may hold only 'target_worktree'",
+            ),
+            (
+                "git = { target_worktree = \"\" }",
+                "git.target_worktree",
+                PropertyProblem::NotNonBlankString("\"\"".to_owned()),
+                "properties.git.target_worktree: expected a non-blank string, got \"\"",
+            ),
+            (
+                "git = { target_worktree = \" \" }",
+                "git.target_worktree",
+                PropertyProblem::NotNonBlankString("\" \"".to_owned()),
+                "properties.git.target_worktree: expected a non-blank string, got \" \"",
+            ),
+            (
+                "git = { target_worktree = \"a\\u0000b\" }",
+                "git.target_worktree",
+                PropertyProblem::NotNonBlankString("\"a\\u0000b\"".to_owned()),
+                "properties.git.target_worktree: expected a non-blank string, got \"a\\u0000b\"",
+            ),
+            (
+                "git = { target_worktree = 1 }",
+                "git.target_worktree",
+                PropertyProblem::NotNonBlankString("1".to_owned()),
+                "properties.git.target_worktree: expected a non-blank string, got 1",
+            ),
         ] {
-            assert_eq!(
-                property_violations(&format!("git_worktree = \"{name}\"")),
-                [invalid(
-                    "git_worktree",
-                    PropertyProblem::Worktree(ParseWorktreeNameError {
-                        name: name.to_owned(),
-                        rule,
-                    })
-                )],
-                "{name}"
-            );
+            let violations = property_violations(properties);
+
+            assert_eq!(violations, [invalid(key, problem)], "{properties}");
+            assert_eq!(violations[0].to_string(), message, "{properties}");
         }
+    }
+
+    #[test]
+    fn reports_git_property_violations_together_with_the_others() {
+        let violations = property_violations("git = \"x\"\nmodel = \" \"");
+
         assert_eq!(
-            property_violations("git_worktree = \"-x\"")[0].to_string(),
-            "properties.git_worktree: invalid worktree name '-x': must not start with '-'"
-        );
-        assert_eq!(
-            property_violations("git_worktree = { name = \"x\" }")[0].to_string(),
-            "properties.git_worktree: expected a string, got {\"name\":\"x\"}"
+            violations,
+            [
+                invalid("git", PropertyProblem::NotTable("\"x\"".to_owned())),
+                invalid("model", PropertyProblem::Model(ParseModelError::Blank)),
+            ]
         );
     }
 
@@ -1957,7 +2006,7 @@ effort = "high"
             ("at = 1979-05-27T07:32:00Z", "at"),
             ("model = 2026-01-01", "model"),
             ("dates = [1, 2026-01-01]", "dates[1]"),
-            ("[properties.git]\nreleased = 2026-01-01", "git.released"),
+            ("[properties.repo]\nreleased = 2026-01-01", "repo.released"),
             ("list = [{ a = [2026-01-01] }]", "list[0].a[0]"),
         ];
 
@@ -3006,6 +3055,67 @@ output_properties = ["ignored"]
             .to_string(),
             "step #1 'a': output property #6: name 'garage.key' starts with 'garage', which is reserved for Garage"
         );
+    }
+
+    #[test]
+    fn rejects_git_output_properties_other_than_a_string_target_worktree() {
+        let found = output_problems(
+            r#"output_properties = ["git", "git.branch", { name = "git.target_worktree", type = "boolean" }, { name = "git.target_worktree.x" }, "ok"]"#,
+        );
+
+        assert_eq!(
+            found,
+            [
+                (1, OutputPropertyProblem::GitName("git".to_owned())),
+                (2, OutputPropertyProblem::GitName("git.branch".to_owned())),
+                (
+                    3,
+                    OutputPropertyProblem::TargetWorktreeType(OutputType::Boolean)
+                ),
+                (
+                    4,
+                    OutputPropertyProblem::GitName("git.target_worktree.x".to_owned())
+                ),
+            ]
+        );
+        assert_eq!(
+            Violation::InvalidOutputProperty {
+                step: at(1, "a"),
+                position: 2,
+                problem: OutputPropertyProblem::GitName("git.branch".to_owned()),
+            }
+            .to_string(),
+            "step #1 'a': output property #2: name 'git.branch' starts with 'git', which may hold only 'git.target_worktree'"
+        );
+        assert_eq!(
+            Violation::InvalidOutputProperty {
+                step: at(1, "a"),
+                position: 3,
+                problem: OutputPropertyProblem::TargetWorktreeType(OutputType::Number),
+            }
+            .to_string(),
+            "step #1 'a': output property #3: 'git.target_worktree' must have type 'string', got 'number'"
+        );
+    }
+
+    #[test]
+    fn accepts_git_target_worktree_as_a_string_output_property() {
+        for outputs in [
+            r#"output_properties = ["git.target_worktree"]"#,
+            r#"output_properties = [{ name = "git.target_worktree", type = "string" }]"#,
+        ] {
+            let workflow = parse(&with_outputs(outputs));
+
+            assert_eq!(
+                outputs_of(&workflow),
+                [("git.target_worktree".to_owned(), OutputType::String, None)],
+                "{outputs}"
+            );
+        }
+    }
+
+    fn outputs_of(workflow: &Workflow) -> Vec<(String, OutputType, Option<&str>)> {
+        outputs(workflow.step("a").unwrap())
     }
 
     #[test]

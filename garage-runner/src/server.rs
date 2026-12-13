@@ -30,6 +30,7 @@ use crate::progress::ClaudeProgress;
 use crate::properties::TaskProperties;
 use crate::queues::{QueueLocks, Queues};
 use crate::step_run::{Condition, Next, StepRun, Unit};
+use crate::target_directory;
 
 const MAX_ATTEMPTS: u32 = 5;
 const POSTPONEMENT: TimeDelta = TimeDelta::seconds(30);
@@ -66,7 +67,7 @@ enum Action {
         locks: QueueLocks,
     },
     Postpone(Unit),
-    Invalid(Unit, anyhow::Error),
+    Invalid(Unit, TaskStatus, anyhow::Error),
     Group(Unit),
     Skipped(Unit, String),
     ConditionFailed(Unit, String, anyhow::Error),
@@ -81,6 +82,7 @@ struct RunningUnit {
 struct Rendered {
     request: Request,
     queues: BTreeSet<String>,
+    target: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,22 +204,11 @@ impl Server {
                     .templates
                     .render_step(task, step, executor, dir.to_owned(), &workflow)
                 {
-                    Ok(Rendered { request, queues }) => {
-                        let locks = if is_directory(request.dir()) {
-                            self.queues.try_lock(queues)
-                        } else {
-                            None
-                        };
-                        match locks {
-                            Some(locks) => Action::Process {
-                                unit,
-                                request,
-                                locks,
-                            },
-                            None => Action::Postpone(unit),
-                        }
+                    Ok(rendered) => self.check_start(unit, rendered, dir),
+                    Err(err) => {
+                        let status = unit.rejection_status();
+                        Action::Invalid(unit, status, err)
                     }
-                    Err(err) => Action::Invalid(unit, err),
                 }
             }
             Next::Group(unit) => Action::Group(unit),
@@ -226,6 +217,28 @@ impl Server {
                 Action::ConditionFailed(unit, expression, error)
             }
             Next::Finished => Action::Finished,
+        }
+    }
+
+    fn check_start(&self, unit: Unit, rendered: Rendered, dir: &Path) -> Action {
+        let Rendered {
+            mut request,
+            queues,
+            target,
+        } = rendered;
+        if !is_directory(dir) {
+            return Action::Postpone(unit);
+        }
+        if let Err(err) = target_directory::place(&mut request, target.as_ref(), dir) {
+            return Action::Invalid(unit, TaskStatus::Cancelled, err.into());
+        }
+        match self.queues.try_lock(queues) {
+            Some(locks) => Action::Process {
+                unit,
+                request,
+                locks,
+            },
+            None => Action::Postpone(unit),
         }
     }
 
@@ -293,7 +306,7 @@ impl Server {
                     info!("{label}: stopped, still ACTIVE: {unit} postponed");
                     return RunState::Ended;
                 }
-                Action::Invalid(unit, err) => {
+                Action::Invalid(unit, status, err) => {
                     self.begin(run, &label);
                     if unit.is_hook() {
                         info!("{label}: {unit} started");
@@ -304,7 +317,7 @@ impl Server {
                     );
                     info!("{label}: {finished}");
                     return self
-                        .save_failure(task, &unit, unit.rejection_status(), &finished, &stop)
+                        .save_failure(task, &unit, status, &finished, &stop)
                         .await;
                 }
                 Action::ConditionFailed(unit, expression, err) => {
@@ -481,7 +494,7 @@ impl Server {
         &self,
         task: &Task,
         finished: &str,
-        decide: impl Fn(&Task) -> Option<StepResultUpdate>,
+        decide: impl Fn(&Task, &str) -> Option<StepResultUpdate>,
         stopper: &StopRequester,
     ) -> Option<SaveStepResult> {
         let label = task_label(task.id, task.name.as_deref());
@@ -489,7 +502,7 @@ impl Server {
         for attempt in 1..=MAX_ATTEMPTS {
             match self
                 .storage
-                .save_step_result(task.id, |fresh| decide(fresh))
+                .save_step_result(task.id, |fresh, directory| decide(fresh, directory))
                 .await
             {
                 Ok(result) => return Some(result),
@@ -524,7 +537,7 @@ impl Server {
         finished: &str,
         stopper: &StopRequester,
     ) -> Result<Task, RunState> {
-        match self.settle(task, finished, |_| None, stopper).await {
+        match self.settle(task, finished, |_, _| None, stopper).await {
             Some(SaveStepResult::Unchanged(fresh) | SaveStepResult::Saved(fresh))
                 if fresh.status == TaskStatus::Active =>
             {
@@ -551,9 +564,10 @@ impl Server {
             .settle(
                 task,
                 finished,
-                |fresh| {
+                |fresh, directory| {
                     let values = properties.iter().map(|(key, value)| (key, value.clone()));
-                    let (update, error) = match set_properties(fresh.properties.clone(), values) {
+                    let saved = set_properties(fresh.properties.clone(), values, directory);
+                    let (update, error) = match saved {
                         Ok(saved) => (
                             StepResultUpdate {
                                 status: TaskStatus::Active,
@@ -606,7 +620,7 @@ impl Server {
             .settle(
                 task,
                 finished,
-                |fresh| {
+                |fresh, _| {
                     let target = fresh.target_step.as_deref().unwrap_or("");
                     Some(passed_state(&fresh.passed_steps, main, target))
                 },
@@ -646,7 +660,7 @@ impl Server {
             .settle(
                 task,
                 finished,
-                |fresh| Some(failed_state(&fresh.passed_steps, status)),
+                |fresh, _| Some(failed_state(&fresh.passed_steps, status)),
                 stopper,
             )
             .await;
@@ -673,7 +687,7 @@ impl Server {
         stopper: &StopRequester,
     ) -> RunState {
         let Some(SaveStepResult::Unchanged(fresh) | SaveStepResult::Saved(fresh)) =
-            self.settle(task, finished, |_| None, stopper).await
+            self.settle(task, finished, |_, _| None, stopper).await
         else {
             return RunState::Open;
         };
@@ -700,7 +714,9 @@ impl Server {
         let status = unit.map_or(TaskStatus::Draft, Unit::rejection_status);
         match self
             .storage
-            .save_step_result(id, |fresh| Some(failed_state(&fresh.passed_steps, status)))
+            .save_step_result(id, |fresh, _| {
+                Some(failed_state(&fresh.passed_steps, status))
+            })
             .await
         {
             Ok(SaveStepResult::Saved(saved)) => {
@@ -921,7 +937,7 @@ impl Templates {
                     effort: properties.effort_for(step.name(), claude.effort()),
                     permission_mode: claude.permission_mode().clone(),
                     dir,
-                    worktree: properties.worktree.clone(),
+                    worktree: None,
                     json_schema: (!declared.is_empty())
                         .then(|| output::schema(declared).to_string()),
                 };
@@ -948,7 +964,12 @@ impl Templates {
             }
             queues.insert(name);
         }
-        Ok(Rendered { request, queues })
+        let target = target_directory::read(&variables);
+        Ok(Rendered {
+            request,
+            queues,
+            target,
+        })
     }
 }
 
@@ -1161,8 +1182,8 @@ mod tests {
     #[test]
     fn renders_nested_properties_with_attribute_syntax() {
         let rendered = render(
-            "Review {{ git.branch }}",
-            Some(json!({"git": {"branch": "feat-x"}})),
+            "Review {{ repo.branch }}",
+            Some(json!({"repo": {"branch": "feat-x"}})),
         );
 
         assert_eq!(rendered.unwrap(), "Review feat-x");
@@ -1193,8 +1214,8 @@ mod tests {
     fn missing_variables_and_attributes_fail() {
         let cases = [
             ("{{ user_name }}", json!({"name": "Alex"})),
-            ("{{ git.branch }}", json!({"git": {}})),
-            ("{{ git.branch }}", json!({"git": "main"})),
+            ("{{ repo.branch }}", json!({"repo": {}})),
+            ("{{ repo.branch }}", json!({"repo": "main"})),
             ("{% if user_name %}hi{% endif %}", json!({})),
         ];
 
@@ -1298,7 +1319,7 @@ mod tests {
         assert_eq!(err.kind(), minijinja::ErrorKind::UndefinedError);
     }
 
-    const DEFAULTS: &str = "[properties]\nmodel = \"claude-opus-4-6\"\neffort = \"low\"\ngit_base_branch = \"origin/main\"\n\n[properties.git]\nremote = \"origin\"\nbase_branch = \"origin/main\"\n";
+    const DEFAULTS: &str = "[properties]\nmodel = \"claude-opus-4-6\"\neffort = \"low\"\ngit_base_branch = \"origin/main\"\n\n[properties.repo]\nremote = \"origin\"\nbase_branch = \"origin/main\"\n";
 
     #[test]
     fn renders_default_properties_missing_from_the_task() {
@@ -1324,8 +1345,8 @@ mod tests {
     #[test]
     fn renders_nested_defaults_merged_with_the_task_object() {
         let rendered = render_with_defaults(
-            "{{ git.base_branch }} {{ git.remote }} {{ git.branch }}",
-            Some(json!({"git": {"base_branch": "origin/dev", "branch": "feature"}})),
+            "{{ repo.base_branch }} {{ repo.remote }} {{ repo.branch }}",
+            Some(json!({"repo": {"base_branch": "origin/dev", "branch": "feature"}})),
             DEFAULTS,
         );
 
@@ -1334,8 +1355,9 @@ mod tests {
 
     #[test]
     fn task_value_that_is_not_an_object_hides_nested_defaults() {
-        let err = render_with_defaults("{{ git.remote }}", Some(json!({"git": "none"})), DEFAULTS)
-            .unwrap_err();
+        let err =
+            render_with_defaults("{{ repo.remote }}", Some(json!({"repo": "none"})), DEFAULTS)
+                .unwrap_err();
 
         assert_eq!(err.kind(), minijinja::ErrorKind::UndefinedError);
     }
@@ -1407,8 +1429,8 @@ mod tests {
     #[test]
     fn renders_queues_with_task_properties_and_the_garage_object() {
         let rendered = render_queues(
-            r#"["tests", "{{ git.worktree }}-code", "task-{{ garage.task_id }}"]"#,
-            Some(json!({"git": {"worktree": "w1"}})),
+            r#"["tests", "{{ repo.worktree }}-code", "task-{{ garage.task_id }}"]"#,
+            Some(json!({"repo": {"worktree": "w1"}})),
             "",
         );
 
@@ -1480,7 +1502,7 @@ mod tests {
         assert_eq!(err.to_string(), "failed to render prompt");
     }
 
-    const CMD_WORKFLOW: &str = "[properties]\ngit_base_branch = \"origin/main\"\n\n[[steps]]\nname = \"checkout\"\nqueues = [\"{{ git.target_branch }}-code\"]\n\n[steps.cmd]\ncmd = \"git checkout {{ git.target_branch }} # {{ git_base_branch }} {{ garage.task_id }}\"\n";
+    const CMD_WORKFLOW: &str = "[properties]\ngit_base_branch = \"origin/main\"\n\n[[steps]]\nname = \"checkout\"\nqueues = [\"{{ repo.target_branch }}-code\"]\n\n[steps.cmd]\ncmd = \"git checkout {{ repo.target_branch }} # {{ git_base_branch }} {{ garage.task_id }}\"\n";
 
     fn rendered_command(rendered: &Rendered) -> &CommandRequest {
         match &rendered.request {
@@ -1494,7 +1516,7 @@ mod tests {
         let rendered = render_step(
             CMD_WORKFLOW,
             "checkout",
-            &task("checkout", Some(json!({"git": {"target_branch": "dev"}}))),
+            &task("checkout", Some(json!({"repo": {"target_branch": "dev"}}))),
         )
         .unwrap();
 
@@ -1525,7 +1547,7 @@ mod tests {
     #[test]
     fn cmd_ignores_invalid_overrides_and_git_worktree() {
         let properties = json!({
-            "git": {"target_branch": "dev"},
+            "repo": {"target_branch": "dev"},
             "model": " ",
             "effort": "extreme",
             "git_worktree": "-x",
@@ -1543,6 +1565,53 @@ mod tests {
             rendered_command(&rendered).command,
             "git checkout dev # origin/main 42"
         );
+    }
+
+    #[test]
+    fn rendered_steps_carry_the_merged_target_worktree_as_written() {
+        let toml = "[properties]\ngit = { target_worktree = \"../wt\" }\n\n[[steps]]\nname = \"code\"\nclaude.prompt = \"In {{ git.target_worktree }}\"\n\n[[steps]]\nname = \"test\"\ncmd.cmd = \"cd {{ git.target_worktree }}\"\n";
+        for (properties, target) in [
+            (None, "../wt"),
+            (Some(json!({"git": {}})), "../wt"),
+            (
+                Some(json!({"git": {"target_worktree": "/work/own"}})),
+                "/work/own",
+            ),
+        ] {
+            let task = task("code", properties.clone());
+            let code = render_step(toml, "code", &task).unwrap();
+            let test = render_step(toml, "test", &task).unwrap();
+
+            assert_eq!(code.target, Some(json!(target)), "{properties:?}");
+            assert_eq!(test.target, Some(json!(target)), "{properties:?}");
+            let Request::Claude(claude) = &code.request else {
+                panic!("expected a claude request");
+            };
+            assert_eq!(claude.prompt, format!("In {target}"));
+            assert_eq!(claude.dir, PathBuf::from("/work"));
+            assert_eq!(claude.worktree, None);
+            assert_eq!(rendered_command(&test).command, format!("cd {target}"));
+        }
+    }
+
+    #[test]
+    fn claude_step_ignores_git_worktree() {
+        let toml = "[[steps]]\nname = \"code\"\nclaude.prompt = \"{{ git_worktree }}\"\n";
+        for worktree in ["feat-x", "-x"] {
+            let rendered = render_step(
+                toml,
+                "code",
+                &task("code", Some(json!({ "git_worktree": worktree }))),
+            )
+            .unwrap();
+
+            let Request::Claude(claude) = &rendered.request else {
+                panic!("expected a claude request");
+            };
+            assert_eq!(claude.prompt, worktree);
+            assert_eq!(claude.worktree, None);
+            assert_eq!(rendered.target, None);
+        }
     }
 
     #[test]

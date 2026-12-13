@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use garage_common::{
-    EFFORT_PROPERTY, Effort, GIT_WORKTREE_PROPERTY, MODEL_PROPERTY, Model, ParseEffortError,
-    ParseModelError, ParseWorktreeNameError, RESERVED_PROPERTY, WorktreeName,
+    EFFORT_PROPERTY, Effort, GIT_PROPERTY, MODEL_PROPERTY, Model, ParseEffortError,
+    ParseModelError, RESERVED_PROPERTY, TARGET_WORKTREE_PROPERTY, target_worktree,
 };
 use serde_json::{Map, Number, Value};
 
@@ -27,8 +27,12 @@ pub enum PropertyProblem {
     Reserved,
     #[error("key is the name of step #{0}; set the settings of a step in the step itself")]
     StepName(usize),
-    #[error("{0}")]
-    Worktree(ParseWorktreeNameError),
+    #[error("expected a table, got {0}")]
+    NotTable(String),
+    #[error("'{GIT_PROPERTY}' may hold only '{TARGET_WORKTREE_PROPERTY}'")]
+    UnknownGitKey,
+    #[error("expected a non-blank string, got {0}")]
+    NotNonBlankString(String),
     #[error("date and time values have no JSON equivalent")]
     Datetime,
     #[error("non-finite floats have no JSON equivalent")]
@@ -81,8 +85,8 @@ impl DefaultProperties {
                 );
             }
             _ => {
-                if key == GIT_WORKTREE_PROPERTY {
-                    check_worktree(&value).map_err(top_level)?;
+                if key == GIT_PROPERTY {
+                    check_git(&value)?;
                 }
                 self.variables.insert(key.to_owned(), value);
             }
@@ -131,12 +135,18 @@ fn parse_model(value: Value) -> Result<Model, PropertyProblem> {
     }
 }
 
-fn check_worktree(value: &Value) -> Result<(), PropertyProblem> {
-    match value {
-        Value::String(name) => name
-            .parse::<WorktreeName>()
-            .map(drop)
-            .map_err(PropertyProblem::Worktree),
-        other => Err(PropertyProblem::NotString(other.to_string())),
+fn check_git(value: &Value) -> Result<(), Invalid> {
+    let Value::Object(git) = value else {
+        return Err(top_level(PropertyProblem::NotTable(value.to_string())));
+    };
+    for (key, item) in git {
+        let path = format!(".{key}");
+        if key != TARGET_WORKTREE_PROPERTY {
+            return Err((path, PropertyProblem::UnknownGitKey));
+        }
+        if target_worktree(item).is_err() {
+            return Err((path, PropertyProblem::NotNonBlankString(item.to_string())));
+        }
     }
+    Ok(())
 }

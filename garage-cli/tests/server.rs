@@ -645,92 +645,40 @@ async fn override_keys_are_not_template_variables() {
 }
 
 #[tokio::test]
-async fn passes_git_worktree_to_every_step_in_project_directory() {
+async fn git_worktree_is_an_ordinary_property() {
     let f = Fixture::new("").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
-        "claude.prompt = \"My name is {{ user_name }}. What is yours?\"\n\n",
+        "claude.prompt = \"{{ git_worktree }} {{ user_name }}\"\n\n",
         "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"OK, bye!\"\n",
         "dependencies = [\"greeting\"]\n",
     ));
-    let worktree = f
-        .task(
-            Some("farewell"),
-            Some(json!({"user_name": "Alex", "git_worktree": "feat-x"})),
-        )
-        .await;
-    let null = f
-        .task(
-            Some("farewell"),
-            Some(json!({"user_name": "Alex", "git_worktree": null})),
-        )
-        .await;
+    let mut tasks = Vec::new();
+    for worktree in [json!("feat-x"), json!("-x"), json!(42)] {
+        let properties = json!({"user_name": "Alex", "git_worktree": worktree});
+        tasks.push(f.task(Some("farewell"), Some(properties)).await);
+    }
     let server = f.spawn_with_concurrency(1, 1, &[]);
 
-    let finished = f
-        .wait_for(worktree.id, TaskStatus::Finished, "farewell")
-        .await;
-    f.wait_for(null.id, TaskStatus::Finished, "farewell").await;
+    for task in &tasks {
+        let finished = f.wait_for(task.id, TaskStatus::Finished, "farewell").await;
+        assert_eq!(finished.properties, task.properties);
+    }
 
     server.stop().await;
+    assert_eq!(f.runs(), [DEFAULT_ARGS; 6]);
     assert_eq!(
-        f.runs(),
+        f.prompts(),
         [
-            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto --output-format stream-json --verbose -w feat-x",
-            "-p --model claude-opus-5-5 --effort xhigh --permission-mode auto --output-format stream-json --verbose -w feat-x",
-            DEFAULT_ARGS,
-            DEFAULT_ARGS,
+            "feat-x Alex",
+            FAREWELL,
+            "-x Alex",
+            FAREWELL,
+            "42 Alex",
+            FAREWELL
         ]
     );
-    assert_eq!(f.prompts(), [GREETING, FAREWELL, GREETING, FAREWELL]);
-    assert_eq!(
-        f.cwds(),
-        [f.work_dir(), f.work_dir(), f.work_dir(), f.work_dir()]
-    );
-    assert_eq!(finished.properties, worktree.properties);
-}
-
-#[tokio::test]
-async fn invalid_git_worktree_drafts_task_without_starting_claude() {
-    let f = Fixture::new("").await;
-    let cases = [
-        (json!(""), "invalid worktree name '': must not be empty"),
-        (
-            json!("-x"),
-            "invalid worktree name '-x': must not start with '-'",
-        ),
-        (
-            json!("../escape"),
-            "invalid worktree name '../escape': must not contain '.' or '..' segments",
-        ),
-        (json!(42), "expected a string, got 42"),
-    ];
-    let mut tasks = Vec::new();
-    for (worktree, _) in &cases {
-        let properties = json!({"user_name": "Alex", "git_worktree": worktree});
-        tasks.push(f.task(Some("greeting"), Some(properties)).await);
-    }
-    let server = f.spawn_with_interval(1, &[]);
-
-    for task in &tasks {
-        let drafted = f.wait_for(task.id, TaskStatus::Draft, "greeting").await;
-        assert_eq!(drafted.properties, task.properties);
-        assert!(
-            drafted.passed_steps.is_empty(),
-            "{:?}",
-            drafted.passed_steps
-        );
-    }
-
-    let stderr = stderr(&server.stop().await);
-    assert!(!f.started());
-    for (task, (_, problem)) in tasks.iter().zip(&cases) {
-        let expected = format!(
-            "task {}: step 'greeting' finished: invalid 'git_worktree': {problem}",
-            task.id
-        );
-        assert!(stderr.contains(&expected), "{stderr}");
-    }
+    assert_eq!(f.cwds(), vec![f.work_dir(); 6]);
 }
 
 #[tokio::test]
@@ -964,9 +912,9 @@ async fn finished_task_reruns_toward_new_target_step() {
 #[tokio::test]
 async fn renders_nested_properties() {
     let f = Fixture::new("").await;
-    f.workflow(&step("review", "Review {{ git.branch }}"));
+    f.workflow(&step("review", "Review {{ repo.branch }}"));
     let task = f
-        .task(Some("review"), Some(json!({"git": {"branch": "feat-x"}})))
+        .task(Some("review"), Some(json!({"repo": {"branch": "feat-x"}})))
         .await;
     let server = f.spawn_with_interval(1, &[]);
 
@@ -1092,9 +1040,9 @@ async fn property_set_with_dotted_key_renders_in_prompt() {
 }
 
 #[tokio::test]
-async fn git_properties_set_by_client_render_in_prompt() {
+async fn nested_properties_set_by_client_render_in_prompt() {
     let f = Fixture::new("").await;
-    f.workflow(&step("review", "Review {{ git.branch }}"));
+    f.workflow(&step("review", "Review {{ repo.branch }}"));
     let task = f.task(Some("review"), Some(json!({"a": 1}))).await;
     let id = task.id.to_string();
     let output = f
@@ -1105,7 +1053,7 @@ async fn git_properties_set_by_client_render_in_prompt() {
             "--id",
             &id,
             "--properties",
-            r#"{"git": {"branch": "x"}}"#,
+            r#"{"repo": {"branch": "x"}}"#,
         ])
         .output()
         .unwrap();
@@ -2752,13 +2700,18 @@ async fn invalid_properties_exit_with_1_naming_the_key() {
             "[properties.greeting]\nmodel = \"claude-fable-5-1\"",
             "properties.greeting: key is the name of step #1; set the settings of a step in the step itself",
         ),
+        ("git = \"x\"", "properties.git: expected a table, got \"x\""),
         (
-            "git_worktree = \"-x\"",
-            "properties.git_worktree: invalid worktree name '-x': must not start with '-'",
+            "git = { branch = \"main\" }",
+            "properties.git.branch: 'git' may hold only 'target_worktree'",
         ),
         (
-            "git_worktree = 1",
-            "properties.git_worktree: expected a string, got 1",
+            "git = { target_worktree = \"\" }",
+            "properties.git.target_worktree: expected a non-blank string, got \"\"",
+        ),
+        (
+            "git = { target_worktree = 1 }",
+            "properties.git.target_worktree: expected a non-blank string, got 1",
         ),
         (
             "released = 2026-01-01",
@@ -2921,20 +2874,22 @@ async fn default_properties_render_when_the_task_does_not_set_them() {
 async fn nested_default_properties_merge_with_task_objects() {
     let f = Fixture::new("").await;
     f.workflow(&format!(
-        "[properties.git]\nbase_branch = \"origin/main\"\nremote = \"origin\"\n\n{}{}",
+        "[properties.repo]\nbase_branch = \"origin/main\"\nremote = \"origin\"\n\n{}{}",
         step(
             "merged",
-            "{{ git.base_branch }} {{ git.remote }} {{ git.branch }}"
+            "{{ repo.base_branch }} {{ repo.remote }} {{ repo.branch }}"
         ),
-        step("replaced", "{{ git.remote }}"),
+        step("replaced", "{{ repo.remote }}"),
     ));
     let merged = f
         .task(
             Some("merged"),
-            Some(json!({"git": {"base_branch": "origin/dev", "branch": "feature"}})),
+            Some(json!({"repo": {"base_branch": "origin/dev", "branch": "feature"}})),
         )
         .await;
-    let replaced = f.task(Some("replaced"), Some(json!({"git": "none"}))).await;
+    let replaced = f
+        .task(Some("replaced"), Some(json!({"repo": "none"})))
+        .await;
     let server = f.spawn_with_concurrency(1, 1, &[]);
 
     f.wait_for(merged.id, TaskStatus::Finished, "merged").await;
@@ -2943,33 +2898,6 @@ async fn nested_default_properties_merge_with_task_objects() {
     server.stop().await;
     assert_eq!(f.prompts(), ["origin/dev origin feature"]);
     assert_eq!(drafted.properties, replaced.properties);
-}
-
-#[tokio::test]
-async fn default_git_worktree_is_used_when_the_task_has_none() {
-    let f = Fixture::new("").await;
-    f.workflow(&format!(
-        "[properties]\ngit_worktree = \"shared\"\n\n{}",
-        step("plain", "Plain")
-    ));
-    let default = f.task(Some("plain"), None).await;
-    let own = f
-        .task(Some("plain"), Some(json!({"git_worktree": "feat-x"})))
-        .await;
-    let server = f.spawn_with_concurrency(1, 1, &[]);
-
-    f.wait_for(default.id, TaskStatus::Finished, "plain").await;
-    f.wait_for(own.id, TaskStatus::Finished, "plain").await;
-
-    server.stop().await;
-    assert_eq!(
-        f.runs(),
-        [
-            format!("{DEFAULT_ARGS} -w shared"),
-            format!("{DEFAULT_ARGS} -w feat-x"),
-        ]
-    );
-    assert_eq!(f.cwds(), [f.work_dir(), f.work_dir()]);
 }
 
 #[tokio::test]
@@ -3167,15 +3095,15 @@ async fn failed_step_frees_its_queue() {
 #[tokio::test]
 async fn templated_queues_separate_worktrees() {
     let f = Fixture::new(HOLD).await;
-    f.workflow(&queued_step(r#"["{{ git.worktree }}-code"]"#));
+    f.workflow(&queued_step(r#"["{{ repo.worktree }}-code"]"#));
     let w1 = f
-        .task(Some("run"), named("a", json!({"git": {"worktree": "w1"}})))
+        .task(Some("run"), named("a", json!({"repo": {"worktree": "w1"}})))
         .await;
     let w2 = f
-        .task(Some("run"), named("b", json!({"git": {"worktree": "w2"}})))
+        .task(Some("run"), named("b", json!({"repo": {"worktree": "w2"}})))
         .await;
     let w1_again = f
-        .task(Some("run"), named("c", json!({"git": {"worktree": "w1"}})))
+        .task(Some("run"), named("c", json!({"repo": {"worktree": "w1"}})))
         .await;
     let server = f.spawn_with_interval(1, &[]);
 
@@ -3678,12 +3606,12 @@ async fn cmd_step_renders_properties_and_runs_in_project_directory() {
     );
     f.workflow(&cmd_step(
         "checkout",
-        "git checkout {{ git.target_branch }}",
+        "git checkout {{ repo.target_branch }}",
     ));
     let task = f
         .task(
             Some("checkout"),
-            Some(json!({"git": {"target_branch": "dev"}})),
+            Some(json!({"repo": {"target_branch": "dev"}})),
         )
         .await;
     let server = f.spawn_with_interval(1, &[]);
@@ -3896,7 +3824,7 @@ async fn cmd_killed_by_an_outside_signal_keeps_the_task_and_postpones_it() {
 }
 
 #[tokio::test]
-async fn cmd_step_ignores_task_overrides_and_git_worktree() {
+async fn cmd_step_ignores_task_overrides() {
     let f = Fixture::new("").await;
     f.workflow(&cmd_step("run", ": > ran"));
     let properties = json!({

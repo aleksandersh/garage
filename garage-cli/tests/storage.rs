@@ -1104,26 +1104,261 @@ fn set_property_with_reserved_garage_key_fails() {
     assert_eq!(db.task(1), before);
 }
 
-#[test]
-fn git_is_not_reserved() {
-    let (db, _) = one_task(r#"{"a": 1}"#);
+const INVALID_GIT_PROPERTIES: [(&str, &str); 7] = [
+    (
+        r#"{"git": "x"}"#,
+        r#"invalid 'git': expected an object, got "x""#,
+    ),
+    (
+        r#"{"git": null}"#,
+        "invalid 'git': expected an object, got null",
+    ),
+    (
+        r#"{"git": {"branch": "main"}}"#,
+        "invalid 'git.branch': 'git' may hold only 'target_worktree'",
+    ),
+    (
+        r#"{"git": {"target_worktree": ""}}"#,
+        r#"invalid 'git.target_worktree': expected a non-blank string, got """#,
+    ),
+    (
+        r#"{"git": {"target_worktree": "  "}}"#,
+        r#"invalid 'git.target_worktree': expected a non-blank string, got "  ""#,
+    ),
+    (
+        r#"{"git": {"target_worktree": null}}"#,
+        "invalid 'git.target_worktree': expected a non-blank string, got null",
+    ),
+    (
+        r#"{"git": {"target_worktree": 1}}"#,
+        "invalid 'git.target_worktree': expected a non-blank string, got 1",
+    ),
+];
 
-    let updated = db.set_property("git.branch", "feat");
+fn target_worktree(task: &Value) -> Value {
+    task["properties"]["git"]["target_worktree"].clone()
+}
+
+#[test]
+fn add_task_with_an_invalid_git_property_fails() {
+    let db = two_projects();
+
+    for (properties, error) in INVALID_GIT_PROPERTIES {
+        let stderr = db.fails(
+            1,
+            &[
+                "tasks",
+                "add",
+                "--project_id",
+                "1",
+                "--properties",
+                properties,
+            ],
+        );
+
+        assert!(
+            stderr.contains(&format!("error: {error}")),
+            "{properties}: {stderr}"
+        );
+    }
+    assert_eq!(db.all_tasks(), json!([]));
+}
+
+#[test]
+fn update_task_with_an_invalid_git_property_fails() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    for (properties, error) in INVALID_GIT_PROPERTIES {
+        let stderr = db.fails(
+            1,
+            &[
+                "tasks",
+                "update",
+                "--id",
+                "1",
+                "--project_id",
+                "2",
+                "--properties",
+                properties,
+            ],
+        );
+
+        assert!(
+            stderr.contains(&format!("error: {error}")),
+            "{properties}: {stderr}"
+        );
+    }
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn add_task_with_an_empty_git_object_is_accepted() {
+    let db = two_projects();
+
+    let created = db.ok(&[
+        "tasks",
+        "add",
+        "--project_id",
+        "1",
+        "--properties",
+        r#"{"git": {}}"#,
+    ]);
+
+    assert_eq!(created["properties"], json!({"git": {}}));
+}
+
+#[test]
+fn set_property_with_an_invalid_git_key_or_value_fails() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    for (key, value, error) in [
+        ("git", "x", r#"invalid 'git': expected an object, got "x""#),
+        (
+            "git.branch",
+            "main",
+            "invalid 'git.branch': 'git' may hold only 'target_worktree'",
+        ),
+        (
+            "git.target_worktree.x",
+            "y",
+            "invalid 'git.target_worktree.x': 'git' may hold only 'target_worktree'",
+        ),
+        (
+            "git.target_worktree",
+            "",
+            r#"invalid 'git.target_worktree': expected a non-blank string, got """#,
+        ),
+        (
+            "git.target_worktree",
+            " ",
+            r#"invalid 'git.target_worktree': expected a non-blank string, got " ""#,
+        ),
+    ] {
+        let stderr = db.fails(
+            1,
+            &["tasks", "set-property", "--id", "1", "--key", key, value],
+        );
+
+        assert!(
+            stderr.contains(&format!("error: {error}")),
+            "{key}: {stderr}"
+        );
+    }
+    let after = db.task(1);
+    assert_eq!(after, before);
+    assert_eq!(after["updated_at"], before["updated_at"]);
+}
+
+#[test]
+fn relative_target_worktree_is_stored_resolved_against_the_project() {
+    let db = two_projects();
+    let alpha = db.subdir("alpha");
+    let root = alpha.strip_suffix("/alpha").unwrap();
+
+    let created = db.ok(&[
+        "tasks",
+        "add",
+        "--project_id",
+        "1",
+        "--properties",
+        r#"{"git": {"target_worktree": "../wt"}, "dir": "../x"}"#,
+    ]);
+
+    let expected = json!(format!("{root}/wt"));
+    assert_eq!(target_worktree(&created), expected);
+    assert_eq!(created["properties"]["dir"], json!("../x"));
+    assert_eq!(target_worktree(&db.task(1)), expected);
+}
+
+#[test]
+fn set_property_resolves_the_target_worktree() {
+    let (db, _) = one_task(r#"{"a": 1}"#);
+    let alpha = db.subdir("alpha");
+
+    let updated = db.set_property("git.target_worktree", "./.claude/worktrees/feat-x/");
 
     assert_eq!(
         updated["properties"],
-        json!({"a": 1, "git": {"branch": "feat"}})
+        json!({"a": 1, "git": {"target_worktree": format!("{alpha}/.claude/worktrees/feat-x")}})
     );
+    assert_eq!(db.task(1), updated);
+}
 
-    let replaced = db.ok(&[
+#[test]
+fn update_resolves_the_target_worktree_against_the_task_project() {
+    let (db, _) = one_task(r#"{"a": 1}"#);
+    let alpha = db.subdir("alpha");
+    let beta = db.subdir("beta");
+
+    let same = db.ok(&[
         "tasks",
         "update",
         "--id",
         "1",
         "--properties",
-        r#"{"git": {"branch": "x"}}"#,
+        r#"{"git": {"target_worktree": "wt"}}"#,
     ]);
-    assert_eq!(replaced["properties"], json!({"git": {"branch": "x"}}));
+    assert_eq!(target_worktree(&same), json!(format!("{alpha}/wt")));
+
+    let moved = db.ok(&[
+        "tasks",
+        "update",
+        "--id",
+        "1",
+        "--project_id",
+        "2",
+        "--properties",
+        r#"{"git": {"target_worktree": "wt"}}"#,
+    ]);
+    assert_eq!(moved["project_id"], json!(2));
+    assert_eq!(target_worktree(&moved), json!(format!("{beta}/wt")));
+
+    let only_moved = db.ok(&["tasks", "update", "--id", "1", "--project_id", "1"]);
+    assert_eq!(only_moved["project_id"], json!(1));
+    assert_eq!(target_worktree(&only_moved), json!(format!("{beta}/wt")));
+}
+
+#[test]
+fn target_worktree_is_normalised_on_every_save() {
+    let (db, _) = one_task(r#"{"a": 1}"#);
+    let alpha = db.subdir("alpha");
+    let cases = [
+        ("/work//wt/./a/../b/", "/work/wt/b".to_owned()),
+        ("/work/wt", "/work/wt".to_owned()),
+        ("~/wt", format!("{alpha}/~/wt")),
+    ];
+
+    for (value, stored) in &cases {
+        let properties = json!({"git": {"target_worktree": value}}).to_string();
+        let added = db.ok(&[
+            "tasks",
+            "add",
+            "--project_id",
+            "1",
+            "--properties",
+            &properties,
+        ]);
+        let updated = db.ok(&["tasks", "update", "--id", "1", "--properties", &properties]);
+        let set = db.set_property("git.target_worktree", value);
+
+        for task in [&added, &updated, &set] {
+            assert_eq!(target_worktree(task), json!(stored), "{value}: {task}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn set_property_keeps_legacy_keys_under_git() {
+    let db = Db::new();
+    db.store_legacy_tasks(&[json!({"git": {"branch": "main"}})])
+        .await;
+
+    let updated = db.set_property("git.target_worktree", "/work/wt");
+
+    assert_eq!(
+        updated["properties"],
+        json!({"git": {"branch": "main", "target_worktree": "/work/wt"}})
+    );
 }
 
 #[test]

@@ -1,5 +1,6 @@
 mod effort;
 mod error;
+mod git_property;
 mod model;
 pub mod named_enum;
 mod permission_mode;
@@ -11,13 +12,18 @@ mod worktree_name;
 
 pub use effort::{Effort, ParseEffortError};
 pub use error::format_error;
+pub use git_property::{
+    GIT_PROPERTY, GitPropertyError, TARGET_WORKTREE_KEY, TARGET_WORKTREE_PROPERTY, check_git_key,
+    check_git_property, claude_worktree, is_target_worktree_key, resolve_git_property,
+    resolve_path, target_worktree,
+};
 pub use model::{Model, ParseModelError};
 pub use named_enum::{NamedEnum, ParseNamedEnumError};
 pub use permission_mode::{ParsePermissionModeError, PermissionMode};
 pub use project::{NewProject, Project, ProjectFilter};
 pub use property_key::{
-    EFFORT_PROPERTY, GIT_WORKTREE_PROPERTY, MODEL_PROPERTY, ParsePropertyKeyError, PropertyKey,
-    RESERVED_PROPERTY, SetPropertyError, has_reserved_property, set_properties,
+    EFFORT_PROPERTY, MODEL_PROPERTY, ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY,
+    SetPropertyError, has_reserved_property, set_properties,
 };
 pub use storage_config::StorageConfig;
 pub use task::{

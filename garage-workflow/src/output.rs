@@ -2,7 +2,10 @@ use std::fmt;
 use std::str::FromStr;
 
 use garage_common::named_enum::{self, NamedEnum, ParseNamedEnumError};
-use garage_common::{ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY};
+use garage_common::{
+    GIT_PROPERTY, ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY, TARGET_WORKTREE_KEY,
+    is_target_worktree_key,
+};
 
 const NAME_KEY: &str = "name";
 const TYPE_KEY: &str = "type";
@@ -95,6 +98,10 @@ pub enum OutputPropertyProblem {
     InvalidName(ParsePropertyKeyError),
     #[error("name '{0}' starts with '{RESERVED_PROPERTY}', which is reserved for Garage")]
     ReservedName(String),
+    #[error("name '{0}' starts with '{GIT_PROPERTY}', which may hold only '{TARGET_WORKTREE_KEY}'")]
+    GitName(String),
+    #[error("'{TARGET_WORKTREE_KEY}' must have type 'string', got '{0}'")]
+    TargetWorktreeType(OutputType),
     #[error("type must be a string, got {0}")]
     TypeNotString(&'static str),
     #[error("{0}")]
@@ -143,6 +150,16 @@ pub fn parse(entries: &[toml::Value]) -> (Vec<OutputProperty>, Problems) {
 }
 
 fn parse_entry(entry: &toml::Value) -> Result<OutputProperty, Vec<OutputPropertyProblem>> {
+    let property = parse_declaration(entry)?;
+    if is_target_worktree_key(&property.key) && property.output_type != OutputType::String {
+        return Err(vec![OutputPropertyProblem::TargetWorktreeType(
+            property.output_type,
+        )]);
+    }
+    Ok(property)
+}
+
+fn parse_declaration(entry: &toml::Value) -> Result<OutputProperty, Vec<OutputPropertyProblem>> {
     match entry {
         toml::Value::String(name) => parse_name(name)
             .map(|key| OutputProperty::new(key, OutputType::default(), None))
@@ -194,6 +211,9 @@ fn parse_name(name: &str) -> Result<PropertyKey, OutputPropertyProblem> {
     let key: PropertyKey = name.parse().map_err(OutputPropertyProblem::InvalidName)?;
     if key.is_reserved() {
         return Err(OutputPropertyProblem::ReservedName(name.to_owned()));
+    }
+    if key.top_level() == GIT_PROPERTY && !is_target_worktree_key(&key) {
+        return Err(OutputPropertyProblem::GitName(name.to_owned()));
     }
     Ok(key)
 }
