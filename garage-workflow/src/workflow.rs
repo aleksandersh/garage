@@ -6,7 +6,8 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use garage_common::{
-    Effort, Model, ParseEffortError, ParseModelError, ParsePermissionModeError, PermissionMode,
+    Agent, Effort, Model, ParseEffortError, ParseModelError, ParsePermissionModeError,
+    ParseSandboxError, PermissionMode, Sandbox,
 };
 
 use crate::output::{self, OutputProperty, OutputPropertyProblem};
@@ -71,6 +72,7 @@ impl Step {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StepExecutor {
     Claude(ClaudeStep),
+    Codex(CodexStep),
     Cmd(CmdStep),
 }
 
@@ -91,12 +93,38 @@ impl ClaudeStep {
         &self.model
     }
 
-    pub fn effort(&self) -> Effort {
-        self.effort
+    pub fn effort(&self) -> &Effort {
+        &self.effort
     }
 
     pub fn permission_mode(&self) -> &PermissionMode {
         &self.permission_mode
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexStep {
+    prompt: String,
+    model: Option<Model>,
+    effort: Option<Effort>,
+    sandbox: Sandbox,
+}
+
+impl CodexStep {
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    pub fn model(&self) -> Option<&Model> {
+        self.model.as_ref()
+    }
+
+    pub fn effort(&self) -> Option<&Effort> {
+        self.effort.as_ref()
+    }
+
+    pub fn sandbox(&self) -> &Sandbox {
+        &self.sandbox
     }
 }
 
@@ -152,8 +180,21 @@ pub enum Violation {
     BlankName(StepRef),
     #[error("{step}: duplicate name '{}', already used by step #{first}", .step.name)]
     DuplicateName { step: StepRef, first: usize },
-    #[error("{0}: step has both [steps.claude] and [steps.cmd]; a step has at most one executor")]
+    #[error(
+        "{0}: step has more than one of [steps.claude], [steps.codex] and [steps.cmd]; a step has at most one executor"
+    )]
     MultipleExecutors(StepRef),
+    #[error(
+        "{step}: name '{}' is reserved for the settings of the claude and codex executors", .step.name
+    )]
+    ReservedName { step: StepRef },
+    #[error("{0}: prompt is required in [steps.codex]")]
+    MissingPrompt(StepRef),
+    #[error("{step}: prompt must be a string, got {value_type}")]
+    PromptNotString {
+        step: StepRef,
+        value_type: &'static str,
+    },
     #[error("{0}: prompt must contain a non-whitespace character")]
     BlankPrompt(StepRef),
     #[error("{step}: prompt has invalid template syntax: {message}")]
@@ -163,10 +204,30 @@ pub enum Violation {
         step: StepRef,
         error: ParseModelError,
     },
+    #[error("{step}: model must be a string, got {value_type}")]
+    ModelNotString {
+        step: StepRef,
+        value_type: &'static str,
+    },
     #[error("{step}: {error}")]
-    UnknownEffort {
+    InvalidEffort {
         step: StepRef,
         error: ParseEffortError,
+    },
+    #[error("{step}: effort must be a string, got {value_type}")]
+    EffortNotString {
+        step: StepRef,
+        value_type: &'static str,
+    },
+    #[error("{step}: {error}")]
+    InvalidSandbox {
+        step: StepRef,
+        error: ParseSandboxError,
+    },
+    #[error("{step}: sandbox must be a string, got {value_type}")]
+    SandboxNotString {
+        step: StepRef,
+        value_type: &'static str,
     },
     #[error("{step}: {error}")]
     InvalidPermissionMode {
@@ -306,6 +367,7 @@ struct StepEntry {
     after: Option<toml::Value>,
     output_properties: Option<toml::Value>,
     claude: Option<ClaudeEntry>,
+    codex: Option<CodexEntry>,
     cmd: Option<CmdEntry>,
 }
 
@@ -313,9 +375,18 @@ struct StepEntry {
 #[serde(deny_unknown_fields)]
 struct ClaudeEntry {
     prompt: String,
-    model: Option<String>,
-    effort: Option<String>,
+    model: Option<toml::Value>,
+    effort: Option<toml::Value>,
     permission_mode: Option<toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexEntry {
+    prompt: Option<toml::Value>,
+    model: Option<toml::Value>,
+    effort: Option<toml::Value>,
+    sandbox: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -415,19 +486,30 @@ fn validate(file: WorkflowFile) -> Result<Workflow, Vec<Violation>> {
                 first: first + 1,
             });
         }
-        let executor = match (&entry.claude, &entry.cmd) {
-            (Some(_), Some(_)) => {
-                violations.push(Violation::MultipleExecutors(step.clone()));
-                None
-            }
-            (Some(claude), None) => Some(StepExecutor::Claude(validate_claude(
+        if Agent::from_name(&entry.name).is_some() {
+            violations.push(Violation::ReservedName { step: step.clone() });
+        }
+        let executor = match (&entry.claude, &entry.codex, &entry.cmd) {
+            (None, None, None) => None,
+            (Some(claude), None, None) => Some(StepExecutor::Claude(validate_claude(
                 claude,
                 &defaults,
                 &step,
                 &mut violations,
             ))),
-            (None, Some(cmd)) => Some(StepExecutor::Cmd(validate_cmd(cmd, &step, &mut violations))),
-            (None, None) => None,
+            (None, Some(codex), None) => Some(StepExecutor::Codex(validate_codex(
+                codex,
+                &defaults,
+                &step,
+                &mut violations,
+            ))),
+            (None, None, Some(cmd)) => {
+                Some(StepExecutor::Cmd(validate_cmd(cmd, &step, &mut violations)))
+            }
+            _ => {
+                violations.push(Violation::MultipleExecutors(step.clone()));
+                None
+            }
         };
         for dependency in &entry.dependencies {
             if !first_by_name.contains_key(dependency.as_str()) {
@@ -483,36 +565,20 @@ fn validate_claude(
     step: &StepRef,
     violations: &mut Vec<Violation>,
 ) -> ClaudeStep {
-    if is_blank(&entry.prompt) {
-        violations.push(Violation::BlankPrompt(step.clone()));
-    } else if let Err(err) = Environment::new().template_from_str(&entry.prompt) {
-        violations.push(Violation::InvalidTemplate {
-            step: step.clone(),
-            message: template_error_message(&err, "prompt"),
-        });
-    }
-    let model = parse_or(entry.model.as_deref(), || {
-        defaults.model.clone().unwrap_or_default()
-    })
-    .unwrap_or_else(|error| {
-        violations.push(Violation::InvalidModel {
-            step: step.clone(),
-            error,
-        });
-        Model::default()
-    });
-    let effort = parse_or(entry.effort.as_deref(), || {
-        defaults.effort.unwrap_or_default()
-    })
-    .unwrap_or_else(|error| {
-        violations.push(Violation::UnknownEffort {
-            step: step.clone(),
-            error,
-        });
-        Effort::default()
-    });
-    let permission_mode =
-        validate_permission_mode(entry.permission_mode.as_ref(), step, violations);
+    validate_prompt(&entry.prompt, step, violations);
+    let model = parse_text(entry.model.as_ref(), step, &MODEL, violations)
+        .or_else(|| defaults.claude.model.clone())
+        .unwrap_or_default();
+    let effort = parse_text(entry.effort.as_ref(), step, &EFFORT, violations)
+        .or_else(|| defaults.claude.effort.clone())
+        .unwrap_or_default();
+    let permission_mode = parse_text(
+        entry.permission_mode.as_ref(),
+        step,
+        &PERMISSION_MODE,
+        violations,
+    )
+    .unwrap_or_default();
     ClaudeStep {
         prompt: entry.prompt.clone(),
         model,
@@ -521,29 +587,92 @@ fn validate_claude(
     }
 }
 
-fn validate_permission_mode(
-    value: Option<&toml::Value>,
+fn validate_codex(
+    entry: &CodexEntry,
+    defaults: &DefaultProperties,
     step: &StepRef,
     violations: &mut Vec<Violation>,
-) -> PermissionMode {
-    let parsed = match value {
-        None => return PermissionMode::default(),
-        Some(toml::Value::String(mode)) => {
-            mode.parse()
-                .map_err(|error| Violation::InvalidPermissionMode {
-                    step: step.clone(),
-                    error,
-                })
+) -> CodexStep {
+    let prompt = match &entry.prompt {
+        None => {
+            violations.push(Violation::MissingPrompt(step.clone()));
+            String::new()
         }
-        Some(other) => Err(Violation::PermissionModeNotString {
-            step: step.clone(),
-            value_type: other.type_str(),
-        }),
+        Some(toml::Value::String(prompt)) => {
+            validate_prompt(prompt, step, violations);
+            prompt.clone()
+        }
+        Some(other) => {
+            violations.push(Violation::PromptNotString {
+                step: step.clone(),
+                value_type: other.type_str(),
+            });
+            String::new()
+        }
     };
-    parsed.unwrap_or_else(|violation| {
-        violations.push(violation);
-        PermissionMode::default()
-    })
+    let model = parse_text(entry.model.as_ref(), step, &MODEL, violations)
+        .or_else(|| defaults.codex.model.clone());
+    let effort = parse_text(entry.effort.as_ref(), step, &EFFORT, violations)
+        .or_else(|| defaults.codex.effort.clone());
+    let sandbox =
+        parse_text(entry.sandbox.as_ref(), step, &SANDBOX, violations).unwrap_or_default();
+    CodexStep {
+        prompt,
+        model,
+        effort,
+        sandbox,
+    }
+}
+
+fn validate_prompt(prompt: &str, step: &StepRef, violations: &mut Vec<Violation>) {
+    if is_blank(prompt) {
+        violations.push(Violation::BlankPrompt(step.clone()));
+    } else if let Err(err) = Environment::new().template_from_str(prompt) {
+        violations.push(Violation::InvalidTemplate {
+            step: step.clone(),
+            message: template_error_message(&err, "prompt"),
+        });
+    }
+}
+
+struct TextSetting<T: FromStr> {
+    invalid: fn(StepRef, T::Err) -> Violation,
+    not_string: fn(StepRef, &'static str) -> Violation,
+}
+
+const MODEL: TextSetting<Model> = TextSetting {
+    invalid: |step, error| Violation::InvalidModel { step, error },
+    not_string: |step, value_type| Violation::ModelNotString { step, value_type },
+};
+
+const EFFORT: TextSetting<Effort> = TextSetting {
+    invalid: |step, error| Violation::InvalidEffort { step, error },
+    not_string: |step, value_type| Violation::EffortNotString { step, value_type },
+};
+
+const SANDBOX: TextSetting<Sandbox> = TextSetting {
+    invalid: |step, error| Violation::InvalidSandbox { step, error },
+    not_string: |step, value_type| Violation::SandboxNotString { step, value_type },
+};
+
+const PERMISSION_MODE: TextSetting<PermissionMode> = TextSetting {
+    invalid: |step, error| Violation::InvalidPermissionMode { step, error },
+    not_string: |step, value_type| Violation::PermissionModeNotString { step, value_type },
+};
+
+fn parse_text<T: FromStr>(
+    value: Option<&toml::Value>,
+    step: &StepRef,
+    setting: &TextSetting<T>,
+    violations: &mut Vec<Violation>,
+) -> Option<T> {
+    let parsed = match value? {
+        toml::Value::String(text) => text
+            .parse()
+            .map_err(|error| (setting.invalid)(step.clone(), error)),
+        other => Err((setting.not_string)(step.clone(), other.type_str())),
+    };
+    parsed.map_err(|violation| violations.push(violation)).ok()
 }
 
 fn validate_cmd(entry: &CmdEntry, step: &StepRef, violations: &mut Vec<Violation>) -> CmdStep {
@@ -834,10 +963,6 @@ fn is_blank(text: &str) -> bool {
     text.trim().is_empty()
 }
 
-fn parse_or<T: FromStr>(value: Option<&str>, fallback: impl FnOnce() -> T) -> Result<T, T::Err> {
-    value.map_or_else(|| Ok(fallback()), str::parse)
-}
-
 fn template_error_message(err: &minijinja::Error, source: &str) -> String {
     let detail = err
         .detail()
@@ -871,7 +996,7 @@ fn cycle_path(names: &[String]) -> String {
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 
-    use garage_common::{NamedEnum, ParsePropertyKeyError};
+    use garage_common::ParsePropertyKeyError;
 
     use crate::output::{OutputType, ParseOutputTypeError};
     use serde_json::json;
@@ -993,6 +1118,13 @@ prompt = "Implement {{ prd_file }} PRD."
         }
     }
 
+    fn codex(step: &Step) -> &CodexStep {
+        match step.executor() {
+            Some(StepExecutor::Codex(codex)) => codex,
+            executor => panic!("step '{}' has executor {executor:?}", step.name()),
+        }
+    }
+
     fn at(position: usize, name: &str) -> StepRef {
         StepRef {
             position,
@@ -1012,14 +1144,14 @@ prompt = "Implement {{ prd_file }} PRD."
             "My name is {{ user_name }}. What is yours?"
         );
         assert_eq!(claude(greeting).model(), &model("claude-opus-4-6"));
-        assert_eq!(claude(greeting).effort(), Effort::Xhigh);
+        assert_eq!(claude(greeting).effort().as_str(), "xhigh");
         assert_eq!(greeting.dependencies(), [] as [String; 0]);
 
         let farewell = &workflow.steps()[1];
         assert_eq!(farewell.name(), "farewell");
         assert_eq!(claude(farewell).prompt(), "OK, bye!");
         assert_eq!(claude(farewell).model(), &model("claude-opus-5-5"));
-        assert_eq!(claude(farewell).effort(), Effort::Xhigh);
+        assert_eq!(claude(farewell).effort().as_str(), "xhigh");
     }
 
     #[test]
@@ -1145,17 +1277,19 @@ prompt = "Implement {{ prd_file }} PRD."
             claude(&workflow.steps()[0]).model(),
             &model("claude-sonnet-5-5")
         );
-        assert_eq!(claude(&workflow.steps()[0]).effort(), Effort::Low);
+        assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), "low");
     }
 
     #[test]
-    fn accepts_every_known_effort() {
-        for &effort in Effort::ALL {
+    fn accepts_any_non_blank_effort_unchanged() {
+        for effort in [
+            "low", "medium", "high", "xhigh", "max", "turbo", "Max", " high ",
+        ] {
             let workflow = parse(&format!(
                 "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"{effort}\"\n"
             ));
 
-            assert_eq!(claude(&workflow.steps()[0]).effort(), effort);
+            assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), effort);
         }
     }
 
@@ -1249,12 +1383,27 @@ prompt = "Implement {{ prd_file }} PRD."
 
     #[test]
     fn rejects_non_string_models() {
-        for value in ["4", "true", "[\"opus\"]"] {
-            let message = parse_error(&format!(
+        for (value, value_type) in [
+            ("4", "integer"),
+            ("true", "boolean"),
+            ("[\"opus\"]", "array"),
+        ] {
+            let violations = violations(&format!(
                 "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.model = {value}\n"
             ));
 
-            assert!(message.contains("invalid type"), "{value}: {message}");
+            assert_eq!(
+                violations,
+                [Violation::ModelNotString {
+                    step: at(1, "a"),
+                    value_type,
+                }],
+                "{value}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                format!("step #1 'a': model must be a string, got {value_type}")
+            );
         }
     }
 
@@ -1376,7 +1525,7 @@ prompt = "Implement {{ prd_file }} PRD."
     fn reports_invalid_permission_mode_with_other_violations() {
         let source = [
             "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nclaude.permission_mode = \" \"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
-            "[[steps]]\nname = \"plan\"\nclaude.prompt = \"Plan\"\nclaude.permission_mode = 1\nclaude.effort = \"extreme\"\n\n".to_owned(),
+            "[[steps]]\nname = \"plan\"\nclaude.prompt = \"Plan\"\nclaude.permission_mode = 1\nclaude.effort = \" \"\n\n".to_owned(),
         ]
         .concat();
 
@@ -1391,9 +1540,9 @@ prompt = "Implement {{ prd_file }} PRD."
                     step: at(1, "work"),
                     dependency: "nowhere".to_owned(),
                 },
-                Violation::UnknownEffort {
+                Violation::InvalidEffort {
                     step: at(2, "plan"),
-                    error: ParseEffortError::new("extreme".to_owned()),
+                    error: ParseEffortError::Blank,
                 },
                 Violation::PermissionModeNotString {
                     step: at(2, "plan"),
@@ -1404,24 +1553,49 @@ prompt = "Implement {{ prd_file }} PRD."
     }
 
     #[test]
-    fn rejects_unknown_efforts() {
-        for effort in ["extreme", "HIGH"] {
+    fn rejects_blank_efforts() {
+        for effort in ["", " ", "\\t"] {
             let violations = violations(&format!(
                 "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"{effort}\"\n"
             ));
 
             assert_eq!(
                 violations,
-                [Violation::UnknownEffort {
+                [Violation::InvalidEffort {
                     step: at(1, "a"),
-                    error: ParseEffortError::new(effort.to_owned()),
-                }]
+                    error: ParseEffortError::Blank,
+                }],
+                "{effort:?}"
             );
             assert_eq!(
                 violations[0].to_string(),
-                format!(
-                    "step #1 'a': invalid effort '{effort}': expected one of low, medium, high, xhigh, max"
-                )
+                "step #1 'a': effort must contain a non-whitespace character"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_non_string_efforts() {
+        for (value, value_type) in [
+            ("true", "boolean"),
+            ("2", "integer"),
+            ("[\"low\"]", "array"),
+        ] {
+            let violations = violations(&format!(
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = {value}\n"
+            ));
+
+            assert_eq!(
+                violations,
+                [Violation::EffortNotString {
+                    step: at(1, "a"),
+                    value_type,
+                }],
+                "{value}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                format!("step #1 'a': effort must be a string, got {value_type}")
             );
         }
     }
@@ -1539,13 +1713,26 @@ prompt = "Implement {{ prd_file }} PRD."
                 "dir",
             ),
             (
-                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.model = 4\n",
-                "invalid type",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.sandbox = \"read-only\"\n",
+                "sandbox",
             ),
             (
-                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = true\n",
-                "invalid type",
+                "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nsandbox = \"read-only\"\n",
+                "sandbox",
             ),
+            (
+                "[[steps]]\nname = \"a\"\ncmd.cmd = \"echo\"\ncmd.sandbox = \"read-only\"\n",
+                "sandbox",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\ncodex.prompt = \"Hi\"\ncodex.permission_mode = \"plan\"\n",
+                "permission_mode",
+            ),
+            (
+                "[[steps]]\nname = \"a\"\ncodex.prompt = \"Hi\"\ncodex.cmd = \"echo\"\n",
+                "cmd",
+            ),
+            ("[[steps]]\nname = \"a\"\ncodex = \"Hi\"\n", "invalid type"),
             (
                 "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\non_complete = [\"b\"]\n",
                 "on_complete",
@@ -1590,7 +1777,7 @@ prompt = "Implement {{ prd_file }} PRD."
         let source = [
             step("greeting", "Hi"),
             step("greeting", "Hi again"),
-            "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nclaude.effort = \"extreme\"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
+            "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nclaude.effort = \"\"\ndependencies = [\"nowhere\"]\n\n".to_owned(),
         ]
         .concat();
 
@@ -1601,9 +1788,9 @@ prompt = "Implement {{ prd_file }} PRD."
                     step: at(2, "greeting"),
                     first: 1,
                 },
-                Violation::UnknownEffort {
+                Violation::InvalidEffort {
                     step: at(3, "work"),
-                    error: ParseEffortError::new("extreme".to_owned()),
+                    error: ParseEffortError::Blank,
                 },
                 Violation::UnknownDependency {
                     step: at(3, "work"),
@@ -1632,8 +1819,8 @@ prompt = "Implement {{ prd_file }} PRD."
 
     const DEFAULTS: &str = r#"
 [properties]
-model = "claude-opus-4-6"
-effort = "low"
+claude.model = "claude-opus-4-6"
+claude.effort = "low"
 git_base_branch = "origin/main"
 
 [[steps]]
@@ -1682,7 +1869,7 @@ effort = "high"
             claude(&workflow.steps()[1]).model(),
             &model("claude-opus-5-5")
         );
-        assert_eq!(claude(&workflow.steps()[1]).effort(), Effort::Xhigh);
+        assert_eq!(claude(&workflow.steps()[1]).effort().as_str(), "xhigh");
     }
 
     #[test]
@@ -1701,16 +1888,16 @@ effort = "high"
 
         let prd = workflow.step("prd").unwrap();
         assert_eq!(claude(prd).model(), &model("claude-opus-4-6"));
-        assert_eq!(claude(prd).effort(), Effort::Low);
+        assert_eq!(claude(prd).effort().as_str(), "low");
         let code = workflow.step("code").unwrap();
         assert_eq!(claude(code).model(), &model("claude-sonnet-5-5"));
-        assert_eq!(claude(code).effort(), Effort::High);
+        assert_eq!(claude(code).effort().as_str(), "high");
     }
 
     #[test]
     fn default_model_and_effort_apply_independently() {
         let workflow = parse(&format!(
-            "[properties]\nmodel = \"claude-opus-4-6\"\n\n{}",
+            "[properties]\nclaude.model = \"claude-opus-4-6\"\n\n{}",
             "[[steps]]\nname = \"a\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"medium\"\n\n[[steps]]\nname = \"b\"\nclaude.prompt = \"Hi\"\nclaude.model = \"opus\"\n"
         ));
 
@@ -1718,9 +1905,9 @@ effort = "high"
             claude(&workflow.steps()[0]).model(),
             &model("claude-opus-4-6")
         );
-        assert_eq!(claude(&workflow.steps()[0]).effort(), Effort::Medium);
+        assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), "medium");
         assert_eq!(claude(&workflow.steps()[1]).model(), &model("opus"));
-        assert_eq!(claude(&workflow.steps()[1]).effort(), Effort::Xhigh);
+        assert_eq!(claude(&workflow.steps()[1]).effort().as_str(), "xhigh");
     }
 
     #[test]
@@ -1731,7 +1918,7 @@ effort = "high"
             "CLAUDE-OPUS-4-6",
             " claude-opus-5-5 ",
         ] {
-            let workflow = parse(&with_properties(&format!("model = \"{name}\"")));
+            let workflow = parse(&with_properties(&format!("claude.model = \"{name}\"")));
 
             assert_eq!(claude(&workflow.steps()[0]).model().as_str(), name);
             assert!(workflow.properties().is_empty());
@@ -1739,12 +1926,69 @@ effort = "high"
     }
 
     #[test]
-    fn accepts_every_known_effort_in_properties() {
-        for &effort in Effort::ALL {
-            let workflow = parse(&with_properties(&format!("effort = \"{effort}\"")));
+    fn accepts_any_non_blank_effort_in_properties() {
+        for effort in ["low", "max", "turbo", "Max"] {
+            let workflow = parse(&with_properties(&format!("claude.effort = \"{effort}\"")));
 
-            assert_eq!(claude(&workflow.steps()[0]).effort(), effort);
+            assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), effort);
+            assert!(workflow.properties().is_empty());
         }
+    }
+
+    #[test]
+    fn executor_defaults_are_written_as_dotted_keys_or_tables() {
+        for properties in [
+            "claude.model = \"claude-opus-5-5\"\nclaude.effort = \"high\"\ncodex.model = \"m1\"\ncodex.effort = \"high\"",
+            "[properties.claude]\nmodel = \"claude-opus-5-5\"\neffort = \"high\"\n\n[properties.codex]\nmodel = \"m1\"\neffort = \"high\"",
+        ] {
+            let workflow = parse(&format!(
+                "[properties]\n{properties}\n\n{}{}",
+                step("review", "Hi"),
+                "[[steps]]\nname = \"implement\"\ncodex.prompt = \"Do it\"\n"
+            ));
+
+            let review = claude(workflow.step("review").unwrap());
+            assert_eq!(review.model().as_str(), "claude-opus-5-5");
+            assert_eq!(review.effort().as_str(), "high");
+            let implement = codex(workflow.step("implement").unwrap());
+            assert_eq!(implement.model().map(Model::as_str), Some("m1"));
+            assert_eq!(implement.effort().map(Effort::as_str), Some("high"));
+            assert!(workflow.properties().is_empty(), "{properties}");
+        }
+    }
+
+    #[test]
+    fn executor_defaults_apply_only_to_their_executor() {
+        let workflow = parse(&format!(
+            "[properties]\nclaude.model = \"t1\"\nclaude.effort = \"low\"\n\n{}{}",
+            step("review", "Hi"),
+            "[[steps]]\nname = \"implement\"\ncodex.prompt = \"Do it\"\n"
+        ));
+
+        let implement = codex(workflow.step("implement").unwrap());
+        assert_eq!(implement.model(), None);
+        assert_eq!(implement.effort(), None);
+    }
+
+    #[test]
+    fn empty_executor_defaults_keep_the_built_in_defaults() {
+        let workflow = parse(&with_properties("claude = {}\ncodex = {}"));
+
+        assert_eq!(
+            claude(&workflow.steps()[0]).model().as_str(),
+            "claude-opus-5-5"
+        );
+        assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), "xhigh");
+        assert!(workflow.properties().is_empty());
+    }
+
+    #[test]
+    fn free_text_efforts_load_in_properties() {
+        let workflow = parse(&with_properties(
+            "claude.effort = \"turbo\"\ncodex.effort = \"minimal\"",
+        ));
+
+        assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), "turbo");
     }
 
     #[test]
@@ -1825,13 +2069,13 @@ effort = "high"
     #[test]
     fn nested_model_effort_and_garage_keys_are_ordinary_properties() {
         let workflow = parse(&with_properties(
-            "[properties.review]\nmodel = 4\neffort = \"extreme\"\ngarage = 1\ngit_worktree = 1",
+            "[properties.review]\nmodel = 4\neffort = \"extreme\"\ngarage = 1\ngit_worktree = 1\nclaude = 1",
         ));
 
         assert_eq!(
             workflow.properties(),
             &json_object(json!({
-                "review": {"model": 4, "effort": "extreme", "garage": 1, "git_worktree": 1}
+                "review": {"model": 4, "effort": "extreme", "garage": 1, "git_worktree": 1, "claude": 1}
             }))
         );
         assert_eq!(
@@ -1841,62 +2085,98 @@ effort = "high"
     }
 
     #[test]
-    fn rejects_blank_default_models() {
-        for value in ["\"\"", "\"  \""] {
-            let violations = property_violations(&format!("model = {value}"));
-
+    fn rejects_blank_and_non_string_executor_defaults() {
+        for (properties, key, shown) in [
+            ("claude.model = \"\"", "claude.model", "\"\""),
+            ("claude.model = \"  \"", "claude.model", "\"  \""),
+            ("codex.model = true", "codex.model", "true"),
+            ("claude.effort = \"\"", "claude.effort", "\"\""),
+            ("codex.effort = 3", "codex.effort", "3"),
+            ("codex.effort = [\"low\"]", "codex.effort", "[\"low\"]"),
+        ] {
             assert_eq!(
-                violations,
+                property_violations(properties),
                 [invalid(
-                    "model",
-                    PropertyProblem::Model(ParseModelError::Blank)
+                    key,
+                    PropertyProblem::NotNonBlankString(shown.to_owned())
                 )],
-                "{value}"
-            );
-            assert_eq!(
-                violations[0].to_string(),
-                "properties.model: model must contain a non-whitespace character"
-            );
-        }
-    }
-
-    #[test]
-    fn rejects_non_string_default_models() {
-        for (value, shown) in [("4", "4"), ("true", "true"), ("[\"opus\"]", "[\"opus\"]")] {
-            let violations = property_violations(&format!("model = {value}"));
-
-            assert_eq!(
-                violations,
-                [invalid(
-                    "model",
-                    PropertyProblem::NotString(shown.to_owned())
-                )],
-                "{value}"
+                "{properties}"
             );
         }
         assert_eq!(
-            property_violations("model = 4")[0].to_string(),
-            "properties.model: expected a string, got 4"
+            property_violations("claude.effort = \"\"\ncodex.effort = 3"),
+            [
+                invalid(
+                    "claude.effort",
+                    PropertyProblem::NotNonBlankString("\"\"".to_owned())
+                ),
+                invalid(
+                    "codex.effort",
+                    PropertyProblem::NotNonBlankString("3".to_owned())
+                ),
+            ]
+        );
+        assert_eq!(
+            property_violations("claude.model = \" \"")[0].to_string(),
+            "properties.claude.model: expected a non-blank string, got \" \""
         );
     }
 
     #[test]
-    fn rejects_unknown_default_efforts() {
-        for (value, shown) in [("\"extreme\"", "extreme"), ("\"HIGH\"", "HIGH"), ("2", "2")] {
-            let violations = property_violations(&format!("effort = {value}"));
+    fn rejects_executor_defaults_that_are_not_tables_or_hold_other_keys() {
+        for (properties, key, problem, message) in [
+            (
+                "claude = \"x\"",
+                "claude",
+                PropertyProblem::NotTable("\"x\"".to_owned()),
+                "properties.claude: expected a table, got \"x\"",
+            ),
+            (
+                "codex.sandbox = \"read-only\"",
+                "codex.sandbox",
+                PropertyProblem::UnknownAgentKey(Agent::Codex),
+                "properties.codex.sandbox: 'codex' may hold only 'model' and 'effort'",
+            ),
+            (
+                "claude.permission_mode = \"plan\"",
+                "claude.permission_mode",
+                PropertyProblem::UnknownAgentKey(Agent::Claude),
+                "properties.claude.permission_mode: 'claude' may hold only 'model' and 'effort'",
+            ),
+        ] {
+            let violations = property_violations(properties);
+
+            assert_eq!(violations, [invalid(key, problem)], "{properties}");
+            assert_eq!(violations[0].to_string(), message, "{properties}");
+        }
+    }
+
+    #[test]
+    fn rejects_flat_model_and_effort_pointing_to_the_claude_keys() {
+        for (properties, key, replacement) in [
+            ("model = \"claude-opus-5-5\"", "model", "claude.model"),
+            ("model = 4", "model", "claude.model"),
+            ("effort = \"high\"", "effort", "claude.effort"),
+        ] {
+            let violations = property_violations(properties);
 
             assert_eq!(
                 violations,
                 [invalid(
-                    "effort",
-                    PropertyProblem::Effort(ParseEffortError::new(shown.to_owned()))
+                    key,
+                    PropertyProblem::Unsupported(replacement.to_owned())
                 )],
-                "{value}"
+                "{properties}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                format!("properties.{key}: no longer supported, use '{replacement}'")
             );
         }
-        assert_eq!(
-            property_violations("effort = \"extreme\"")[0].to_string(),
-            "properties.effort: invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+        assert!(
+            parse(&with_properties("claude.model = \"x\""))
+                .properties()
+                .is_empty()
         );
     }
 
@@ -1920,7 +2200,7 @@ effort = "high"
     #[test]
     fn rejects_keys_equal_to_step_names() {
         let source = format!(
-            "{}{}[properties.prd]\nmodel = \"claude-fable-5-1\"\n\n[properties]\nPRD = 1\n",
+            "{}{}[properties.prd]\nclaude.model = \"claude-fable-5-1\"\n\n[properties]\nPRD = 1\n",
             step("code", "Hi"),
             step("prd", "Hi"),
         );
@@ -1987,13 +2267,16 @@ effort = "high"
 
     #[test]
     fn reports_git_property_violations_together_with_the_others() {
-        let violations = property_violations("git = \"x\"\nmodel = \" \"");
+        let violations = property_violations("git = \"x\"\nclaude.model = \" \"");
 
         assert_eq!(
             violations,
             [
+                invalid(
+                    "claude.model",
+                    PropertyProblem::NotNonBlankString("\" \"".to_owned())
+                ),
                 invalid("git", PropertyProblem::NotTable("\"x\"".to_owned())),
-                invalid("model", PropertyProblem::Model(ParseModelError::Blank)),
             ]
         );
     }
@@ -2004,7 +2287,7 @@ effort = "high"
             ("released = 2026-01-01", "released"),
             ("at = 07:32:00", "at"),
             ("at = 1979-05-27T07:32:00Z", "at"),
-            ("model = 2026-01-01", "model"),
+            ("claude.model = 2026-01-01", "claude.model"),
             ("dates = [1, 2026-01-01]", "dates[1]"),
             ("[properties.repo]\nreleased = 2026-01-01", "repo.released"),
             ("list = [{ a = [2026-01-01] }]", "list[0].a[0]"),
@@ -2044,7 +2327,7 @@ effort = "high"
     #[test]
     fn reports_property_violations_together_with_step_violations() {
         let source = format!(
-            "[properties]\nmodel = \"\"\neffort = \"extreme\"\ngarage = 1\nreleased = 2026-01-01\n\n{}{}",
+            "[properties]\nclaude.model = \"\"\neffort = \"high\"\ngarage = 1\nreleased = 2026-01-01\n\n{}{}",
             step("greeting", "Hi"),
             step("greeting", "Hi again"),
         );
@@ -2053,11 +2336,14 @@ effort = "high"
             violations(&source),
             [
                 invalid(
+                    "claude.model",
+                    PropertyProblem::NotNonBlankString("\"\"".to_owned())
+                ),
+                invalid(
                     "effort",
-                    PropertyProblem::Effort(ParseEffortError::new("extreme".to_owned()))
+                    PropertyProblem::Unsupported("claude.effort".to_owned())
                 ),
                 invalid("garage", PropertyProblem::Reserved),
-                invalid("model", PropertyProblem::Model(ParseModelError::Blank)),
                 invalid("released", PropertyProblem::Datetime),
                 Violation::DuplicateName {
                     step: at(2, "greeting"),
@@ -2089,7 +2375,7 @@ effort = "high"
         assert_eq!(
             message,
             format!(
-                "workflow file '{}' is invalid:\n  properties.model: expected a string, got 4",
+                "workflow file '{}' is invalid:\n  properties.model: no longer supported, use 'claude.model'",
                 path.display()
             )
         );
@@ -2256,11 +2542,11 @@ effort = "high"
     #[test]
     fn reports_queue_violations_together_with_other_violations() {
         let source = [
-            "[properties]\nmodel = \"\"\n\n".to_owned(),
+            "[properties]\nclaude.model = \"\"\n\n".to_owned(),
             step("greeting", "Hi"),
             step("greeting", "Hi again"),
             "[[steps]]\nname = \"work\"\nclaude.prompt = \"Do it\"\nqueues = \"tests\"\n\n".to_owned(),
-            "[[steps]]\nname = \"check\"\nclaude.prompt = \"Check\"\nqueues = [1, \"\"]\nclaude.effort = \"extreme\"\n\n".to_owned(),
+            "[[steps]]\nname = \"check\"\nclaude.prompt = \"Check\"\nqueues = [1, \"\"]\nclaude.effort = true\n\n".to_owned(),
         ]
         .concat();
 
@@ -2268,8 +2554,8 @@ effort = "high"
             violations(&source),
             [
                 Violation::InvalidProperty {
-                    key: "model".to_owned(),
-                    problem: PropertyProblem::Model(ParseModelError::Blank),
+                    key: "claude.model".to_owned(),
+                    problem: PropertyProblem::NotNonBlankString("\"\"".to_owned()),
                 },
                 Violation::DuplicateName {
                     step: at(2, "greeting"),
@@ -2279,9 +2565,9 @@ effort = "high"
                     step: at(3, "work"),
                     value_type: "string",
                 },
-                Violation::UnknownEffort {
+                Violation::EffortNotString {
                     step: at(4, "check"),
-                    error: ParseEffortError::new("extreme".to_owned()),
+                    value_type: "boolean",
                 },
                 Violation::QueueNotString {
                     step: at(4, "check"),
@@ -2298,8 +2584,8 @@ effort = "high"
 
     const EXECUTORS: &str = r#"
 [properties]
-model = "claude-opus-4-6"
-effort = "low"
+claude.model = "claude-opus-4-6"
+claude.effort = "low"
 
 [[steps]]
 name = "prd"
@@ -2340,11 +2626,11 @@ dependencies = ["prd", "implement_prd", "verify_quality"]
         let prd = workflow.step("prd").unwrap();
         assert_eq!(claude(prd).prompt(), "/prd {{ proposal_path }}");
         assert_eq!(claude(prd).model(), &model("claude-opus-4-6"));
-        assert_eq!(claude(prd).effort(), Effort::Low);
+        assert_eq!(claude(prd).effort().as_str(), "low");
         let implement = workflow.step("implement_prd").unwrap();
         assert_eq!(claude(implement).prompt(), "/implement-prd {{ prd_path }}");
         assert_eq!(claude(implement).model(), &model("claude-opus-5-5"));
-        assert_eq!(claude(implement).effort(), Effort::Medium);
+        assert_eq!(claude(implement).effort().as_str(), "medium");
         assert_eq!(implement.dependencies(), ["prd"]);
         let verify = workflow.step("verify_quality").unwrap();
         let Some(StepExecutor::Cmd(cmd)) = verify.executor() else {
@@ -2373,7 +2659,7 @@ dependencies = ["prd", "implement_prd", "verify_quality"]
             "[[steps]]\nname = \"a\"\nclaude = { prompt = \"Hi\", effort = \"high\" }\n\n[[steps]]\nname = \"b\"\ncmd.cmd = \"echo hi\"\n",
         );
 
-        assert_eq!(claude(&workflow.steps()[0]).effort(), Effort::High);
+        assert_eq!(claude(&workflow.steps()[0]).effort().as_str(), "high");
         assert_eq!(
             workflow.steps()[1].executor(),
             Some(&StepExecutor::Cmd(CmdStep {
@@ -2409,16 +2695,25 @@ dependencies = ["prd", "implement_prd", "verify_quality"]
     }
 
     #[test]
-    fn rejects_steps_with_both_executors() {
-        let violations = violations(
-            "[[steps]]\nname = \"a\"\n\n[steps.claude]\nprompt = \"Hi\"\n\n[steps.cmd]\ncmd = \"echo hi\"\n",
-        );
+    fn rejects_steps_with_more_than_one_executor() {
+        for executors in [
+            "claude.prompt = \"Hi\"\ncmd.cmd = \"echo hi\"",
+            "codex.prompt = \"Hi\"\nclaude.prompt = \"Hi\"",
+            "codex.prompt = \"Hi\"\ncmd.cmd = \"echo hi\"",
+            "codex.prompt = \"Hi\"\nclaude.prompt = \"Hi\"\ncmd.cmd = \"echo hi\"",
+        ] {
+            let violations = violations(&format!("[[steps]]\nname = \"a\"\n{executors}\n"));
 
-        assert_eq!(violations, [Violation::MultipleExecutors(at(1, "a"))]);
-        assert_eq!(
-            violations[0].to_string(),
-            "step #1 'a': step has both [steps.claude] and [steps.cmd]; a step has at most one executor"
-        );
+            assert_eq!(
+                violations,
+                [Violation::MultipleExecutors(at(1, "a"))],
+                "{executors}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                "step #1 'a': step has more than one of [steps.claude], [steps.codex] and [steps.cmd]; a step has at most one executor"
+            );
+        }
     }
 
     #[test]
@@ -2507,7 +2802,7 @@ dependencies = ["prd", "implement_prd", "verify_quality"]
             [
                 invalid(
                     "effort",
-                    PropertyProblem::Effort(ParseEffortError::new("extreme".to_owned()))
+                    PropertyProblem::Unsupported("claude.effort".to_owned())
                 ),
                 Violation::MissingCmd(at(1, "missing")),
                 Violation::BlankCmd(at(2, "blank")),
@@ -2853,7 +3148,7 @@ cmd.cmd = "git worktree add '.claude/worktrees/{{ git_worktree }}'"
             [
                 Violation::InvalidProperty {
                     key: "effort".to_owned(),
-                    problem: PropertyProblem::Effort(ParseEffortError::new("extreme".to_owned())),
+                    problem: PropertyProblem::Unsupported("claude.effort".to_owned()),
                 },
                 Violation::UnknownDependency {
                     step: at(1, "a"),
@@ -3290,5 +3585,232 @@ output_properties = ["ignored"]
                 },
             ]
         );
+    }
+
+    fn with_codex(block: &str) -> String {
+        format!("[[steps]]\nname = \"implement\"\n\n[steps.codex]\n{block}\n")
+    }
+
+    #[test]
+    fn codex_step_with_only_a_prompt_uses_the_default_sandbox_and_no_model_or_effort() {
+        let workflow = parse(&with_codex("prompt = \"Implement {{ prd_path }}\""));
+
+        let implement = codex(&workflow.steps()[0]);
+        assert_eq!(implement.prompt(), "Implement {{ prd_path }}");
+        assert_eq!(implement.model(), None);
+        assert_eq!(implement.effort(), None);
+        assert_eq!(implement.sandbox().as_str(), "workspace-write");
+    }
+
+    #[test]
+    fn codex_settings_are_kept_exactly_as_written() {
+        let workflow = parse(&with_codex(
+            "prompt = \"Hi\"\nmodel = \" M2 \"\neffort = \"minimal\"\nsandbox = \"some-future-mode\"",
+        ));
+
+        let implement = codex(&workflow.steps()[0]);
+        assert_eq!(implement.model().map(Model::as_str), Some(" M2 "));
+        assert_eq!(implement.effort().map(Effort::as_str), Some("minimal"));
+        assert_eq!(implement.sandbox().as_str(), "some-future-mode");
+    }
+
+    #[test]
+    fn free_text_efforts_load_for_both_agent_executors() {
+        let workflow = parse(&format!(
+            "{}[[steps]]\nname = \"review\"\nclaude.prompt = \"Hi\"\nclaude.effort = \"turbo\"\n",
+            with_codex("prompt = \"Hi\"\neffort = \"minimal\"")
+        ));
+
+        assert_eq!(
+            codex(&workflow.steps()[0]).effort().map(Effort::as_str),
+            Some("minimal")
+        );
+        assert_eq!(claude(&workflow.steps()[1]).effort().as_str(), "turbo");
+    }
+
+    #[test]
+    fn codex_step_settings_win_over_the_codex_defaults() {
+        let workflow = parse(&format!(
+            "[properties]\ncodex.model = \"m1\"\ncodex.effort = \"high\"\n\n{}[[steps]]\nname = \"plain\"\ncodex.prompt = \"Hi\"\n",
+            with_codex("prompt = \"Hi\"\nmodel = \"m2\"")
+        ));
+
+        let implement = codex(&workflow.steps()[0]);
+        assert_eq!(implement.model().map(Model::as_str), Some("m2"));
+        assert_eq!(implement.effort().map(Effort::as_str), Some("high"));
+        let plain = codex(&workflow.steps()[1]);
+        assert_eq!(plain.model().map(Model::as_str), Some("m1"));
+        assert_eq!(plain.effort().map(Effort::as_str), Some("high"));
+    }
+
+    #[test]
+    fn rejects_invalid_codex_settings_together() {
+        let source = [
+            with_codex("prompt = \" \"\nmodel = \"\"\neffort = \" \"\nsandbox = \"  \""),
+            "[[steps]]\nname = \"b\"\ndependencies = [\"nowhere\"]\n\n[steps.codex]\nprompt = 1\nmodel = 3\neffort = 2\nsandbox = 1\n\n".to_owned(),
+            "[[steps]]\nname = \"c\"\n\n[steps.codex]\nmodel = \"m1\"\n\n".to_owned(),
+            "[[steps]]\nname = \"d\"\ncodex.prompt = \"{{ x \"\n\n".to_owned(),
+        ]
+        .concat();
+
+        let violations = violations(&source);
+
+        assert_eq!(
+            violations[..10],
+            [
+                Violation::BlankPrompt(at(1, "implement")),
+                Violation::InvalidModel {
+                    step: at(1, "implement"),
+                    error: ParseModelError::Blank,
+                },
+                Violation::InvalidEffort {
+                    step: at(1, "implement"),
+                    error: ParseEffortError::Blank,
+                },
+                Violation::InvalidSandbox {
+                    step: at(1, "implement"),
+                    error: ParseSandboxError::Blank,
+                },
+                Violation::PromptNotString {
+                    step: at(2, "b"),
+                    value_type: "integer",
+                },
+                Violation::ModelNotString {
+                    step: at(2, "b"),
+                    value_type: "integer",
+                },
+                Violation::EffortNotString {
+                    step: at(2, "b"),
+                    value_type: "integer",
+                },
+                Violation::SandboxNotString {
+                    step: at(2, "b"),
+                    value_type: "integer",
+                },
+                Violation::UnknownDependency {
+                    step: at(2, "b"),
+                    dependency: "nowhere".to_owned(),
+                },
+                Violation::MissingPrompt(at(3, "c")),
+            ]
+        );
+        assert!(
+            matches!(&violations[10], Violation::InvalidTemplate { step, .. } if *step == at(4, "d")),
+            "{violations:?}"
+        );
+        assert_eq!(violations.len(), 11, "{violations:?}");
+        let messages: Vec<String> = violations.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            messages[..4],
+            [
+                "step #1 'implement': prompt must contain a non-whitespace character",
+                "step #1 'implement': model must contain a non-whitespace character",
+                "step #1 'implement': effort must contain a non-whitespace character",
+                "step #1 'implement': sandbox must contain a non-whitespace character",
+            ]
+        );
+        assert_eq!(
+            messages[5],
+            "step #2 'b': model must be a string, got integer"
+        );
+        assert_eq!(
+            messages[7],
+            "step #2 'b': sandbox must be a string, got integer"
+        );
+        assert_eq!(
+            messages[9],
+            "step #3 'c': prompt is required in [steps.codex]"
+        );
+    }
+
+    #[test]
+    fn rejects_steps_named_after_an_executor() {
+        for name in ["claude", "codex"] {
+            let violations = violations(&format!(
+                "{}[[steps]]\nname = \"other\"\ndependencies = [\"{name}\"]\n",
+                step(name, "Hi")
+            ));
+
+            assert_eq!(
+                violations,
+                [Violation::ReservedName { step: at(1, name) }],
+                "{name}"
+            );
+            assert_eq!(
+                violations[0].to_string(),
+                format!(
+                    "step #1 '{name}': name '{name}' is reserved for the settings of the claude and codex executors"
+                )
+            );
+        }
+        assert_eq!(
+            parse(&[step("Claude", "Hi"), step("codex_review", "Hi")].concat())
+                .steps()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn codex_steps_take_queues_hooks_conditions_and_output_properties() {
+        let workflow = parse(&format!(
+            "{}{}",
+            step("review", "Hi"),
+            "[[steps]]\nname = \"fix\"\ndependencies = [\"review\"]\nqueues = [\"{{ repo }}-code\"]\nbefore = [\"review\"]\nwhen = [\"review_done == 'true'\"]\nafter = [\"review\"]\noutput_properties = [\"commit_sha\"]\ncodex.prompt = \"Fix\"\n"
+        ));
+
+        let fix = workflow.step("fix").unwrap();
+        assert_eq!(fix.dependencies(), ["review"]);
+        assert_eq!(fix.queues(), ["{{ repo }}-code"]);
+        assert_eq!(fix.before(), ["review"]);
+        assert_eq!(fix.when(), ["review_done == 'true'"]);
+        assert_eq!(fix.after(), ["review"]);
+        assert_eq!(fix.output_properties()[0].key().to_string(), "commit_sha");
+        assert_eq!(codex(fix).prompt(), "Fix");
+    }
+
+    #[test]
+    fn output_properties_may_return_executor_settings_as_strings() {
+        let workflow = parse(&with_outputs(
+            "output_properties = [\"codex.model\", \"claude.effort\", { name = \"claude.model\", type = \"string\" }]",
+        ));
+
+        let names: Vec<String> = workflow.steps()[0]
+            .output_properties()
+            .iter()
+            .map(|property| property.key().to_string())
+            .collect();
+        assert_eq!(names, ["codex.model", "claude.effort", "claude.model"]);
+    }
+
+    #[test]
+    fn rejects_output_properties_that_cannot_hold_executor_settings() {
+        for (outputs, message) in [
+            (
+                "output_properties = [{ name = \"codex.model\", type = \"boolean\" }]",
+                "step #1 'a': output property #1: 'codex.model' must have type 'string', got 'boolean'",
+            ),
+            (
+                "output_properties = [\"model\"]",
+                "step #1 'a': output property #1: 'model' is no longer supported, use 'claude.model'",
+            ),
+            (
+                "output_properties = [\"effort.x\"]",
+                "step #1 'a': output property #1: 'effort' is no longer supported, use 'claude.effort'",
+            ),
+            (
+                "output_properties = [\"claude\"]",
+                "step #1 'a': output property #1: invalid 'claude': 'claude' may hold only 'model' and 'effort'",
+            ),
+            (
+                "output_properties = [\"x\", \"codex.sandbox\"]",
+                "step #1 'a': output property #2: invalid 'codex.sandbox': 'codex' may hold only 'model' and 'effort'",
+            ),
+        ] {
+            let violations = violations(&with_outputs(outputs));
+
+            assert_eq!(violations.len(), 1, "{outputs}: {violations:?}");
+            assert_eq!(violations[0].to_string(), message, "{outputs}");
+        }
     }
 }

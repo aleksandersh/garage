@@ -169,8 +169,8 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\nclaude.model = 4\n",
     );
     f.write(
-        "unknown_effort.toml",
-        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\nclaude.effort = \"extreme\"\n",
+        "blank_effort.toml",
+        "[[steps]]\nname = \"code\"\nclaude.prompt = \"Code\"\nclaude.effort = \" \"\n",
     );
     f.write(
         "old_schema.toml",
@@ -188,7 +188,7 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         ),
         (
             "both_executors.toml",
-            "error: workflow file 'both_executors.toml' is invalid:\n  step #1 'code': step has both [steps.claude] and [steps.cmd]; a step has at most one executor\n  step #2 'check': cmd must contain a non-whitespace character\n",
+            "error: workflow file 'both_executors.toml' is invalid:\n  step #1 'code': step has more than one of [steps.claude], [steps.codex] and [steps.cmd]; a step has at most one executor\n  step #2 'check': cmd must contain a non-whitespace character\n",
         ),
         (
             "blank_model.toml",
@@ -196,11 +196,11 @@ async fn invalid_workflow_exits_with_1_without_opening_storage() {
         ),
         (
             "number_model.toml",
-            "error: cannot parse workflow file 'number_model.toml'",
+            "error: workflow file 'number_model.toml' is invalid:\n  step #1 'code': model must be a string, got integer\n",
         ),
         (
-            "unknown_effort.toml",
-            "error: workflow file 'unknown_effort.toml' is invalid:\n  step #1 'code': invalid effort 'extreme': expected one of low, medium, high, xhigh, max\n",
+            "blank_effort.toml",
+            "error: workflow file 'blank_effort.toml' is invalid:\n  step #1 'code': effort must contain a non-whitespace character\n",
         ),
         (
             "missing.toml",
@@ -419,18 +419,24 @@ async fn model_overrides_unknown_to_garage_are_passed_to_claude() {
         "[[steps]]\nname = \"code\"\nclaude.prompt = \"Write code\"\ndependencies = [\"prd\"]\n",
     ));
     let task_wide = f
-        .task(Some("code"), Some(json!({"model": "claude-opus-6-0"})))
+        .task(
+            Some("code"),
+            Some(json!({"claude": {"model": "claude-opus-6-0"}})),
+        )
         .await;
     let step_only = f
         .task(
             Some("code"),
-            Some(json!({"prd": {"model": "my-custom-model"}})),
+            Some(json!({"prd": {"claude": {"model": "my-custom-model"}}})),
         )
         .await;
     let both = f
         .task(
             Some("code"),
-            Some(json!({"model": "claude-opus-6-0", "prd": {"model": "my-custom-model"}})),
+            Some(json!({
+                "claude": {"model": "claude-opus-6-0"},
+                "prd": {"claude": {"model": "my-custom-model"}},
+            })),
         )
         .await;
     let server = f.spawn_with_concurrency(1, 1, &[]);
@@ -496,7 +502,10 @@ async fn task_wide_overrides_replace_model_and_effort_of_every_step() {
     let task = f
         .task(
             Some("farewell"),
-            Some(json!({"user_name": "Alex", "model": "claude-fable-5-1", "effort": "medium"})),
+            Some(json!({
+                "user_name": "Alex",
+                "claude": {"model": "claude-fable-5-1", "effort": "medium"},
+            })),
         )
         .await;
     let server = f.spawn_with_interval(1, &[]);
@@ -520,12 +529,18 @@ async fn step_overrides_apply_to_their_step_before_task_wide_overrides() {
         "claude.effort = \"high\"\ndependencies = [\"prd\"]\n",
     ));
     let step_only = f
-        .task(Some("code"), Some(json!({"prd": {"effort": "low"}})))
+        .task(
+            Some("code"),
+            Some(json!({"prd": {"claude": {"effort": "low"}}})),
+        )
         .await;
     let both = f
         .task(
             Some("code"),
-            Some(json!({"model": "claude-sonnet-5-5", "prd": {"model": "claude-fable-5-1"}})),
+            Some(json!({
+                "claude": {"model": "claude-sonnet-5-5"},
+                "prd": {"claude": {"model": "claude-fable-5-1"}},
+            })),
         )
         .await;
     let server = f.spawn_with_concurrency(1, 1, &[]);
@@ -554,40 +569,41 @@ async fn invalid_override_drafts_task_without_starting_claude() {
     let f = Fixture::new("").await;
     let cases = [
         (
-            "greeting",
-            json!({"user_name": "Alex", "model": ""}),
-            "invalid override 'model': model must contain a non-whitespace character",
-        ),
-        (
-            "greeting",
-            json!({"user_name": "Alex", "model": 5}),
-            "invalid override 'model': expected a string, got 5",
+            "farewell",
+            json!({"farewell": {"claude": {"model": " "}}}),
+            r#"invalid 'farewell.claude.model': expected a non-blank string, got " ""#,
         ),
         (
             "farewell",
-            json!({"farewell": {"model": " "}}),
-            "invalid override 'farewell.model': model must contain a non-whitespace character",
+            json!({"farewell": {"claude": {"effort": ""}}}),
+            r#"invalid 'farewell.claude.effort': expected a non-blank string, got """#,
         ),
         (
             "farewell",
-            json!({"effort": "extreme"}),
-            "invalid override 'effort': invalid effort 'extreme': expected one of low, ",
-        ),
-        (
-            "farewell",
-            json!({"farewell": {"effort": "extreme"}}),
-            "invalid override 'farewell.effort': invalid effort 'extreme': expected one of low, ",
+            json!({"farewell": {"claude": "x"}}),
+            r#"invalid 'farewell.claude': expected an object, got "x""#,
         ),
         (
             "greeting",
-            json!({"user_name": "Alex", "farewell": {"model": 5}}),
-            "invalid override 'farewell.model': expected a string, got 5",
+            json!({"user_name": "Alex", "greeting": {"claude": {"sandbox": "x"}}}),
+            "invalid 'greeting.claude.sandbox': 'claude' may hold only 'model' and 'effort'",
+        ),
+        (
+            "greeting",
+            json!({"user_name": "Alex", "greeting": {"claude": {"model": 5}}}),
+            "invalid 'greeting.claude.model': expected a non-blank string, got 5",
         ),
     ];
     let mut tasks = Vec::new();
     for (step, properties, _) in &cases {
         tasks.push(f.task(Some(step), Some(properties.clone())).await);
     }
+    let ignored = f
+        .task(
+            Some("greeting"),
+            Some(json!({"user_name": "Alex", "greeting": {"codex": {"model": ""}}, "farewell": {"claude": {"model": 5}}})),
+        )
+        .await;
     let server = f.spawn_with_interval(1, &[]);
 
     for (task, (step, _, _)) in tasks.iter().zip(&cases) {
@@ -595,11 +611,26 @@ async fn invalid_override_drafts_task_without_starting_claude() {
         assert_eq!(drafted.properties, task.properties);
     }
 
+    f.wait_for(ignored.id, TaskStatus::Finished, "greeting")
+        .await;
+
     let stderr = stderr(&server.stop().await);
-    assert!(!f.started());
+    assert_eq!(
+        f.runs(),
+        [
+            "-p --model claude-opus-4-6 --effort xhigh --permission-mode auto --output-format stream-json --verbose"
+        ]
+    );
     for (task, (step, _, reason)) in tasks.iter().zip(&cases) {
         let expected = format!("task {}: step '{step}' finished: {reason}", task.id);
         assert!(stderr.contains(&expected), "{stderr}");
+        assert!(
+            stderr.contains(&format!(
+                "task {}: finished, now DRAFT: step '{step}' failed",
+                task.id
+            )),
+            "{stderr}"
+        );
     }
 }
 
@@ -609,17 +640,20 @@ async fn override_keys_are_not_template_variables() {
     f.workflow(
         &[
             step("hello", "Hello {{ name }}"),
-            step("echo", "{{ model }}"),
+            step("echo", "{{ claude.model }}"),
         ]
         .concat(),
     );
     let echo = f
-        .task(Some("echo"), Some(json!({"model": "claude-fable-5-1"})))
+        .task(
+            Some("echo"),
+            Some(json!({"claude": {"model": "claude-fable-5-1"}})),
+        )
         .await;
     let hello = f
         .task(
             Some("hello"),
-            Some(json!({"model": "claude-fable-5-1", "name": "Alice"})),
+            Some(json!({"claude": {"model": "claude-fable-5-1"}, "name": "Alice"})),
         )
         .await;
     let server = f.spawn_with_interval(1, &[]);
@@ -691,7 +725,7 @@ async fn runs_dependencies_in_order_before_target_step() {
             Some(json!({
                 "feature_name": "feat-x",
                 "prd_file": "prd/feat-x.md",
-                "create_worktree": {"model": "claude-haiku-5-5"},
+                "create_worktree": {"claude": {"model": "claude-haiku-5-5"}},
             })),
         )
         .await;
@@ -2658,8 +2692,8 @@ async fn lost_task_stays_active_after_restart() {
 }
 
 const DEFAULT_PROPERTIES: &str = r#"[properties]
-model = "claude-opus-4-6"
-effort = "low"
+claude.model = "claude-opus-4-6"
+claude.effort = "low"
 git_base_branch = "origin/main"
 
 "#;
@@ -2676,17 +2710,32 @@ async fn invalid_properties_exit_with_1_naming_the_key() {
     let task = f.task(Some("greeting"), alex()).await;
     let cases = [
         (
-            "model = \"\"",
-            "properties.model: model must contain a non-whitespace character",
+            "claude.model = \"\"",
+            "properties.claude.model: expected a non-blank string, got \"\"",
         ),
         (
-            "model = \"  \"",
-            "properties.model: model must contain a non-whitespace character",
+            "claude.model = \"  \"",
+            "properties.claude.model: expected a non-blank string, got \"  \"",
         ),
-        ("model = 4", "properties.model: expected a string, got 4"),
         (
-            "effort = \"extreme\"",
-            "properties.effort: invalid effort 'extreme': expected one of low, medium, high, xhigh, max",
+            "codex.effort = 3",
+            "properties.codex.effort: expected a non-blank string, got 3",
+        ),
+        (
+            "claude = \"x\"",
+            "properties.claude: expected a table, got \"x\"",
+        ),
+        (
+            "codex.sandbox = \"read-only\"",
+            "properties.codex.sandbox: 'codex' may hold only 'model' and 'effort'",
+        ),
+        (
+            "model = \"claude-opus-5-5\"",
+            "properties.model: no longer supported, use 'claude.model'",
+        ),
+        (
+            "effort = \"high\"",
+            "properties.effort: no longer supported, use 'claude.effort'",
         ),
         (
             "garage = \"x\"",
@@ -2697,7 +2746,7 @@ async fn invalid_properties_exit_with_1_naming_the_key() {
             "properties.garage: the 'garage' key is reserved for Garage",
         ),
         (
-            "[properties.greeting]\nmodel = \"claude-fable-5-1\"",
+            "[properties.greeting]\nclaude.model = \"claude-fable-5-1\"",
             "properties.greeting: key is the name of step #1; set the settings of a step in the step itself",
         ),
         ("git = \"x\"", "properties.git: expected a table, got \"x\""),
@@ -2768,12 +2817,15 @@ async fn default_model_and_effort_apply_below_step_and_task_settings() {
     ));
     let plain = f.task(Some("code"), None).await;
     let task_wide = f
-        .task(Some("code"), Some(json!({"model": "claude-fable-5-1"})))
+        .task(
+            Some("code"),
+            Some(json!({"claude": {"model": "claude-fable-5-1"}})),
+        )
         .await;
     let per_step = f
         .task(
             Some("code"),
-            Some(json!({"prd": {"model": "claude-fable-5-1"}})),
+            Some(json!({"prd": {"claude": {"model": "claude-fable-5-1"}}})),
         )
         .await;
     let server = f.spawn_with_concurrency(1, 1, &[]);
@@ -2801,7 +2853,7 @@ async fn default_model_and_effort_apply_below_step_and_task_settings() {
 async fn default_model_is_passed_to_claude_unchanged() {
     let f = Fixture::new("").await;
     f.workflow(&format!(
-        "[properties]\nmodel = \"CLAUDE-OPUS-6-0\"\n\n{}",
+        "[properties]\nclaude.model = \"CLAUDE-OPUS-6-0\"\n\n{}",
         step("plain", "Plain")
     ));
     let task = f.task(Some("plain"), None).await;
@@ -2818,7 +2870,7 @@ async fn default_model_is_not_a_template_variable() {
     let f = Fixture::new("").await;
     f.workflow(&format!(
         "{DEFAULT_PROPERTIES}{}",
-        step("show", "{{ model }}")
+        step("show", "{{ claude.model }}")
     ));
     let task = f.task(Some("show"), Some(json!({}))).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -2931,7 +2983,9 @@ async fn reload_with_invalid_properties_keeps_current_workflow() {
     f.wait_for(sentinel.id, TaskStatus::Finished, "farewell")
         .await;
 
-    f.workflow(&format!("[properties]\neffort = \"extreme\"\n\n{EXAMPLE}"));
+    f.workflow(&format!(
+        "[properties]\nmodel = \"claude-opus-5-5\"\n\n{EXAMPLE}"
+    ));
     server.signal(libc::SIGUSR1);
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -2942,9 +2996,7 @@ async fn reload_with_invalid_properties_keeps_current_workflow() {
 
     let stderr = stderr(&server.stop().await);
     assert!(
-        stderr.contains(
-            "properties.effort: invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
-        ),
+        stderr.contains("properties.model: no longer supported, use 'claude.model'"),
         "{stderr}"
     );
     assert_eq!(f.runs(), [DEFAULT_ARGS, DEFAULT_ARGS]);
@@ -2955,7 +3007,7 @@ async fn reloaded_default_model_applies_to_the_next_step_of_an_active_task() {
     let f = Fixture::new(WAIT_FOR_RELEASE).await;
     let pipeline = |model: &str| {
         format!(
-            "[properties]\nmodel = \"{model}\"\n\n{}{}",
+            "[properties]\nclaude.model = \"{model}\"\n\n{}{}",
             step("greeting", "Hello"),
             "[[steps]]\nname = \"farewell\"\nclaude.prompt = \"Bye\"\ndependencies = [\"greeting\"]\n",
         )
@@ -3579,10 +3631,12 @@ fn in_work(f: &Fixture, name: &str) -> bool {
 async fn claude_step_takes_model_from_properties_and_effort_from_the_task() {
     let f = Fixture::new("").await;
     f.workflow(&format!(
-        "[properties]\nmodel = \"m\"\n\n{}",
+        "[properties]\nclaude.model = \"m\"\n\n{}",
         step("prd", "Write PRD")
     ));
-    let task = f.task(Some("prd"), Some(json!({"effort": "low"}))).await;
+    let task = f
+        .task(Some("prd"), Some(json!({"claude": {"effort": "low"}})))
+        .await;
     let server = f.spawn_with_interval(1, &[]);
 
     f.wait_for(task.id, TaskStatus::Finished, "prd").await;
@@ -3830,10 +3884,13 @@ async fn cmd_step_ignores_task_overrides() {
     let properties = json!({
         "model": " ",
         "effort": "extreme",
+        "claude": {"model": ""},
+        "codex": "x",
         "git_worktree": "-x",
-        "run": {"model": 5, "effort": "HIGH"},
+        "run": {"model": 5, "effort": "HIGH", "claude": 1, "codex": {"sandbox": 1}},
     });
-    let task = f.task(Some("run"), Some(properties)).await;
+    let task = f.task(Some("run"), None).await;
+    f.store_properties(task.id, &properties).await;
     let server = f.spawn_with_interval(1, &[]);
 
     let finished = f.wait_for(task.id, TaskStatus::Finished, "run").await;

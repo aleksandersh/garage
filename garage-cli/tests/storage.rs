@@ -1520,3 +1520,192 @@ async fn set_property_keeps_legacy_flat_dotted_key() {
         json!({"specs.proposal_path": "old", "specs": {"proposal_path": "new"}})
     );
 }
+
+const INVALID_EXECUTOR_PROPERTIES: [(&str, &str); 7] = [
+    (
+        r#"{"model": "x"}"#,
+        "'model' is no longer supported, use 'claude.model'",
+    ),
+    (
+        r#"{"effort": "high"}"#,
+        "'effort' is no longer supported, use 'claude.effort'",
+    ),
+    (
+        r#"{"claude": {"sandbox": "x"}}"#,
+        "invalid 'claude.sandbox': 'claude' may hold only 'model' and 'effort'",
+    ),
+    (
+        r#"{"codex": "m1"}"#,
+        r#"invalid 'codex': expected an object, got "m1""#,
+    ),
+    (
+        r#"{"claude": {"model": ""}}"#,
+        r#"invalid 'claude.model': expected a non-blank string, got """#,
+    ),
+    (
+        r#"{"codex": {"effort": 3}}"#,
+        "invalid 'codex.effort': expected a non-blank string, got 3",
+    ),
+    (
+        r#"{"claude": null}"#,
+        "invalid 'claude': expected an object, got null",
+    ),
+];
+
+#[test]
+fn add_and_update_task_with_executor_settings_store_them() {
+    let (db, _) = one_task(r#"{"a": 1}"#);
+
+    let created = db.ok(&[
+        "tasks",
+        "add",
+        "--project_id",
+        "1",
+        "--properties",
+        r#"{"claude": {"model": "t1", "effort": "turbo"}, "codex": {}, "review": {"codex": {"model": ""}}}"#,
+    ]);
+    let updated = db.ok(&[
+        "tasks",
+        "update",
+        "--id",
+        "1",
+        "--properties",
+        r#"{"codex": {"effort": "minimal"}}"#,
+    ]);
+
+    assert_eq!(
+        created["properties"],
+        json!({"claude": {"model": "t1", "effort": "turbo"}, "codex": {}, "review": {"codex": {"model": ""}}})
+    );
+    assert_eq!(
+        updated["properties"],
+        json!({"codex": {"effort": "minimal"}})
+    );
+}
+
+#[test]
+fn add_task_with_invalid_executor_settings_or_flat_keys_fails() {
+    let db = two_projects();
+
+    for (properties, error) in INVALID_EXECUTOR_PROPERTIES {
+        let stderr = db.fails(
+            1,
+            &[
+                "tasks",
+                "add",
+                "--project_id",
+                "1",
+                "--properties",
+                properties,
+            ],
+        );
+
+        assert!(
+            stderr.contains(&format!("error: {error}")),
+            "{properties}: {stderr}"
+        );
+    }
+    assert_eq!(db.all_tasks(), json!([]));
+}
+
+#[test]
+fn update_task_with_invalid_executor_settings_or_flat_keys_fails() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    for (properties, error) in INVALID_EXECUTOR_PROPERTIES {
+        let stderr = db.fails(
+            1,
+            &["tasks", "update", "--id", "1", "--properties", properties],
+        );
+
+        assert!(
+            stderr.contains(&format!("error: {error}")),
+            "{properties}: {stderr}"
+        );
+    }
+    assert_eq!(db.task(1), before);
+}
+
+#[test]
+fn set_property_writes_executor_settings_keeping_other_properties() {
+    let (db, _) = one_task(r#"{"a": 1, "claude": {"effort": "high"}}"#);
+
+    let model = db.ok(&[
+        "tasks",
+        "set-property",
+        "--id",
+        "1",
+        "--key",
+        "claude.model",
+        "claude-opus-5-5",
+    ]);
+    let codex = db.ok(&[
+        "tasks",
+        "set-property",
+        "--id",
+        "1",
+        "--key",
+        "codex.effort",
+        "minimal",
+    ]);
+
+    assert_eq!(
+        model["properties"],
+        json!({"a": 1, "claude": {"effort": "high", "model": "claude-opus-5-5"}})
+    );
+    assert_eq!(
+        codex["properties"],
+        json!({"a": 1, "claude": {"effort": "high", "model": "claude-opus-5-5"}, "codex": {"effort": "minimal"}})
+    );
+}
+
+#[test]
+fn set_property_with_an_invalid_executor_key_or_value_fails() {
+    let (db, before) = one_task(r#"{"a": 1}"#);
+
+    for (key, value, error) in [
+        (
+            "claude",
+            "x",
+            r#"invalid 'claude': expected an object, got "x""#,
+        ),
+        (
+            "claude.sandbox",
+            "x",
+            "invalid 'claude.sandbox': 'claude' may hold only 'model' and 'effort'",
+        ),
+        (
+            "codex.model.x",
+            "y",
+            "invalid 'codex.model.x': 'codex' may hold only 'model' and 'effort'",
+        ),
+        (
+            "model",
+            "x",
+            "'model' is no longer supported, use 'claude.model'",
+        ),
+        (
+            "effort",
+            "high",
+            "'effort' is no longer supported, use 'claude.effort'",
+        ),
+        (
+            "codex.effort",
+            " ",
+            r#"invalid 'codex.effort': expected a non-blank string, got " ""#,
+        ),
+    ] {
+        let stderr = db.fails(
+            1,
+            &["tasks", "set-property", "--id", "1", "--key", key, value],
+        );
+
+        assert!(
+            stderr.contains(&format!("error: {error}")),
+            "{key}: {stderr}"
+        );
+    }
+    let after = db.task(1);
+    assert_eq!(after, before);
+    assert_eq!(after["updated_at"], before["updated_at"]);
+}

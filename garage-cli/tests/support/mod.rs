@@ -250,6 +250,24 @@ impl Fixture {
         }
     }
 
+    pub async fn store_properties(&self, id: i64, properties: &Value) {
+        let pool = sqlx::SqlitePool::connect(&sqlite_url(&self.path("garage.db")))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tasks SET properties = jsonb(?1) WHERE id = ?2")
+            .bind(properties.to_string())
+            .bind(id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    pub fn install(&self, name: &str, script: &str) {
+        let path = self.write(&format!("bin/{name}"), &format!("#!/bin/sh\n{script}\n"));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
     pub async fn make_ready(&self, id: i64) {
         self.storage
             .postpone_task(id, Utc::now() - TimeDelta::seconds(1))

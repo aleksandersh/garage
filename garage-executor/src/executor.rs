@@ -1,23 +1,31 @@
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{self, Stdio};
 
-use garage_common::{Effort, Model, PermissionMode, WorktreeName};
+use garage_common::{Effort, Model, PermissionMode, Sandbox, WorktreeName};
 use rustix::process::{Pid, Signal, kill_process};
+use tempfile::NamedTempFile;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 
 const PROGRAM: &str = "claude";
+const CODEX_PROGRAM: &str = "codex";
 const SHELL: &str = "/bin/sh";
 const OUTPUT_FORMAT: &str = "stream-json";
+const CODEX_API_KEY: &str = "CODEX_API_KEY";
+const CODEX_APPROVAL_POLICY: &str = "approval_policy=\"never\"";
+const CODEX_EFFORT_KEY: &str = "model_reasoning_effort";
+const STDIN_PROMPT: &str = "-";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Request {
     Claude(ClaudeRequest),
+    Codex(CodexRequest),
     Command(CommandRequest),
 }
 
@@ -25,6 +33,7 @@ impl Request {
     pub fn dir(&self) -> &Path {
         match self {
             Self::Claude(request) => &request.dir,
+            Self::Codex(request) => &request.dir,
             Self::Command(request) => &request.dir,
         }
     }
@@ -32,6 +41,7 @@ impl Request {
     fn kind(&self) -> &'static str {
         match self {
             Self::Claude(_) => "claude",
+            Self::Codex(_) => "codex",
             Self::Command(_) => "command",
         }
     }
@@ -39,6 +49,7 @@ impl Request {
     fn default_program(&self) -> &'static str {
         match self {
             Self::Claude(_) => PROGRAM,
+            Self::Codex(_) => CODEX_PROGRAM,
             Self::Command(_) => SHELL,
         }
     }
@@ -47,6 +58,12 @@ impl Request {
 impl From<ClaudeRequest> for Request {
     fn from(request: ClaudeRequest) -> Self {
         Self::Claude(request)
+    }
+}
+
+impl From<CodexRequest> for Request {
+    fn from(request: CodexRequest) -> Self {
+        Self::Codex(request)
     }
 }
 
@@ -87,7 +104,6 @@ impl ClaudeRequest {
     }
 
     fn claude_args(&self) -> Vec<&str> {
-        use garage_common::NamedEnum;
         let mut args = vec![
             "-p",
             "--model",
@@ -108,6 +124,84 @@ impl ClaudeRequest {
         }
         args
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodexRequest {
+    pub prompt: String,
+    pub model: Option<Model>,
+    pub effort: Option<Effort>,
+    pub sandbox: Sandbox,
+    pub dir: PathBuf,
+    pub output_schema: Option<String>,
+}
+
+impl CodexRequest {
+    pub fn new(prompt: String, dir: PathBuf) -> Self {
+        Self {
+            prompt,
+            model: None,
+            effort: None,
+            sandbox: Sandbox::default(),
+            dir,
+            output_schema: None,
+        }
+    }
+
+    fn codex_args(&self, schema_file: Option<&Path>) -> Vec<OsString> {
+        let mut args: Vec<OsString> = [
+            "exec",
+            "--json",
+            "--skip-git-repo-check",
+            "--sandbox",
+            self.sandbox.as_str(),
+            "-c",
+            CODEX_APPROVAL_POLICY,
+        ]
+        .into_iter()
+        .map(OsString::from)
+        .collect();
+        if let Some(model) = &self.model {
+            args.extend(["--model", model.as_str()].map(OsString::from));
+        }
+        if let Some(effort) = &self.effort {
+            args.push("-c".into());
+            args.push(format!("{CODEX_EFFORT_KEY}={}", toml_string(effort.as_str())).into());
+        }
+        if let Some(path) = schema_file {
+            args.push("--output-schema".into());
+            args.push(path.as_os_str().to_owned());
+        }
+        args.push(STDIN_PROMPT.into());
+        args
+    }
+}
+
+fn toml_string(text: &str) -> String {
+    let mut quoted = String::with_capacity(text.len() + 2);
+    quoted.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => quoted.push_str("\\\""),
+            '\\' => quoted.push_str("\\\\"),
+            ch if ch.is_control() => {
+                let _ = write!(quoted, "\\u{:04X}", u32::from(ch));
+            }
+            ch => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
+fn schema_file(schema: &str) -> io::Result<NamedTempFile> {
+    let mut file = tempfile::Builder::new()
+        .prefix("garage-codex-schema-")
+        .suffix(".json")
+        .tempfile()?;
+    file.write_all(schema.as_bytes())?;
+    file.flush()?;
+    Ok(file)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -152,6 +246,11 @@ pub struct Line {
 pub enum ExecutorError {
     #[error("prompt must not be empty")]
     EmptyPrompt,
+    #[error("failed to write the output schema file")]
+    SchemaFile {
+        #[source]
+        source: io::Error,
+    },
     #[error("cannot run {kind} in directory '{}'", .dir.display())]
     InvalidDir {
         kind: &'static str,
@@ -248,12 +347,29 @@ impl Executor {
     pub async fn run(mut self) -> Result<Output, ExecutorError> {
         let kind = self.request.kind();
         let mut command = Command::new(&self.program);
+        let mut _schema_file = None;
         let input = match &self.request {
             Request::Claude(request) => {
                 if request.prompt.is_empty() {
                     return Err(ExecutorError::EmptyPrompt);
                 }
                 command.args(request.claude_args());
+                Some(request.prompt.clone())
+            }
+            Request::Codex(request) => {
+                if request.prompt.is_empty() {
+                    return Err(ExecutorError::EmptyPrompt);
+                }
+                let file = request
+                    .output_schema
+                    .as_deref()
+                    .map(schema_file)
+                    .transpose()
+                    .map_err(|source| ExecutorError::SchemaFile { source })?;
+                command
+                    .args(request.codex_args(file.as_ref().map(NamedTempFile::path)))
+                    .env_remove(CODEX_API_KEY);
+                _schema_file = file;
                 Some(request.prompt.clone())
             }
             Request::Command(request) => {
@@ -434,7 +550,7 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let request = ClaudeRequest::new("hi".to_owned(), dir.path().to_owned());
         assert_eq!(request.model.as_str(), "claude-opus-5-5");
-        assert_eq!(request.effort, Effort::Xhigh);
+        assert_eq!(request.effort.as_str(), "xhigh");
         assert_eq!(request.permission_mode.as_str(), "auto");
         assert_eq!(request.dir, dir.path());
         assert_eq!(request.worktree, None);
@@ -500,7 +616,7 @@ mod tests {
         let explicit = stub
             .run(ClaudeRequest {
                 model: "claude-sonnet-5-5".parse().unwrap(),
-                effort: Effort::Low,
+                effort: "low".parse().unwrap(),
                 ..stub.request("hi")
             })
             .await
@@ -932,5 +1048,213 @@ mod tests {
         let output = cancel_repeatedly(executor, work.path(), CancelSignal::Interrupt).await;
 
         assert_eq!(output.status, ExitStatus::Signal(libc::SIGINT));
+    }
+
+    #[tokio::test]
+    async fn passes_any_effort_to_claude_unchanged() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+
+        for effort in ["Max", "turbo", " high "] {
+            let output = stub
+                .run(ClaudeRequest {
+                    effort: effort.parse().unwrap(),
+                    ..stub.request("hi")
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(
+                String::from_utf8(output.stdout).unwrap(),
+                format!(
+                    "-p\n--model\nclaude-opus-5-5\n--effort\n{effort}\n--permission-mode\nauto\n--output-format\nstream-json\n--verbose\n"
+                )
+            );
+        }
+    }
+
+    impl Stub {
+        fn codex(&self, prompt: &str) -> CodexRequest {
+            CodexRequest::new(prompt.to_owned(), self.work.path().to_owned())
+        }
+
+        async fn run_codex(&self, request: CodexRequest) -> Result<Output, ExecutorError> {
+            Executor::with_program(self.path(PROGRAM), request)
+                .run()
+                .await
+        }
+    }
+
+    const CODEX_DEFAULT_ARGS: &str = "exec\n--json\n--skip-git-repo-check\n--sandbox\nworkspace-write\n-c\napproval_policy=\"never\"\n";
+
+    #[test]
+    fn new_codex_request_has_no_model_effort_or_schema() {
+        let request = CodexRequest::new("hi".to_owned(), PathBuf::from("/work"));
+
+        assert_eq!(request.model, None);
+        assert_eq!(request.effort, None);
+        assert_eq!(request.sandbox.as_str(), "workspace-write");
+        assert_eq!(request.output_schema, None);
+        assert_eq!(Executor::new(request).program, OsString::from("codex"));
+    }
+
+    #[tokio::test]
+    async fn runs_codex_exec_without_a_model_or_effort_by_default() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+
+        let output = stub.run_codex(stub.codex("hi")).await.unwrap();
+
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{CODEX_DEFAULT_ARGS}-\n")
+        );
+    }
+
+    #[tokio::test]
+    async fn passes_model_effort_and_sandbox_to_codex_unchanged() {
+        let stub = Stub::new(r#"printf '%s\n' "$@""#);
+
+        let output = stub
+            .run_codex(CodexRequest {
+                model: Some(" M2 ".parse().unwrap()),
+                effort: Some("minimal".parse().unwrap()),
+                sandbox: "some-future-mode".parse().unwrap(),
+                ..stub.codex("hi")
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            "exec\n--json\n--skip-git-repo-check\n--sandbox\nsome-future-mode\n-c\napproval_policy=\"never\"\n--model\n M2 \n-c\nmodel_reasoning_effort=\"minimal\"\n-\n"
+        );
+    }
+
+    #[test]
+    fn codex_effort_is_quoted_as_a_toml_string() {
+        for (effort, quoted) in [
+            ("high", r#""high""#),
+            (r#"a"b\c"#, r#""a\"b\\c""#),
+            ("tab\there", r#""tab\u0009here""#),
+            ("é", r#""é""#),
+        ] {
+            assert_eq!(toml_string(effort), quoted, "{effort:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn passes_the_codex_prompt_on_stdin_and_runs_in_the_requested_dir() {
+        let stub = Stub::new(r#"cat > "$dir/prompt"; pwd -P > "$dir/cwd""#);
+
+        stub.run_codex(stub.codex("-n Implement it\nwith care"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(stub.path("prompt")).unwrap(),
+            "-n Implement it\nwith care"
+        );
+        assert_eq!(
+            fs::read_to_string(stub.path("cwd")).unwrap().trim_end(),
+            stub.work.path().canonicalize().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn writes_the_codex_output_schema_to_a_file_passed_before_the_prompt() {
+        let stub = Stub::new(
+            r#"while [ "$1" != "--output-schema" ]; do shift; done
+cat "$2" > "$dir/schema"
+printf '%s\n' "$2" > "$dir/schema_path"
+printf '%s\n' "$3""#,
+        );
+        let schema = r#"{"type":"object"}"#;
+
+        let output = stub
+            .run_codex(CodexRequest {
+                output_schema: Some(schema.to_owned()),
+                ..stub.codex("hi")
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(stub.path("schema")).unwrap(), schema);
+        assert_eq!(output.stdout, b"-\n");
+        let path = fs::read_to_string(stub.path("schema_path")).unwrap();
+        assert!(
+            !Path::new(path.trim_end()).exists(),
+            "schema file {path} was not removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_streams_lines_and_reports_its_exit_code() {
+        let stub = Stub::new(r#"echo '{"type":"turn.started"}'; echo 'boom' >&2; exit 1"#);
+        let mut executor = Executor::with_program(stub.path(PROGRAM), stub.codex("hi"));
+        let mut lines = executor.lines();
+
+        let output = executor.run().await.unwrap();
+
+        assert_eq!(output.status, ExitStatus::Code(1));
+        let mut received = Vec::new();
+        while let Ok(line) = lines.try_recv() {
+            received.push((line.stream, line.text));
+        }
+        received.sort_by_key(|(stream, _)| *stream == Stream::Stderr);
+        assert_eq!(
+            received,
+            [
+                (Stream::Stdout, r#"{"type":"turn.started"}"#.to_owned()),
+                (Stream::Stderr, "boom".to_owned()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_sends_signal_to_running_codex() {
+        let stub = Stub::new(
+            r#"trap 'exit 1' INT
+touch "$dir/ready"
+while :; do sleep 0.05; done"#,
+        );
+        let executor = Executor::with_program(stub.path(PROGRAM), stub.codex("hi"));
+        let cancel = executor.cancel_handle();
+        let mut run = pin!(executor.run());
+        let ready = stub.path("ready");
+
+        let output = loop {
+            tokio::select! {
+                output = &mut run => break output.unwrap(),
+                () = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if ready.exists() {
+                        cancel.interrupt();
+                    }
+                }
+            }
+        };
+
+        assert_eq!(output.status, ExitStatus::Code(1));
+    }
+
+    #[tokio::test]
+    async fn missing_codex_is_a_spawn_error() {
+        let work = TempDir::new().unwrap();
+        let request = CodexRequest::new("hi".to_owned(), work.path().to_owned());
+
+        let err = Executor::with_program(work.path().join("codex"), request)
+            .run()
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, ExecutorError::Spawn { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn empty_codex_prompt_is_rejected_without_starting_codex() {
+        let stub = Stub::new(r#"touch "$dir/started""#);
+
+        let err = stub.run_codex(stub.codex("")).await.unwrap_err();
+
+        assert!(matches!(err, ExecutorError::EmptyPrompt), "{err:?}");
+        assert!(!stub.path("started").exists());
     }
 }

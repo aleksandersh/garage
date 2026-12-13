@@ -3,10 +3,10 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use garage_common::{
-    GitPropertyError, NamedEnum, NewProject, NewTask, ParseTaskStatusError, Project, ProjectFilter,
-    PropertyKey, RESERVED_PROPERTY, SetPropertyError, StorageConfig, Task, TaskFilter,
-    TaskProperty, TaskStatus, TaskUpdate, check_git_property, has_reserved_property,
-    resolve_git_property, set_properties,
+    AgentPropertyError, GitPropertyError, NamedEnum, NewProject, NewTask, ParseTaskStatusError,
+    Project, ProjectFilter, PropertyKey, RESERVED_PROPERTY, SetPropertyError, StorageConfig, Task,
+    TaskFilter, TaskProperty, TaskStatus, TaskUpdate, check_agent_properties, check_git_property,
+    has_reserved_property, resolve_git_property, set_properties,
 };
 use serde_json::Value;
 use sqlx::error::ErrorKind;
@@ -92,6 +92,8 @@ pub enum StorageError {
     ReservedProperty,
     #[error(transparent)]
     GitProperty(#[from] GitPropertyError),
+    #[error(transparent)]
+    AgentProperty(#[from] AgentPropertyError),
     #[error("stored passed steps of task {0} are not a JSON array of strings")]
     InvalidPassedSteps(i64),
     #[error("stored properties of task {id} are not valid JSON")]
@@ -404,6 +406,7 @@ fn with_property(
         SetPropertyError::PropertiesNotObject => StorageError::PropertiesNotObject(id),
         SetPropertyError::PropertyNotObject(key) => StorageError::PropertyNotObject { id, key },
         SetPropertyError::Git(err) => StorageError::GitProperty(err),
+        SetPropertyError::Agent(err) => StorageError::AgentProperty(err),
     })
 }
 
@@ -415,6 +418,7 @@ fn check_properties(properties: Option<&Value>) -> Result<(), StorageError> {
         return Err(StorageError::ReservedProperty);
     }
     check_git_property(properties)?;
+    check_agent_properties(properties)?;
     Ok(())
 }
 

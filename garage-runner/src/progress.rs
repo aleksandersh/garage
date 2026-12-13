@@ -1,7 +1,34 @@
+use std::collections::HashSet;
+
 use garage_executor::{Line, Stream};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 const MAX_TOOL_INPUT: usize = 200;
+const CODEX_HIDDEN_ITEMS: [&str; 2] = ["reasoning", "todo_list"];
+const CODEX_TOOL_DETAILS: [&str; 7] = [
+    "id",
+    "type",
+    "status",
+    "aggregated_output",
+    "exit_code",
+    "result",
+    "error",
+];
+
+#[derive(Debug)]
+pub enum Progress {
+    Claude(ClaudeProgress),
+    Codex(CodexProgress),
+}
+
+impl Progress {
+    pub fn read(&mut self, line: &Line) -> Vec<String> {
+        match self {
+            Self::Claude(progress) => progress.read(line),
+            Self::Codex(progress) => progress.read(line),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 pub struct ClaudeProgress {
@@ -32,6 +59,121 @@ impl ClaudeProgress {
 
     pub fn structured_output(self) -> Option<Value> {
         self.structured_output.filter(|value| !value.is_null())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct CodexProgress {
+    final_message: Option<String>,
+    turn_error: Option<String>,
+    started_tools: HashSet<String>,
+}
+
+impl CodexProgress {
+    pub fn read(&mut self, line: &Line) -> Vec<String> {
+        if line.stream == Stream::Stderr {
+            return non_blank(&line.text)
+                .map(|text| format!("codex stderr: {text}"))
+                .collect();
+        }
+        let Ok(Value::Object(event)) = serde_json::from_str::<Value>(&line.text) else {
+            return non_blank(&line.text)
+                .map(|text| format!("codex: {text}"))
+                .collect();
+        };
+        let item = event.get("item").and_then(Value::as_object);
+        match (event.get("type").and_then(Value::as_str), item) {
+            (Some("item.started"), Some(item)) => self.started(item),
+            (Some("item.completed"), Some(item)) => self.completed(item),
+            (Some("turn.failed"), _) => {
+                let error = event.get("error").map_or_else(String::new, error_message);
+                self.turn_error = Some(error.clone());
+                error_lines(&error)
+            }
+            (Some("error"), _) => error_lines(&error_message(&Value::Object(event))),
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn turn_error(&self) -> Option<&str> {
+        self.turn_error.as_deref()
+    }
+
+    pub fn final_message(self) -> Option<String> {
+        self.final_message
+    }
+
+    fn started(&mut self, item: &Map<String, Value>) -> Vec<String> {
+        match item_type(item) {
+            "agent_message" | "error" => Vec::new(),
+            kind if CODEX_HIDDEN_ITEMS.contains(&kind) => Vec::new(),
+            _ => {
+                if let Some(id) = item.get("id").and_then(Value::as_str) {
+                    self.started_tools.insert(id.to_owned());
+                }
+                vec![tool_line(item)]
+            }
+        }
+    }
+
+    fn completed(&mut self, item: &Map<String, Value>) -> Vec<String> {
+        match item_type(item) {
+            "agent_message" => {
+                let text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                self.final_message = Some(text.to_owned());
+                non_blank(text)
+                    .map(|text| format!("codex: {text}"))
+                    .collect()
+            }
+            "error" => error_lines(&error_message(&Value::Object(item.clone()))),
+            kind if CODEX_HIDDEN_ITEMS.contains(&kind) => Vec::new(),
+            _ => {
+                let started = item
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| self.started_tools.contains(id));
+                if started {
+                    Vec::new()
+                } else {
+                    vec![tool_line(item)]
+                }
+            }
+        }
+    }
+}
+
+fn item_type(item: &Map<String, Value>) -> &str {
+    item.get("type").and_then(Value::as_str).unwrap_or("?")
+}
+
+fn tool_line(item: &Map<String, Value>) -> String {
+    let input: Map<String, Value> = item
+        .iter()
+        .filter(|(key, _)| !CODEX_TOOL_DETAILS.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    format!(
+        "codex tool: {} {}",
+        item_type(item),
+        shorten(&Value::Object(input).to_string())
+    )
+}
+
+fn error_message(error: &Value) -> String {
+    match error.get("message") {
+        Some(Value::String(message)) => message.clone(),
+        _ => error.to_string(),
+    }
+}
+
+fn error_lines(message: &str) -> Vec<String> {
+    let lines: Vec<String> = non_blank(message)
+        .map(|text| format!("codex error: {text}"))
+        .collect();
+    if lines.is_empty() {
+        vec!["codex error".to_owned()]
+    } else {
+        lines
     }
 }
 
@@ -198,5 +340,149 @@ mod tests {
             }),
             ["claude stderr: warning"]
         );
+    }
+
+    fn codex(progress: &mut CodexProgress, event: &Value) -> Vec<String> {
+        progress.read(&stdout(&event.to_string()))
+    }
+
+    #[test]
+    fn codex_messages_are_logged_line_by_line_and_the_last_one_is_kept() {
+        let mut progress = CodexProgress::default();
+
+        let first = codex(
+            &mut progress,
+            &json!({"type": "item.completed", "item": {"id": "item_0", "type": "agent_message", "text": "Reading.\n\nDone soon."}}),
+        );
+        let last = codex(
+            &mut progress,
+            &json!({"type": "item.completed", "item": {"id": "item_3", "type": "agent_message", "text": "{\"result\":\"success\"}"}}),
+        );
+
+        assert_eq!(first, ["codex: Reading.", "codex: Done soon."]);
+        assert_eq!(last, [r#"codex: {"result":"success"}"#]);
+        assert_eq!(progress.turn_error(), None);
+        assert_eq!(
+            progress.final_message().as_deref(),
+            Some(r#"{"result":"success"}"#)
+        );
+    }
+
+    #[test]
+    fn codex_tool_calls_are_logged_once_when_they_start() {
+        let mut progress = CodexProgress::default();
+        let command = json!({"id": "item_1", "type": "command_execution", "command": "bash -lc ls", "aggregated_output": "", "exit_code": null, "status": "in_progress"});
+
+        let started = codex(
+            &mut progress,
+            &json!({"type": "item.started", "item": command}),
+        );
+        let completed = codex(
+            &mut progress,
+            &json!({"type": "item.completed", "item": {"id": "item_1", "type": "command_execution", "command": "bash -lc ls", "aggregated_output": "a\nb", "exit_code": 0, "status": "completed"}}),
+        );
+        let file_change = codex(
+            &mut progress,
+            &json!({"type": "item.completed", "item": {"id": "item_2", "type": "file_change", "changes": [{"path": "a.rs", "kind": "update"}], "status": "completed"}}),
+        );
+
+        assert_eq!(
+            started,
+            [r#"codex tool: command_execution {"command":"bash -lc ls"}"#]
+        );
+        assert_eq!(completed, Vec::<String>::new());
+        assert_eq!(
+            file_change,
+            [r#"codex tool: file_change {"changes":[{"kind":"update","path":"a.rs"}]}"#]
+        );
+    }
+
+    #[test]
+    fn codex_tool_input_is_shortened() {
+        let mut progress = CodexProgress::default();
+        let command = "x".repeat(500);
+
+        let lines = codex(
+            &mut progress,
+            &json!({"type": "item.started", "item": {"id": "i", "type": "command_execution", "command": command}}),
+        );
+
+        let expected = format!("{{\"command\":\"{}", "x".repeat(MAX_TOOL_INPUT - 12));
+        assert_eq!(
+            lines,
+            [format!("codex tool: command_execution {expected}...")]
+        );
+    }
+
+    #[test]
+    fn codex_errors_and_failed_turns_are_logged() {
+        let mut progress = CodexProgress::default();
+
+        let error = codex(
+            &mut progress,
+            &json!({"type": "error", "message": "stream disconnected"}),
+        );
+        let item = codex(
+            &mut progress,
+            &json!({"type": "item.completed", "item": {"id": "e", "type": "error", "message": "command failed"}}),
+        );
+        let failed = codex(
+            &mut progress,
+            &json!({"type": "turn.failed", "error": {"message": "model 'm9' is not supported"}}),
+        );
+
+        assert_eq!(error, ["codex error: stream disconnected"]);
+        assert_eq!(item, ["codex error: command failed"]);
+        assert_eq!(failed, ["codex error: model 'm9' is not supported"]);
+        assert_eq!(progress.turn_error(), Some("model 'm9' is not supported"));
+    }
+
+    #[test]
+    fn other_codex_events_log_nothing() {
+        let mut progress = CodexProgress::default();
+
+        for event in [
+            json!({"type": "thread.started", "thread_id": "t"}),
+            json!({"type": "turn.started"}),
+            json!({"type": "turn.completed", "usage": {"input_tokens": 1}}),
+            json!({"type": "item.completed", "item": {"id": "r", "type": "reasoning", "text": "hidden"}}),
+            json!({"type": "item.started", "item": {"id": "t", "type": "todo_list", "items": []}}),
+            json!({"type": "item.updated", "item": {"id": "t", "type": "todo_list", "items": []}}),
+        ] {
+            assert_eq!(
+                codex(&mut progress, &event),
+                Vec::<String>::new(),
+                "{event}"
+            );
+        }
+        assert_eq!(progress.turn_error(), None);
+        assert_eq!(progress.final_message(), None);
+    }
+
+    #[test]
+    fn plain_codex_lines_and_stderr_are_logged_as_they_are() {
+        let mut progress = CodexProgress::default();
+
+        assert_eq!(progress.read(&stdout("hello")), ["codex: hello"]);
+        assert_eq!(progress.read(&stdout(" ")), Vec::<String>::new());
+        assert_eq!(
+            progress.read(&Line {
+                stream: Stream::Stderr,
+                text: "Error: unknown model 'm9'\n\n  try again".to_owned(),
+            }),
+            [
+                "codex stderr: Error: unknown model 'm9'",
+                "codex stderr:   try again"
+            ]
+        );
+    }
+
+    #[test]
+    fn progress_reads_with_the_executor_of_the_step() {
+        let mut claude = Progress::Claude(ClaudeProgress::default());
+        let mut codex = Progress::Codex(CodexProgress::default());
+
+        assert_eq!(claude.read(&stdout("hi")), ["claude: hi"]);
+        assert_eq!(codex.read(&stdout("hi")), ["codex: hi"]);
     }
 }

@@ -47,6 +47,7 @@ pub fn place(
             Some(name) => claude.worktree = Some(name),
             None => claude.dir = existing_directory(path)?,
         },
+        Request::Codex(codex) => codex.dir = existing_directory(path)?,
         Request::Command(command) => command.dir = existing_directory(path)?,
     }
     Ok(())
@@ -65,13 +66,17 @@ fn existing_directory(path: String) -> Result<PathBuf, TargetDirectoryError> {
 
 #[cfg(test)]
 mod tests {
-    use garage_executor::{ClaudeRequest, CommandRequest};
+    use garage_executor::{ClaudeRequest, CodexRequest, CommandRequest};
     use serde_json::json;
 
     use super::*;
 
     fn claude(dir: &Path) -> Request {
         Request::Claude(ClaudeRequest::new("Hi".to_owned(), dir.to_owned()))
+    }
+
+    fn codex(dir: &Path) -> Request {
+        Request::Codex(CodexRequest::new("Hi".to_owned(), dir.to_owned()))
     }
 
     fn command(dir: &Path) -> Request {
@@ -84,7 +89,7 @@ mod tests {
     fn worktree(request: &Request) -> Option<String> {
         match request {
             Request::Claude(claude) => claude.worktree.as_ref().map(ToString::to_string),
-            Request::Command(_) => None,
+            Request::Codex(_) | Request::Command(_) => None,
         }
     }
 
@@ -117,7 +122,7 @@ mod tests {
     #[test]
     fn without_a_target_the_request_stays_in_the_project_directory() {
         let project = Path::new("/p");
-        for request in [claude(project), command(project)] {
+        for request in [claude(project), codex(project), command(project)] {
             assert_eq!(placed(request.clone(), None, project).unwrap(), request);
         }
     }
@@ -145,20 +150,25 @@ mod tests {
     }
 
     #[test]
-    fn command_needs_the_claude_worktree_directory_to_exist() {
+    fn command_and_codex_need_the_claude_worktree_directory_to_exist() {
         let project = tempfile::tempdir().unwrap();
         let root = project.path();
         let path = format!("{}/.claude/worktrees/feat-x", root.display());
 
-        let err = placed(command(root), Some(&json!(path)), root).unwrap_err();
-        assert_eq!(
-            err.to_string(),
-            format!("git.target_worktree '{path}' does not exist")
-        );
+        for request in [codex(root), command(root)] {
+            let err = placed(request, Some(&json!(path)), root).unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!("git.target_worktree '{path}' does not exist")
+            );
+        }
 
         fs::create_dir_all(&path).unwrap();
-        let request = placed(command(root), Some(&json!(path)), root).unwrap();
-        assert_eq!(request.dir(), Path::new(&path));
+        for request in [codex(root), command(root)] {
+            let request = placed(request, Some(&json!(path)), root).unwrap();
+            assert_eq!(request.dir(), Path::new(&path));
+            assert_eq!(worktree(&request), None);
+        }
     }
 
     #[test]
@@ -174,7 +184,7 @@ mod tests {
             invalid_name.clone(),
             worktrees.clone(),
         ] {
-            for request in [claude(root), command(root)] {
+            for request in [claude(root), codex(root), command(root)] {
                 let request = placed(request, Some(&json!(path)), root).unwrap();
 
                 assert_eq!(request.dir(), Path::new(&path));
@@ -193,7 +203,7 @@ mod tests {
             format!("{}/missing", root.display()),
             other_project,
         ] {
-            for request in [claude(root), command(root)] {
+            for request in [claude(root), codex(root), command(root)] {
                 let err = placed(request, Some(&json!(path)), root).unwrap_err();
 
                 assert_eq!(
@@ -212,7 +222,7 @@ mod tests {
         fs::write(&file, "x").unwrap();
         let path = file.display().to_string();
 
-        for request in [claude(root), command(root)] {
+        for request in [claude(root), codex(root), command(root)] {
             let err = placed(request, Some(&json!(path)), root).unwrap_err();
             assert_eq!(
                 err.to_string(),
@@ -260,7 +270,7 @@ mod tests {
             (json!(null), "null"),
             (json!(["a"]), r#"["a"]"#),
         ] {
-            for request in [claude(project), command(project)] {
+            for request in [claude(project), codex(project), command(project)] {
                 let err = placed(request, Some(&value), project).unwrap_err();
 
                 assert_eq!(

@@ -112,10 +112,10 @@ async fn invalid_permission_modes_exit_with_1_naming_the_step() {
         (
             "together.toml",
             format!(
-                "{}[[steps]]\nname = \"check\"\nclaude.prompt = \"Check\"\nclaude.effort = \"extreme\"\ndependencies = [\"nowhere\"]\n",
+                "{}[[steps]]\nname = \"check\"\nclaude.prompt = \"Check\"\nclaude.effort = true\ndependencies = [\"nowhere\"]\n",
                 step("code", "Code", Some(" ")),
             ),
-            "error: workflow file 'together.toml' is invalid:\n  step #1 'code': permission_mode must contain a non-whitespace character\n  step #2 'check': invalid effort 'extreme': expected one of low, medium, high, xhigh, max\n  step #2 'check': dependency 'nowhere' does not match any step name\n",
+            "error: workflow file 'together.toml' is invalid:\n  step #1 'code': permission_mode must contain a non-whitespace character\n  step #2 'check': effort must be a string, got boolean\n  step #2 'check': dependency 'nowhere' does not match any step name\n",
         ),
     ];
 

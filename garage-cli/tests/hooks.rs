@@ -436,7 +436,10 @@ async fn hook_failures_cancel_the_task_without_running_the_step() {
     let exits = f.task(Some("s1"), None).await;
     let renders = f.task(Some("s2"), None).await;
     let asks = f
-        .task(Some("s3"), Some(json!({"asks": {"model": " "}})))
+        .task(
+            Some("s3"),
+            Some(json!({"asks": {"claude": {"model": " "}}})),
+        )
         .await;
     let server = spawn(&f);
 
@@ -462,7 +465,7 @@ async fn hook_failures_cancel_the_task_without_running_the_step() {
     );
     assert_has(
         &stderr,
-        "task 3: hook 'asks' of step 's3' finished: invalid override 'asks.model': ",
+        "task 3: hook 'asks' of step 's3' finished: invalid 'asks.claude.model': ",
     );
     assert_has(
         &stderr,

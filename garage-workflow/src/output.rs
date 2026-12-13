@@ -3,8 +3,8 @@ use std::str::FromStr;
 
 use garage_common::named_enum::{self, NamedEnum, ParseNamedEnumError};
 use garage_common::{
-    GIT_PROPERTY, ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY, TARGET_WORKTREE_KEY,
-    is_target_worktree_key,
+    AgentPropertyError, GIT_PROPERTY, ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY,
+    TARGET_WORKTREE_KEY, check_agent_name, is_target_worktree_key,
 };
 
 const NAME_KEY: &str = "name";
@@ -102,6 +102,13 @@ pub enum OutputPropertyProblem {
     GitName(String),
     #[error("'{TARGET_WORKTREE_KEY}' must have type 'string', got '{0}'")]
     TargetWorktreeType(OutputType),
+    #[error("{0}")]
+    AgentName(AgentPropertyError),
+    #[error("'{name}' must have type 'string', got '{output_type}'")]
+    AgentSettingType {
+        name: String,
+        output_type: OutputType,
+    },
     #[error("type must be a string, got {0}")]
     TypeNotString(&'static str),
     #[error("{0}")]
@@ -151,10 +158,19 @@ pub fn parse(entries: &[toml::Value]) -> (Vec<OutputProperty>, Problems) {
 
 fn parse_entry(entry: &toml::Value) -> Result<OutputProperty, Vec<OutputPropertyProblem>> {
     let property = parse_declaration(entry)?;
-    if is_target_worktree_key(&property.key) && property.output_type != OutputType::String {
+    if property.output_type == OutputType::String {
+        return Ok(property);
+    }
+    if is_target_worktree_key(&property.key) {
         return Err(vec![OutputPropertyProblem::TargetWorktreeType(
             property.output_type,
         )]);
+    }
+    if check_agent_name(&property.key) == Ok(true) {
+        return Err(vec![OutputPropertyProblem::AgentSettingType {
+            name: property.key.to_string(),
+            output_type: property.output_type,
+        }]);
     }
     Ok(property)
 }
@@ -215,6 +231,7 @@ fn parse_name(name: &str) -> Result<PropertyKey, OutputPropertyProblem> {
     if key.top_level() == GIT_PROPERTY && !is_target_worktree_key(&key) {
         return Err(OutputPropertyProblem::GitName(name.to_owned()));
     }
+    check_agent_name(&key).map_err(OutputPropertyProblem::AgentName)?;
     Ok(key)
 }
 

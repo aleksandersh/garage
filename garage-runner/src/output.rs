@@ -32,6 +32,10 @@ pub enum OutputError {
     NotJson(String),
     #[error("no structured output in the final result event")]
     NoStructuredOutput,
+    #[error("no final message")]
+    NoFinalMessage,
+    #[error("final message is not one JSON object: {0}")]
+    MessageNotJson(String),
     #[error("output must be a JSON object, got {0}")]
     NotObject(&'static str),
     #[error("'result' is required")]
@@ -142,6 +146,24 @@ pub fn schema(declared: &[OutputProperty]) -> Value {
         "required": [RESULT_KEY, SUMMARY_KEY],
         "additionalProperties": false,
     })
+}
+
+pub fn strict_schema(declared: &[OutputProperty]) -> Value {
+    let mut schema = schema(declared);
+    schema["required"] = json!([RESULT_KEY, SUMMARY_KEY, PROPERTIES_KEY]);
+    schema["properties"][PROPERTIES_KEY]["description"] =
+        json!("Properties the step returns, ignored for a failed result");
+    schema
+}
+
+pub fn from_message(
+    message: Option<&str>,
+    declared: &[OutputProperty],
+) -> Result<StepOutput, OutputError> {
+    let message = message.ok_or(OutputError::NoFinalMessage)?;
+    let value: Value = serde_json::from_str(message)
+        .map_err(|err| OutputError::MessageNotJson(err.to_string()))?;
+    from_value(value, declared, Summary::Required)
 }
 
 pub fn from_stdout(stdout: &[u8], declared: &[OutputProperty]) -> Result<StepOutput, OutputError> {
@@ -652,5 +674,101 @@ mod tests {
         for (error, message) in messages {
             assert_eq!(error.to_string(), message);
         }
+    }
+
+    fn every_object_requires_all_its_keys(schema: &Value, path: &str) {
+        let Some(properties) = schema.get("properties").and_then(Value::as_object) else {
+            return;
+        };
+        let mut required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{path} has no required list"))
+            .iter()
+            .map(|key| key.as_str().unwrap())
+            .collect();
+        let mut keys: Vec<&str> = properties.keys().map(String::as_str).collect();
+        required.sort_unstable();
+        keys.sort_unstable();
+        assert_eq!(required, keys, "{path}");
+        assert_eq!(schema["additionalProperties"], json!(false), "{path}");
+        for (key, child) in properties {
+            every_object_requires_all_its_keys(child, &format!("{path}.{key}"));
+        }
+    }
+
+    #[test]
+    fn strict_schema_requires_every_key_of_every_object() {
+        for declared in [declared(r#"["commit_sha"]"#), review()] {
+            let schema = strict_schema(&declared);
+
+            every_object_requires_all_its_keys(&schema, "$");
+            assert_eq!(
+                schema["required"],
+                json!(["result", "summary", "properties"])
+            );
+        }
+        let schema = strict_schema(&declared(r#"["commit_sha"]"#));
+        assert_eq!(
+            schema["properties"]["properties"]["properties"],
+            json!({"commit_sha": {"type": "string"}})
+        );
+        assert_eq!(
+            schema["properties"]["result"],
+            self::schema(&declared(r#"["commit_sha"]"#))["properties"]["result"]
+        );
+    }
+
+    #[test]
+    fn final_message_holds_the_output_object() {
+        let declared = declared(r#"["commit_sha"]"#);
+
+        assert_eq!(
+            from_message(
+                Some(
+                    r#"{"result": "success", "summary": "Done", "properties": {"commit_sha": "abc"}}"#
+                ),
+                &declared
+            ),
+            Ok(StepOutput {
+                result: StepResult::Success(vec![(key("commit_sha"), json!("abc"))]),
+                summary: Some("Done".to_owned()),
+            })
+        );
+        assert_eq!(
+            from_message(
+                Some(r#"{"result": "failed", "summary": "No", "properties": {"commit_sha": "x"}}"#),
+                &declared
+            ),
+            Ok(StepOutput {
+                result: StepResult::Failed,
+                summary: Some("No".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn missing_or_invalid_final_messages_are_invalid_output() {
+        let declared = declared(r#"["commit_sha"]"#);
+
+        assert_eq!(
+            from_message(None, &declared),
+            Err(OutputError::NoFinalMessage)
+        );
+        assert!(matches!(
+            from_message(Some("Done, committed abc."), &declared),
+            Err(OutputError::MessageNotJson(_))
+        ));
+        assert_eq!(
+            from_message(
+                Some(r#"{"result": "success", "properties": {"commit_sha": "abc"}}"#),
+                &declared
+            ),
+            Err(OutputError::MissingSummary)
+        );
+        assert_eq!(
+            from_message(Some("[1]"), &declared),
+            Err(OutputError::NotObject("an array"))
+        );
+        assert_eq!(OutputError::NoFinalMessage.to_string(), "no final message");
     }
 }

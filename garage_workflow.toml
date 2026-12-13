@@ -1,6 +1,6 @@
 [properties]
-model = "claude-opus-5-5"
-effort = "high"
+claude.model = "claude-opus-5-5"
+claude.effort = "high"
 
 [[steps]]
 name = "prd"

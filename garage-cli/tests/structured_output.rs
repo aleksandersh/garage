@@ -870,6 +870,12 @@ async fn repository_workflow_stores_prd_path_from_the_output_object() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../garage_workflow.toml");
     let source = fs::read_to_string(&path).unwrap();
     assert!(!source.contains("set-property"), "{source}");
+    assert!(
+        source.starts_with(
+            "[properties]\nclaude.model = \"claude-opus-5-5\"\nclaude.effort = \"high\"\n"
+        ),
+        "{source}"
+    );
 
     let f = fixture().await;
     f.workflow(&source);
@@ -896,6 +902,10 @@ async fn repository_workflow_stores_prd_path_from_the_output_object() {
     );
     let runs = f.runs();
     assert_eq!(runs.len(), 1, "{runs:?}");
+    assert!(
+        runs[0].starts_with("-p --model claude-opus-5-5 --effort high "),
+        "{runs:?}"
+    );
     assert_eq!(
         schema_arg(&runs[0])["properties"]["properties"]["required"],
         json!(["prd_path"])

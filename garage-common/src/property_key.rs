@@ -3,11 +3,10 @@ use std::str::FromStr;
 
 use serde_json::{Map, Value};
 
+use crate::agent_property::{self, AgentPropertyError};
 use crate::git_property::{self, GitPropertyError};
 
 pub const RESERVED_PROPERTY: &str = "garage";
-pub const MODEL_PROPERTY: &str = "model";
-pub const EFFORT_PROPERTY: &str = "effort";
 const PART_SEPARATOR: &str = ".";
 
 pub fn has_reserved_property(properties: &Value) -> bool {
@@ -83,6 +82,8 @@ pub enum SetPropertyError {
     PropertyNotObject(String),
     #[error(transparent)]
     Git(#[from] GitPropertyError),
+    #[error(transparent)]
+    Agent(#[from] AgentPropertyError),
 }
 
 pub fn set_properties<'a>(
@@ -97,6 +98,7 @@ pub fn set_properties<'a>(
     };
     for (key, value) in entries {
         git_property::check_git_key(key, &value)?;
+        agent_property::check_agent_key(key, &value)?;
         let value = match value {
             Value::String(path) if git_property::is_target_worktree_key(key) => {
                 Value::String(git_property::resolve_path(project_directory, &path))
@@ -327,6 +329,33 @@ mod tests {
                 matches!(
                     set(Some(json!({"a": 1})), &[(text, value.clone())]),
                     Err(SetPropertyError::Git(_))
+                ),
+                "{text} = {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn set_properties_writes_executor_settings_and_rejects_invalid_ones() {
+        assert_eq!(
+            set(
+                Some(json!({"claude": {"effort": "high"}, "a": 1})),
+                &[("claude.model", json!("claude-opus-5-5"))],
+            ),
+            Ok(json!({"claude": {"effort": "high", "model": "claude-opus-5-5"}, "a": 1}))
+        );
+        for (text, value) in [
+            ("claude", json!("x")),
+            ("claude.sandbox", json!("x")),
+            ("codex.model.x", json!("y")),
+            ("codex.effort", json!(" ")),
+            ("model", json!("x")),
+            ("effort", json!("high")),
+        ] {
+            assert!(
+                matches!(
+                    set(Some(json!({"a": 1})), &[(text, value.clone())]),
+                    Err(SetPropertyError::Agent(_))
                 ),
                 "{text} = {value}"
             );

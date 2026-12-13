@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use garage_common::{
-    EFFORT_PROPERTY, Effort, GIT_PROPERTY, MODEL_PROPERTY, Model, ParseEffortError,
-    ParseModelError, RESERVED_PROPERTY, TARGET_WORKTREE_PROPERTY, target_worktree,
+    Agent, AgentPropertyError, AgentSettings, EFFORT_PROPERTY, GIT_PROPERTY, MODEL_PROPERTY,
+    RESERVED_PROPERTY, TARGET_WORKTREE_PROPERTY, agent_settings, target_worktree,
 };
 use serde_json::{Map, Number, Value};
 
@@ -10,19 +10,17 @@ use crate::workflow::Violation;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DefaultProperties {
-    pub model: Option<Model>,
-    pub effort: Option<Effort>,
+    pub claude: AgentSettings,
+    pub codex: AgentSettings,
     pub variables: Map<String, Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum PropertyProblem {
-    #[error("{0}")]
-    Model(ParseModelError),
-    #[error("expected a string, got {0}")]
-    NotString(String),
-    #[error("{0}")]
-    Effort(ParseEffortError),
+    #[error("no longer supported, use '{0}'")]
+    Unsupported(String),
+    #[error("'{0}' may hold only '{MODEL_PROPERTY}' and '{EFFORT_PROPERTY}'")]
+    UnknownAgentKey(Agent),
     #[error("the '{RESERVED_PROPERTY}' key is reserved for Garage")]
     Reserved,
     #[error("key is the name of step #{0}; set the settings of a step in the step itself")]
@@ -72,25 +70,28 @@ impl DefaultProperties {
         if key == RESERVED_PROPERTY {
             return Err(top_level(PropertyProblem::Reserved));
         }
+        if [MODEL_PROPERTY, EFFORT_PROPERTY].contains(&key) {
+            return Err(top_level(PropertyProblem::Unsupported(format!(
+                "{}.{key}",
+                Agent::Claude
+            ))));
+        }
+        let value = to_json(value)?;
+        if let Some(agent) = Agent::from_name(key) {
+            let settings = parse_agent(agent, &value)?;
+            match agent {
+                Agent::Claude => self.claude = settings,
+                Agent::Codex => self.codex = settings,
+            }
+            return Ok(());
+        }
         if let Some(&index) = first_step_by_name.get(key) {
             return Err(top_level(PropertyProblem::StepName(index + 1)));
         }
-        let value = to_json(value)?;
-        match key {
-            MODEL_PROPERTY => self.model = Some(parse_model(value).map_err(top_level)?),
-            EFFORT_PROPERTY => {
-                self.effort = Some(
-                    Effort::from_property(value)
-                        .map_err(|error| top_level(PropertyProblem::Effort(error)))?,
-                );
-            }
-            _ => {
-                if key == GIT_PROPERTY {
-                    check_git(&value)?;
-                }
-                self.variables.insert(key.to_owned(), value);
-            }
+        if key == GIT_PROPERTY {
+            check_git(&value)?;
         }
+        self.variables.insert(key.to_owned(), value);
         Ok(())
     }
 }
@@ -128,11 +129,27 @@ fn to_json(value: toml::Value) -> Result<Value, Invalid> {
     }
 }
 
-fn parse_model(value: Value) -> Result<Model, PropertyProblem> {
-    match value {
-        Value::String(text) => text.parse().map_err(PropertyProblem::Model),
-        other => Err(PropertyProblem::NotString(other.to_string())),
-    }
+fn parse_agent(agent: Agent, value: &Value) -> Result<AgentSettings, Invalid> {
+    let path = agent.as_str();
+    agent_settings(path, agent, value).map_err(|error| match error {
+        AgentPropertyError::NotObject { value, .. } => top_level(PropertyProblem::NotTable(value)),
+        AgentPropertyError::UnknownKey { key, agent } => (
+            relative(&key, path),
+            PropertyProblem::UnknownAgentKey(agent),
+        ),
+        AgentPropertyError::NotNonBlankString { key, value } => (
+            relative(&key, path),
+            PropertyProblem::NotNonBlankString(value),
+        ),
+        AgentPropertyError::Unsupported { key, replacement } => (
+            relative(&key, path),
+            PropertyProblem::Unsupported(replacement),
+        ),
+    })
+}
+
+fn relative(key: &str, path: &str) -> String {
+    key.strip_prefix(path).unwrap_or(key).to_owned()
 }
 
 fn check_git(value: &Value) -> Result<(), Invalid> {

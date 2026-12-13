@@ -1,9 +1,9 @@
 # Garage - Agentic workflow
 
-An agentic workflow execution engine that orchestrates multi-step tasks powered by Claude Code.
-Define workflows as TOML step chains with dependencies, and Garage runs each step by launching
-Claude in non-interactive mode or a system command — polling for work, resolving dependencies, and
-tracking results in SQLite.
+An agentic workflow execution engine that orchestrates multi-step tasks powered by Claude Code and
+OpenAI Codex. Define workflows as TOML step chains with dependencies, and Garage runs each step by
+launching Claude or Codex in non-interactive mode or a system command — polling for work, resolving
+dependencies, and tracking results in SQLite.
 
 ## Rationale
 
@@ -53,8 +53,9 @@ string and keeps the others. A dot in `--key` addresses nested objects.
 ### Workflow configuration
 
 Workflows are TOML files defining steps with dependencies and an executor. Each step names its
-executor in its own block: `[steps.claude]` runs Claude Code, `[steps.cmd]` runs a system command.
-A step with neither block is a grouping step that only runs its dependencies.
+executor in its own block: `[steps.claude]` runs Claude Code, `[steps.codex]` runs OpenAI Codex,
+`[steps.cmd]` runs a system command. A step with none of them is a grouping step that only runs its
+dependencies.
 
 ```toml
 [[steps]]
@@ -70,10 +71,10 @@ permission_mode = "acceptEdits"
 name = "implement_prd"
 dependencies = ["prd"]
 
-[steps.claude]
-model = "claude-opus-5-5"
+[steps.codex]
+prompt = "Implement {{ prd_path }} and commit the change."
 effort = "medium"
-prompt = "/implement-prd {{ prd_path }}"
+sandbox = "danger-full-access"
 
 [[steps]]
 name = "verify_quality"
@@ -106,8 +107,13 @@ Each step supports `name`, `dependencies`, `queues`, at most one executor block,
 conditions and output properties:
 
 - `[steps.claude]` — `prompt` (required), `model`, `effort` and `permission_mode` (`auto` by
-  default, passed to Claude Code as `--permission-mode`). The prompt is a `minijinja` template
-  with task properties as variables.
+  default, passed to Claude Code as `--permission-mode`). The prompt is a `minijinja` template with
+  task properties as variables. `model` and `effort` accept any non-blank string, passed to the CLI
+  as written.
+- `[steps.codex]` — `prompt` (required), `model`, `effort` and `sandbox` (`workspace-write` by
+  default, passed to Codex as `--sandbox`). Garage runs `codex exec` on your ChatGPT login from
+  `codex login`, never on `CODEX_API_KEY`. `workspace-write` keeps `.git` read-only, so a step that
+  commits needs `danger-full-access`.
 - `[steps.cmd]` — `cmd` (required), a `minijinja` template rendered like a prompt. The command
   runs through `/bin/sh` in the task's working directory (the project directory unless the task
   sets a git worktree) with the server's environment and no stdin, e.g.
@@ -117,8 +123,8 @@ conditions and output properties:
 - `output_properties` — properties the step returns: a name, or a table with `name`, `type`
   (`string`, `boolean` or `number`) and `description`. The step ends with an output object
   `{"result": "success" | "failed", "summary": "...", "properties": {...}}`, and Garage saves the
-  properties in the task. A `claude` step returns it as structured output, a `cmd` step prints it
-  on stdout.
+  properties in the task. A `claude` step returns it as structured output, a `codex` step as its
+  final message, a `cmd` step prints it on stdout.
 
 #### Default properties
 
@@ -126,10 +132,17 @@ The optional `[properties]` block sets default properties for every task.
 
 ```toml
 [properties]
-model = "claude-opus-4-6"
-effort = "low"
+claude.model = "claude-opus-5-5"
+claude.effort = "high"
+codex.effort = "medium"
 git_base_branch = "origin/main"
 ```
+
+- `claude`, `codex` — default `model` and `effort` of the steps of that executor. The flat `model`
+  and `effort` keys are rejected.
+- Tasks override them with the same keys: `claude` and `codex` for every step, `<step>.claude` and
+  `<step>.codex` for one step, e.g.
+  `{"codex": {"effort": "low"}, "prd": {"claude": {"model": "claude-fable-5-1"}}}`.
 
 #### Template variables
 
@@ -156,8 +169,8 @@ prompt = "Summarize task {{ garage.task_id }} of project {{ garage.project_id }}
 #### Git worktree
 
 The `git.target_worktree` task property names the directory of the task's git worktree. Every
-`claude` and `cmd` step and hook of the task then runs in that directory instead of the project
-directory. A step can also return it as an output property.
+`claude`, `codex` and `cmd` step and hook of the task then runs in that directory instead of the
+project directory. A step can also return it as an output property.
 
 ```
 garage tasks set-property --id 1 --key git.target_worktree .claude/worktrees/feat-x
@@ -166,8 +179,8 @@ garage tasks set-property --id 1 --key git.target_worktree .claude/worktrees/fea
 #### Execution queues
 
 A step can list `queues` that its step shares with other steps. Each entry is a `minijinja` template
-rendered like the prompt. Before a `claude` or `cmd` step starts, the task locks every queue in
-memory. Grouping steps take no locks.
+rendered like the prompt. Before a `claude`, `codex` or `cmd` step starts, the task locks every
+queue in memory. Grouping steps take no locks.
 
 ```toml
 [[steps]]

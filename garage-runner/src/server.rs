@@ -10,10 +10,12 @@ use std::time::Duration;
 use anyhow::{Context, anyhow};
 use chrono::{TimeDelta, Utc};
 use garage_common::{
-    ProjectFilter, PropertyKey, RESERVED_PROPERTY, SetPropertyError, Task, TaskFilter, TaskStatus,
-    set_properties,
+    Agent, AgentPropertyError, ProjectFilter, PropertyKey, RESERVED_PROPERTY, SetPropertyError,
+    Task, TaskFilter, TaskStatus, set_properties,
 };
-use garage_executor::{ClaudeRequest, CommandRequest, Executor, ExitStatus, Line, Output, Request};
+use garage_executor::{
+    ClaudeRequest, CodexRequest, CommandRequest, Executor, ExitStatus, Line, Output, Request,
+};
 use garage_storage::{SaveStepResult, StepResultUpdate, Storage, StorageError};
 use garage_workflow::{OutputProperty, Step, StepExecutor, Workflow};
 use minijinja::value::{Serde, ValueKind};
@@ -26,8 +28,8 @@ use tracing::{error, info, warn};
 
 use crate::output::{self, OutputError, StepOutput, StepResult, Summary};
 use crate::pool::{ReloadResult, Shutdown, StopRequester, Worker};
-use crate::progress::ClaudeProgress;
-use crate::properties::TaskProperties;
+use crate::progress::{ClaudeProgress, CodexProgress, Progress};
+use crate::properties as task_properties;
 use crate::queues::{QueueLocks, Queues};
 use crate::step_run::{Condition, Next, StepRun, Unit};
 use crate::target_directory;
@@ -206,7 +208,14 @@ impl Server {
                 {
                     Ok(rendered) => self.check_start(unit, rendered, dir),
                     Err(err) => {
-                        let status = unit.rejection_status();
+                        let unsupported = err
+                            .downcast_ref::<AgentPropertyError>()
+                            .is_some_and(AgentPropertyError::is_unsupported);
+                        let status = if unsupported {
+                            TaskStatus::Cancelled
+                        } else {
+                            unit.rejection_status()
+                        };
                         Action::Invalid(unit, status, err)
                     }
                 }
@@ -429,8 +438,12 @@ impl Server {
     ) -> Outcome {
         let process = Process::of(&request);
         let mut executor = Executor::new(request);
-        let mut lines = (process == Process::Claude).then(|| executor.lines());
-        let mut progress = ClaudeProgress::default();
+        let mut progress = match process {
+            Process::Claude => Some(Progress::Claude(ClaudeProgress::default())),
+            Process::Codex => Some(Progress::Codex(CodexProgress::default())),
+            Process::Cmd => None,
+        };
+        let mut lines = progress.is_some().then(|| executor.lines());
         let cancel = executor.cancel_handle();
         let mut execution = pin!(executor.run());
         let result = loop {
@@ -460,15 +473,26 @@ impl Server {
         if shutdown.is_cancelled() {
             return Outcome::Interrupted;
         }
-        if declared.is_empty() || output.status != ExitStatus::Code(0) {
+        if output.status != ExitStatus::Code(0) {
             return Outcome::Exited(process, output.status);
         }
-        let returned = match process {
-            Process::Claude => progress
+        if let Some(Progress::Codex(codex)) = &progress
+            && let Some(error) = codex.turn_error()
+        {
+            return Outcome::TurnFailed(error.to_owned());
+        }
+        if declared.is_empty() {
+            return Outcome::Exited(process, output.status);
+        }
+        let returned = match progress {
+            Some(Progress::Claude(claude)) => claude
                 .structured_output()
                 .ok_or(OutputError::NoStructuredOutput)
                 .and_then(|value| output::from_value(value, declared, Summary::Required)),
-            Process::Cmd => output::from_stdout(&output.stdout, declared),
+            Some(Progress::Codex(codex)) => {
+                output::from_message(codex.final_message().as_deref(), declared)
+            }
+            None => output::from_stdout(&output.stdout, declared),
         };
         match returned {
             Ok(returned) => Outcome::Returned(returned),
@@ -760,7 +784,10 @@ async fn next_line(lines: &mut Option<UnboundedReceiver<Line>>) -> Option<Line> 
     }
 }
 
-fn log_progress(label: &str, unit: &Unit, progress: &mut ClaudeProgress, line: &Line) {
+fn log_progress(label: &str, unit: &Unit, progress: &mut Option<Progress>, line: &Line) {
+    let Some(progress) = progress else {
+        return;
+    };
     for message in progress.read(line) {
         info!("{label}: {unit} {message}");
     }
@@ -905,7 +932,7 @@ impl Templates {
         if step.when().is_empty() {
             return Condition::Met;
         }
-        let variables = TaskProperties::variables(task.properties.as_ref(), workflow);
+        let variables = task_properties::variables(task.properties.as_ref(), workflow);
         for expression in step.when() {
             match self.evaluate(expression, task, &variables) {
                 Ok(true) => {}
@@ -924,31 +951,53 @@ impl Templates {
         dir: PathBuf,
         workflow: &Workflow,
     ) -> anyhow::Result<Rendered> {
-        let (request, variables) = match executor {
+        let variables = task_properties::variables(task.properties.as_ref(), workflow);
+        let declared = step.output_properties();
+        let request = match executor {
             StepExecutor::Claude(claude) => {
-                let properties = TaskProperties::parse(task.properties.as_ref(), workflow)?;
+                let overrides = task_properties::overrides(
+                    task.properties.as_ref(),
+                    step.name(),
+                    Agent::Claude,
+                )?;
                 let prompt = self
-                    .render(claude.prompt(), task, &properties.variables)
+                    .render(claude.prompt(), task, &variables)
                     .context("failed to render prompt")?;
-                let declared = step.output_properties();
-                let request = ClaudeRequest {
+                Request::Claude(ClaudeRequest {
                     prompt,
-                    model: properties.model_for(step.name(), claude.model()).clone(),
-                    effort: properties.effort_for(step.name(), claude.effort()),
+                    model: overrides.model.unwrap_or_else(|| claude.model().clone()),
+                    effort: overrides.effort.unwrap_or_else(|| claude.effort().clone()),
                     permission_mode: claude.permission_mode().clone(),
                     dir,
                     worktree: None,
                     json_schema: (!declared.is_empty())
                         .then(|| output::schema(declared).to_string()),
-                };
-                (Request::Claude(request), properties.variables)
+                })
+            }
+            StepExecutor::Codex(codex) => {
+                let overrides = task_properties::overrides(
+                    task.properties.as_ref(),
+                    step.name(),
+                    Agent::Codex,
+                )?;
+                let prompt = self
+                    .render(codex.prompt(), task, &variables)
+                    .context("failed to render prompt")?;
+                Request::Codex(CodexRequest {
+                    prompt,
+                    model: overrides.model.or_else(|| codex.model().cloned()),
+                    effort: overrides.effort.or_else(|| codex.effort().cloned()),
+                    sandbox: codex.sandbox().clone(),
+                    dir,
+                    output_schema: (!declared.is_empty())
+                        .then(|| output::strict_schema(declared).to_string()),
+                })
             }
             StepExecutor::Cmd(cmd) => {
-                let variables = TaskProperties::variables(task.properties.as_ref(), workflow);
                 let command = self
                     .render(cmd.cmd(), task, &variables)
                     .context("failed to render cmd")?;
-                (Request::Command(CommandRequest { command, dir }), variables)
+                Request::Command(CommandRequest { command, dir })
             }
         };
         let mut queues = BTreeSet::new();
@@ -984,6 +1033,7 @@ fn value_repr(value: &minijinja::Value) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Process {
     Claude,
+    Codex,
     Cmd,
 }
 
@@ -991,6 +1041,7 @@ impl Process {
     fn of(request: &Request) -> Self {
         match request {
             Request::Claude(_) => Self::Claude,
+            Request::Codex(_) => Self::Codex,
             Request::Command(_) => Self::Cmd,
         }
     }
@@ -998,6 +1049,7 @@ impl Process {
     fn name(self) -> &'static str {
         match self {
             Self::Claude => "claude",
+            Self::Codex => "codex",
             Self::Cmd => "cmd",
         }
     }
@@ -1006,6 +1058,7 @@ impl Process {
 #[derive(Debug)]
 enum Outcome {
     Exited(Process, ExitStatus),
+    TurnFailed(String),
     Returned(StepOutput),
     InvalidOutput(OutputError),
     SaveFailed(SetPropertyError),
@@ -1030,6 +1083,7 @@ impl Outcome {
             }) => Verdict::Passed,
             Self::Interrupted | Self::Exited(Process::Cmd, ExitStatus::Signal(_)) => Verdict::Kept,
             Self::Exited(..)
+            | Self::TurnFailed(_)
             | Self::Returned(_)
             | Self::InvalidOutput(_)
             | Self::SaveFailed(_)
@@ -1066,6 +1120,7 @@ impl fmt::Display for Outcome {
             Self::Exited(_, ExitStatus::Code(code)) => write!(f, "exit code {code}"),
             Self::Exited(_, ExitStatus::Signal(signal)) => write!(f, "signal {signal}"),
             Self::Exited(_, ExitStatus::Unknown) => f.write_str("unknown exit status"),
+            Self::TurnFailed(error) => write!(f, "turn failed: {error}"),
             Self::Returned(_) => f.write_str("failed result"),
             Self::InvalidOutput(err) => write!(f, "invalid output: {err}"),
             Self::SaveFailed(err) => write!(f, "failed to save properties: {err}"),
@@ -1118,8 +1173,8 @@ mod tests {
         let toml = format!("{defaults}\n[[steps]]\nname = \"greeting\"\nclaude.prompt = \"Hi\"\n");
         let workflow = Workflow::from_toml_str(&toml).unwrap();
         let task = task("greeting", properties);
-        let properties = TaskProperties::parse(task.properties.as_ref(), &workflow).unwrap();
-        Templates::new().render(template, &task, &properties.variables)
+        let variables = task_properties::variables(task.properties.as_ref(), &workflow);
+        Templates::new().render(template, &task, &variables)
     }
 
     fn names(names: &[&str]) -> Vec<String> {
@@ -1250,10 +1305,12 @@ mod tests {
     #[test]
     fn override_keys_are_not_template_variables() {
         let properties = json!({
+            "claude": {"model": "t1"},
+            "codex": {"effort": "low"},
             "model": "claude-fable-5-1",
             "effort": "low",
             "name": "Alice",
-            "greeting": {"model": "claude-haiku-5-5", "effort": "max", "tone": "warm"},
+            "greeting": {"claude": {"effort": "max"}, "codex": {}, "model": "x", "effort": "max", "tone": "warm"},
         });
 
         assert_eq!(
@@ -1265,6 +1322,10 @@ mod tests {
             "warm"
         );
         for template in [
+            "{{ claude }}",
+            "{{ codex }}",
+            "{{ greeting.claude }}",
+            "{{ greeting.codex }}",
             "{{ model }}",
             "{{ effort }}",
             "{{ greeting.model }}",
@@ -1319,7 +1380,7 @@ mod tests {
         assert_eq!(err.kind(), minijinja::ErrorKind::UndefinedError);
     }
 
-    const DEFAULTS: &str = "[properties]\nmodel = \"claude-opus-4-6\"\neffort = \"low\"\ngit_base_branch = \"origin/main\"\n\n[properties.repo]\nremote = \"origin\"\nbase_branch = \"origin/main\"\n";
+    const DEFAULTS: &str = "[properties]\nclaude.model = \"claude-opus-4-6\"\ncodex.effort = \"low\"\ngit_base_branch = \"origin/main\"\n\n[properties.repo]\nremote = \"origin\"\nbase_branch = \"origin/main\"\n";
 
     #[test]
     fn renders_default_properties_missing_from_the_task() {
@@ -1363,8 +1424,8 @@ mod tests {
     }
 
     #[test]
-    fn default_model_and_effort_are_not_template_variables() {
-        for template in ["{{ model }}", "{{ effort }}"] {
+    fn default_executor_settings_are_not_template_variables() {
+        for template in ["{{ claude.model }}", "{{ codex.effort }}", "{{ claude }}"] {
             let err = render_with_defaults(template, Some(json!({})), DEFAULTS).unwrap_err();
 
             assert_eq!(
@@ -1507,7 +1568,7 @@ mod tests {
     fn rendered_command(rendered: &Rendered) -> &CommandRequest {
         match &rendered.request {
             Request::Command(command) => command,
-            Request::Claude(request) => panic!("expected a command, got {request:?}"),
+            request => panic!("expected a command, got {request:?}"),
         }
     }
 
@@ -1631,29 +1692,270 @@ mod tests {
         let Err(err) = render_step(
             toml,
             "prd",
-            &task("prd", Some(json!({"effort": "extreme"}))),
+            &task("prd", Some(json!({"prd": {"claude": {"effort": ""}}}))),
         ) else {
             panic!("expected an override failure");
         };
 
         assert_eq!(
             err.to_string(),
-            "invalid override 'effort': invalid effort 'extreme': expected one of low, medium, high, xhigh, max"
+            r#"invalid 'prd.claude.effort': expected a non-blank string, got """#
+        );
+        assert!(
+            !err.downcast_ref::<AgentPropertyError>()
+                .unwrap()
+                .is_unsupported()
         );
     }
 
     #[test]
-    fn claude_step_uses_default_model_and_task_effort_override() {
-        let toml = "[properties]\nmodel = \"m\"\n\n[[steps]]\nname = \"prd\"\n\n[steps.claude]\nprompt = \"Hi\"\n";
+    fn flat_settings_fail_the_agent_step_as_unsupported() {
+        let toml = "[[steps]]\nname = \"prd\"\nclaude.prompt = \"Hi\"\n\n[[steps]]\nname = \"implement\"\ncodex.prompt = \"Hi\"\n\n[[steps]]\nname = \"test\"\ncmd.cmd = \"true\"\n";
+        for (step, properties, message) in [
+            (
+                "prd",
+                json!({"model": "x"}),
+                "'model' is no longer supported, use 'claude.model'",
+            ),
+            (
+                "prd",
+                json!({"prd": {"model": "x"}}),
+                "'prd.model' is no longer supported, use 'prd.claude.model'",
+            ),
+            (
+                "implement",
+                json!({"effort": "low"}),
+                "'effort' is no longer supported, use 'codex.effort'",
+            ),
+        ] {
+            let Err(err) = render_step(toml, step, &task(step, Some(properties.clone()))) else {
+                panic!("expected an unsupported setting failure");
+            };
 
-        let rendered =
-            render_step(toml, "prd", &task("prd", Some(json!({"effort": "low"})))).unwrap();
+            assert_eq!(err.to_string(), message, "{properties}");
+            assert!(
+                err.downcast_ref::<AgentPropertyError>()
+                    .unwrap()
+                    .is_unsupported()
+            );
+            assert!(
+                render_step(toml, "test", &task("test", Some(properties))).is_ok(),
+                "a cmd step is not affected"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_step_uses_default_model_and_task_effort_override() {
+        let toml = "[properties]\nclaude.model = \"m\"\n\n[[steps]]\nname = \"prd\"\n\n[steps.claude]\nprompt = \"Hi\"\n";
+
+        let rendered = render_step(
+            toml,
+            "prd",
+            &task("prd", Some(json!({"claude": {"effort": "turbo"}}))),
+        )
+        .unwrap();
 
         let Request::Claude(request) = rendered.request else {
             panic!("expected a claude request");
         };
         assert_eq!(request.model.as_str(), "m");
-        assert_eq!(request.effort, garage_common::Effort::Low);
+        assert_eq!(request.effort.as_str(), "turbo");
+    }
+
+    #[test]
+    fn claude_model_resolves_from_the_step_override_down_to_the_step() {
+        let toml = "[[steps]]\nname = \"review\"\nclaude.prompt = \"Hi\"\nclaude.model = \"s1\"\nclaude.effort = \"Max\"\n";
+        for (properties, model) in [
+            (json!({}), "s1"),
+            (json!({"claude": {"model": "t1"}}), "t1"),
+            (
+                json!({"claude": {"model": "t1"}, "review": {"claude": {"model": "r1"}}}),
+                "r1",
+            ),
+            (json!({"review": {"codex": {"model": ""}}}), "s1"),
+        ] {
+            let rendered =
+                render_step(toml, "review", &task("review", Some(properties.clone()))).unwrap();
+
+            let Request::Claude(request) = rendered.request else {
+                panic!("expected a claude request");
+            };
+            assert_eq!(request.model.as_str(), model, "{properties}");
+            assert_eq!(request.effort.as_str(), "Max", "{properties}");
+        }
+    }
+
+    fn codex_request(toml: &str, step: &str, properties: Value) -> CodexRequest {
+        let rendered = render_step(toml, step, &task(step, Some(properties))).unwrap();
+        match rendered.request {
+            Request::Codex(request) => request,
+            request => panic!("expected a codex request, got {request:?}"),
+        }
+    }
+
+    fn codex_settings(request: &CodexRequest) -> (Option<&str>, Option<&str>) {
+        (
+            request.model.as_ref().map(garage_common::Model::as_str),
+            request.effort.as_ref().map(garage_common::Effort::as_str),
+        )
+    }
+
+    #[test]
+    fn codex_step_renders_its_prompt_with_task_properties_and_defaults() {
+        let toml = "[properties]\ngit_base_branch = \"origin/main\"\n\n[[steps]]\nname = \"implement\"\nqueues = [\"{{ repo }}-code\"]\ncodex.prompt = \"Implement {{ prd_path }} on {{ git_base_branch }} for task {{ garage.task_id }}\"\n";
+
+        let rendered = render_step(
+            toml,
+            "implement",
+            &task(
+                "implement",
+                Some(json!({"prd_path": "/p/prd.md", "repo": "app"})),
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(
+            rendered.request,
+            Request::Codex(CodexRequest {
+                prompt: "Implement /p/prd.md on origin/main for task 42".to_owned(),
+                model: None,
+                effort: None,
+                sandbox: garage_common::Sandbox::default(),
+                dir: PathBuf::from("/work"),
+                output_schema: None,
+            })
+        );
+        assert_eq!(
+            rendered.queues.into_iter().collect::<Vec<_>>(),
+            ["app-code"]
+        );
+    }
+
+    #[test]
+    fn codex_settings_resolve_from_overrides_step_and_defaults() {
+        let toml = "[properties]\ncodex.model = \"m1\"\ncodex.effort = \"high\"\nclaude.model = \"c1\"\n\n[[steps]]\nname = \"implement\"\ncodex.prompt = \"Hi\"\ncodex.model = \"s1\"\ncodex.sandbox = \"some-future-mode\"\n\n[[steps]]\nname = \"plain\"\ncodex.prompt = \"Hi\"\n";
+
+        let request = codex_request(toml, "implement", json!({}));
+        assert_eq!(codex_settings(&request), (Some("s1"), Some("high")));
+        assert_eq!(request.sandbox.as_str(), "some-future-mode");
+        assert_eq!(
+            codex_settings(&codex_request(
+                toml,
+                "implement",
+                json!({"implement": {"codex": {"model": "m2"}}})
+            )),
+            (Some("m2"), Some("high"))
+        );
+        assert_eq!(
+            codex_settings(&codex_request(
+                toml,
+                "plain",
+                json!({"codex": {"effort": "low"}})
+            )),
+            (Some("m1"), Some("low"))
+        );
+        assert_eq!(
+            codex_settings(&codex_request(
+                toml,
+                "plain",
+                json!({"codex": {"model": "t1"}, "plain": {"codex": {"effort": "minimal"}}})
+            )),
+            (Some("t1"), Some("minimal"))
+        );
+    }
+
+    #[test]
+    fn codex_step_without_codex_settings_passes_no_model_or_effort() {
+        let toml = "[properties]\nclaude.model = \"c1\"\nclaude.effort = \"low\"\n\n[[steps]]\nname = \"implement\"\ncodex.prompt = \"Hi\"\n";
+
+        let request = codex_request(
+            toml,
+            "implement",
+            json!({"claude": {"model": "t1", "effort": "low"}, "implement": {"claude": {"model": "x"}}}),
+        );
+
+        assert_eq!(codex_settings(&request), (None, None));
+        assert_eq!(request.sandbox.as_str(), "workspace-write");
+    }
+
+    #[test]
+    fn codex_step_with_output_properties_gets_a_strict_schema() {
+        let toml = "[[steps]]\nname = \"implement\"\noutput_properties = [\"commit_sha\"]\ncodex.prompt = \"Hi\"\n";
+
+        let request = codex_request(toml, "implement", json!({}));
+
+        let schema: Value =
+            serde_json::from_str(request.output_schema.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            schema["required"],
+            json!(["result", "summary", "properties"])
+        );
+        assert_eq!(
+            schema["properties"]["properties"]["required"],
+            json!(["commit_sha"])
+        );
+        assert_eq!(schema["additionalProperties"], json!(false));
+        assert_eq!(
+            schema["properties"]["properties"]["additionalProperties"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn codex_step_fails_on_invalid_codex_overrides_only() {
+        let toml = "[[steps]]\nname = \"implement\"\ncodex.prompt = \"Hi\"\n";
+
+        let Err(err) = render_step(
+            toml,
+            "implement",
+            &task(
+                "implement",
+                Some(json!({"implement": {"codex": {"model": " "}}})),
+            ),
+        ) else {
+            panic!("expected an override failure");
+        };
+
+        assert_eq!(
+            err.to_string(),
+            r#"invalid 'implement.codex.model': expected a non-blank string, got " ""#
+        );
+        assert_eq!(
+            codex_settings(&codex_request(
+                toml,
+                "implement",
+                json!({"claude": "x", "implement": {"claude": {"model": ""}}})
+            )),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn executor_settings_are_missing_variables_in_codex_prompts() {
+        let toml = "[properties]\ncodex.model = \"m1\"\n\n[[steps]]\nname = \"implement\"\ncodex.prompt = \"{{ codex.model }}\"\n";
+
+        let Err(err) = render_step(toml, "implement", &task("implement", Some(json!({})))) else {
+            panic!("expected a render failure");
+        };
+
+        assert_eq!(err.to_string(), "failed to render prompt");
+    }
+
+    #[test]
+    fn failed_codex_turn_fails_the_step() {
+        let outcome = Outcome::TurnFailed("model 'm9' is not supported".to_owned());
+
+        assert_eq!(outcome.verdict(), Verdict::Failed);
+        assert_eq!(
+            outcome.to_string(),
+            "turn failed: model 'm9' is not supported"
+        );
+        assert_eq!(
+            Outcome::Exited(Process::Codex, ExitStatus::Signal(libc::SIGTERM)).verdict(),
+            Verdict::Failed
+        );
+        assert_eq!(Process::Codex.name(), "codex");
     }
 
     #[test]

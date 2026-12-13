@@ -1868,3 +1868,117 @@ async fn a_target_worktree_in_a_missing_project_reports_the_project() {
 
     assert!(matches!(err, StorageError::ProjectNotFound(42)), "{err:?}");
 }
+
+#[tokio::test]
+async fn executor_settings_are_saved_on_every_write() {
+    let (f, created) = one_task(Some(json!({"a": 1}))).await;
+
+    let added = f
+        .storage
+        .create_task(NewTask {
+            properties: Some(json!({"claude": {"model": "t1"}, "codex": {}})),
+            ..new_task(1)
+        })
+        .await
+        .unwrap();
+    let updated = f
+        .storage
+        .update_task(TaskUpdate {
+            properties: Some(json!({"codex": {"effort": "minimal"}, "a": 1})),
+            ..update(created.id)
+        })
+        .await
+        .unwrap();
+    let set = f
+        .storage
+        .set_task_property(property(
+            created.id,
+            "claude.model",
+            json!("claude-opus-5-5"),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        added.properties,
+        Some(json!({"claude": {"model": "t1"}, "codex": {}}))
+    );
+    assert_eq!(
+        updated.properties,
+        Some(json!({"codex": {"effort": "minimal"}, "a": 1}))
+    );
+    assert_eq!(
+        set.properties,
+        Some(
+            json!({"codex": {"effort": "minimal"}, "a": 1, "claude": {"model": "claude-opus-5-5"}})
+        )
+    );
+}
+
+#[tokio::test]
+async fn invalid_executor_settings_and_flat_keys_are_rejected_on_every_save() {
+    let (f, created) = one_task(Some(json!({"a": 1}))).await;
+
+    for (properties, message) in [
+        (
+            json!({"model": "x"}),
+            "'model' is no longer supported, use 'claude.model'",
+        ),
+        (
+            json!({"effort": "high"}),
+            "'effort' is no longer supported, use 'claude.effort'",
+        ),
+        (
+            json!({"claude": {"sandbox": "x"}}),
+            "invalid 'claude.sandbox': 'claude' may hold only 'model' and 'effort'",
+        ),
+        (
+            json!({"codex": "m1"}),
+            r#"invalid 'codex': expected an object, got "m1""#,
+        ),
+        (
+            json!({"claude": {"model": ""}}),
+            r#"invalid 'claude.model': expected a non-blank string, got """#,
+        ),
+    ] {
+        let added = f
+            .storage
+            .create_task(NewTask {
+                properties: Some(properties.clone()),
+                ..new_task(1)
+            })
+            .await
+            .unwrap_err();
+        let updated = f
+            .storage
+            .update_task(TaskUpdate {
+                properties: Some(properties.clone()),
+                ..update(created.id)
+            })
+            .await
+            .unwrap_err();
+        for err in [added, updated] {
+            assert!(matches!(err, StorageError::AgentProperty(_)), "{err:?}");
+            assert_eq!(err.to_string(), message, "{properties}");
+        }
+    }
+    for (key, value) in [
+        ("claude", json!("x")),
+        ("claude.sandbox", json!("x")),
+        ("codex.model.x", json!("y")),
+        ("model", json!("x")),
+        ("effort", json!("high")),
+        ("codex.effort", json!(" ")),
+    ] {
+        let err = f
+            .storage
+            .set_task_property(property(created.id, key, value))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, StorageError::AgentProperty(_)),
+            "{key}: {err:?}"
+        );
+    }
+    assert_eq!(all_tasks(&f.storage).await, [created]);
+}

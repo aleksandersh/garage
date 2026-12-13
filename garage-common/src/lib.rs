@@ -1,3 +1,4 @@
+mod agent_property;
 mod effort;
 mod error;
 mod git_property;
@@ -6,10 +7,15 @@ pub mod named_enum;
 mod permission_mode;
 mod project;
 mod property_key;
+mod sandbox;
 mod storage_config;
 mod task;
 mod worktree_name;
 
+pub use agent_property::{
+    Agent, AgentPropertyError, AgentSettings, EFFORT_PROPERTY, MODEL_PROPERTY, agent_settings,
+    check_agent_key, check_agent_name, check_agent_properties, check_unsupported_settings,
+};
 pub use effort::{Effort, ParseEffortError};
 pub use error::format_error;
 pub use git_property::{
@@ -22,9 +28,10 @@ pub use named_enum::{NamedEnum, ParseNamedEnumError};
 pub use permission_mode::{ParsePermissionModeError, PermissionMode};
 pub use project::{NewProject, Project, ProjectFilter};
 pub use property_key::{
-    EFFORT_PROPERTY, MODEL_PROPERTY, ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY,
-    SetPropertyError, has_reserved_property, set_properties,
+    ParsePropertyKeyError, PropertyKey, RESERVED_PROPERTY, SetPropertyError, has_reserved_property,
+    set_properties,
 };
+pub use sandbox::{ParseSandboxError, Sandbox};
 pub use storage_config::StorageConfig;
 pub use task::{
     NewTask, ParseTaskStatusError, Task, TaskFilter, TaskProperty, TaskStatus, TaskUpdate,
