@@ -231,7 +231,7 @@ impl Storage {
             let id = row.id;
             match Task::try_from(row) {
                 Ok(task) => tasks.push(task),
-                Err(err) => tracing::warn!(task_id = id, "{err}"),
+                Err(err) => tracing::warn!(task_id = id, "task {id}: {err}"),
             }
         }
         Ok(tasks)

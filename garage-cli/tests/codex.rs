@@ -393,7 +393,7 @@ async fn failed_codex_turn_is_logged_and_cancels_the_task() {
 }
 
 #[tokio::test]
-async fn codex_progress_is_logged_naming_the_task_and_the_step() {
+async fn codex_messages_are_printed_as_blocks_without_tool_calls() {
     let f = fixture("").await;
     f.workflow(&codex_step("implement", ""));
     f.write(
@@ -415,12 +415,10 @@ async fn codex_progress_is_logged_naming_the_task_and_the_step() {
 
     assert_has(
         &log,
-        "task 1: step 'implement' started\ntask 1: step 'implement' codex tool: command_execution {\"command\":\"bash -lc ls\"}\n",
+        "task 1: step 'implement' started\ntask 1: step 'implement' codex error: patch rejected\ntask 1: step 'implement'\n\nImplemented it.\nAll tests pass.\n\n",
     );
-    assert_has(
-        &log,
-        "task 1: step 'implement' codex error: patch rejected\ntask 1: step 'implement' codex: Implemented it.\ntask 1: step 'implement' codex: All tests pass.\n",
-    );
+    assert!(!log.contains("codex tool:"), "{log}");
+    assert!(!log.contains("codex: "), "{log}");
     assert_has(
         &log,
         "task 1: step 'implement' codex stderr: warning: slow\n",
@@ -559,7 +557,7 @@ async fn codex_output_object_is_read_from_the_final_message() {
     }
     assert_has(
         &log,
-        "task 1: step 'implement' summary: Committed.\ntask 1: step 'implement' finished: success\n",
+        "task 1: step 'implement' summary\n\nCommitted.\n\ntask 1: step 'implement' finished: success\n",
     );
     assert_has(
         &log,
@@ -571,7 +569,7 @@ async fn codex_output_object_is_read_from_the_final_message() {
     );
     assert_has(
         &log,
-        "task 4: step 'implement' summary: Tests fail.\ntask 4: step 'implement' finished: failed result\ntask 4: finished, now CANCELLED: step 'implement' failed\n",
+        "task 4: step 'implement' summary\n\nTests fail.\n\ntask 4: step 'implement' finished: failed result\ntask 4: finished, now CANCELLED: step 'implement' failed\n",
     );
     for run in codex_runs(&f) {
         assert!(run.contains(" --output-schema "), "{run}");

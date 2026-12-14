@@ -1355,7 +1355,7 @@ async fn reactivated_task_reruns_failed_step() {
 }
 
 #[tokio::test]
-async fn logs_claude_output_lines_between_progress_lines() {
+async fn logs_claude_output_blocks_between_progress_lines() {
     let f = Fixture::new("echo out; sleep 0.2; echo err >&2").await;
     let task = f.task(Some("farewell"), None).await;
     let server = f.spawn_with_interval(1, &[]);
@@ -1370,7 +1370,10 @@ async fn logs_claude_output_lines_between_progress_lines() {
             "server started\n",
             "task 1: started, target step 'farewell'\n",
             "task 1: step 'farewell' started\n",
-            "task 1: step 'farewell' claude: out\n",
+            "task 1: step 'farewell'\n",
+            "\n",
+            "out\n",
+            "\n",
             "task 1: step 'farewell' claude stderr: err\n",
             "task 1: step 'farewell' finished: success\n",
             "task 1: finished, now FINISHED: target step 'farewell' passed\n",
@@ -2302,7 +2305,7 @@ async fn step_lines_never_contain_target_step_text() {
 }
 
 #[tokio::test]
-async fn claude_output_lines_name_the_step() {
+async fn claude_output_blocks_name_the_step() {
     let f = Fixture::new("echo out; echo err >&2").await;
     f.workflow(concat!(
         "[[steps]]\nname = \"greeting\"\n",
@@ -2317,7 +2320,7 @@ async fn claude_output_lines_name_the_step() {
 
     let stderr = stderr(&server.stop().await);
     assert!(
-        stderr.contains("task 1: step 'greeting' claude: out\n"),
+        stderr.contains("task 1: step 'greeting'\n\nout\n\n"),
         "{stderr}"
     );
     assert!(

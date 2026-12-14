@@ -213,7 +213,10 @@ async fn claude_success_saves_properties_and_logs_the_summary() {
     assert_has(
         &log,
         concat!(
-            "task 1: step 'resolve' summary: The pull request targets release/1.2.\n",
+            "task 1: step 'resolve' summary\n",
+            "\n",
+            "The pull request targets release/1.2.\n",
+            "\n",
             "task 1: step 'resolve' finished: success\n",
             "task 1: finished, now FINISHED: target step 'resolve' passed\n",
         ),
@@ -257,7 +260,10 @@ async fn claude_failed_result_logs_the_summary_and_cancels_the_task() {
     assert_has(
         &log,
         concat!(
-            "task 1: step 'resolve' summary: The pull request does not exist.\n",
+            "task 1: step 'resolve' summary\n",
+            "\n",
+            "The pull request does not exist.\n",
+            "\n",
             "task 1: step 'resolve' finished: failed result\n",
             "task 1: finished, now CANCELLED: step 'resolve' failed\n",
         ),
@@ -318,7 +324,7 @@ printf '{"result":"success","properties":{"git_target_branch":"%s"}}\n' "$branch
 
     assert_eq!(done.properties, Some(json!({"git_target_branch": "main"})));
     assert_eq!(done.passed_steps, ["resolve_target_branch"]);
-    assert!(!log.contains("summary:"), "{log}");
+    assert!(!log.contains("' summary"), "{log}");
 }
 
 #[tokio::test]
@@ -335,7 +341,7 @@ async fn cmd_failing_after_printing_a_valid_object_saves_nothing() {
 
     assert_eq!(done.properties, None);
     assert_has(&log, "task 1: step 'resolve' finished: exit code 1\n");
-    assert!(!log.contains("summary:"), "{log}");
+    assert!(!log.contains("' summary"), "{log}");
 }
 
 #[tokio::test]
@@ -416,7 +422,10 @@ async fn cmd_logs_on_stderr_and_object_on_stdout_are_printed_under_the_header() 
         concat!(
             "task 1: step 'resolve' cmd output\n",
             "resolving\n",
-            "task 1: step 'resolve' summary: Resolved.\n",
+            "task 1: step 'resolve' summary\n",
+            "\n",
+            "Resolved.\n",
+            "\n",
             "task 1: step 'resolve' finished: success\n",
         ),
     );
@@ -518,7 +527,7 @@ async fn failed_result_with_valid_properties_saves_nothing() {
     assert_eq!(done.properties, None);
     assert_has(
         &log,
-        "task 1: step 'resolve' summary: No branch.\ntask 1: step 'resolve' finished: failed result\n",
+        "task 1: step 'resolve' summary\n\nNo branch.\n\ntask 1: step 'resolve' finished: failed result\n",
     );
 }
 
@@ -633,7 +642,7 @@ async fn step_prompt_sees_a_property_returned_by_its_before_hook() {
     assert_eq!(done.passed_steps, ["review_spec"]);
     assert_has(
         &log,
-        "task 1: hook 'detect_spec' of step 'review_spec' summary: Found it.\ntask 1: hook 'detect_spec' of step 'review_spec' finished: success\n",
+        "task 1: hook 'detect_spec' of step 'review_spec' summary\n\nFound it.\n\ntask 1: hook 'detect_spec' of step 'review_spec' finished: success\n",
     );
 }
 
@@ -658,7 +667,10 @@ async fn hook_failed_result_cancels_the_task_without_running_the_step() {
     assert_has(
         &log,
         concat!(
-            "task 1: hook 'detect_spec' of step 's' summary: No spec.\n",
+            "task 1: hook 'detect_spec' of step 's' summary\n",
+            "\n",
+            "No spec.\n",
+            "\n",
             "task 1: hook 'detect_spec' of step 's' finished: failed result\n",
             "task 1: finished, now CANCELLED: hook 'detect_spec' of step 's' failed\n",
         ),
@@ -806,7 +818,7 @@ echo '{"result":"success","properties":{"git_target_branch":"main"}}'"#,
 fn timestamp_of(log: &str, needle: &str) -> DateTime<chrono::FixedOffset> {
     let line = log
         .lines()
-        .find(|line| line.contains(needle))
+        .find(|line| support::strip_ansi(line).ends_with(needle))
         .unwrap_or_else(|| panic!("missing {needle:?} in:\n{log}"));
     let plain = support::strip_ansi(line);
     let (stamp, _) = plain.split_once(' ').unwrap();
@@ -814,7 +826,7 @@ fn timestamp_of(log: &str, needle: &str) -> DateTime<chrono::FixedOffset> {
 }
 
 #[tokio::test]
-async fn claude_progress_of_concurrent_tasks_is_logged_as_it_arrives() {
+async fn claude_messages_of_concurrent_tasks_are_logged_as_they_arrive_without_tool_calls() {
     let f = fixture().await;
     f.workflow("[[steps]]\nname = \"one\"\nclaude.prompt = \"one\"\n\n[[steps]]\nname = \"two\"\nclaude.prompt = \"two\"\n");
     for name in ["one", "two"] {
@@ -849,15 +861,17 @@ async fn claude_progress_of_concurrent_tasks_is_logged_as_it_arrives() {
     assert_eq!(stdout(&output), "");
     let log = stderr(&output);
     let plain = strip_timestamps(&log);
+    assert!(!plain.contains("claude tool:"), "{plain}");
+    assert!(!plain.contains(".md"), "{plain}");
     for (task, name) in [(one.id, "one"), (two.id, "two")] {
-        let text = format!("task {task}: step '{name}' claude: Working on {name}.\n");
-        let tool = format!(
-            "task {task}: step '{name}' claude tool: Read {{\"file_path\":\"{name}.md\"}}\n"
+        let header = format!("task {task}: step '{name}'");
+        let block = format!("{header}\n\nWorking on {name}.\n\n");
+        assert_eq!(plain.matches(&block).count(), 1, "{plain}");
+        let progress = timestamp_of(&log, &header);
+        let finished = timestamp_of(
+            &log,
+            &format!("task {task}: step '{name}' finished: success"),
         );
-        assert_eq!(plain.matches(&text).count(), 1, "{plain}");
-        assert_eq!(plain.matches(&tool).count(), 1, "{plain}");
-        let progress = timestamp_of(&log, text.trim_end());
-        let finished = timestamp_of(&log, &format!("task {task}: step '{name}' finished"));
         assert!(
             finished - progress >= TimeDelta::milliseconds(800),
             "{name}: progress {progress} is not logged before the step ends at {finished}"

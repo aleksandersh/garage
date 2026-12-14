@@ -291,7 +291,7 @@ impl<W: Worker> RunningJobs<W> {
                 let Some(id) = self.ids.remove(&err.id()) else {
                     return;
                 };
-                error!("job {id} crashed: {err}");
+                error!(task_id = %id, "job {id} crashed: {err}");
                 if self.crashed.insert(id) {
                     let worker = Arc::clone(&self.worker);
                     let stop = self.stop_requester.clone();

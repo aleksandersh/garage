@@ -7,7 +7,8 @@ subscription login, or a system command. A step without an executor only groups 
 step can run other steps right before and after it as hooks, and run only on a condition. A step can
 declare the properties it returns: it ends with an output object holding its result, a summary and
 those properties, which Garage saves in the task. A task can name the directory of its git worktree,
-and every step of the task then runs in that directory.
+and every step of the task then runs in that directory. The server prints what each step says and
+how it ends, and can keep every event of a task in its own log files.
 
 ## Architecture
 
@@ -25,11 +26,12 @@ The system has four parts:
 - **Runner** — polls storage for active tasks that are ready to run, resolves the next step for each
   task using the workflow, runs its hooks, checks its conditions, renders and executes step prompts
   and commands via the executor in the task's working directory, logs Claude's and Codex's progress
-  as it arrives, reads and validates step output objects, and writes results and returned properties
-  back to storage. Runs up to N tasks concurrently, each in its own Claude, Codex or command
-  process. Holds in-memory locks on the execution queues of running steps and postpones tasks that
-  cannot start yet. Receives storage configuration and stop/reload events as explicit parameters
-  from the CLI.
+  as it arrives, reads and validates step output objects, and writes results and returned
+  properties back to storage. Runs up to N tasks concurrently, each in its own Claude, Codex or
+  command process. Holds in-memory locks on the execution queues of running steps and postpones
+  tasks that cannot start yet. Receives storage configuration and stop/reload events as explicit
+  parameters from the CLI. Provides the logging layers that print the server output and write
+  every event of a task to the task's log files.
 - **CLI** — single `garage` binary that exposes the runner as the `run` subcommand and storage
   operations as `projects` and `tasks` subcommands. Reads all environment variables and owns
   keyboard/terminal handling (raw mode, stdin reading, double-Esc and standalone `r` detection),
@@ -41,8 +43,11 @@ The system has four parts:
 
 The single `garage` binary exposes the runner as the `run` subcommand and storage operations as
 `projects` and `tasks` subcommands. It reads all environment variables (`GARAGE_DB_URL`,
-`GARAGE_DB_MAX_CONNECTIONS`, `GARAGE_RUNNER_INTERVAL`, `GARAGE_RUNNER_CONCURRENCY`), constructs
-configuration structs, and passes them to libraries. It owns keyboard/terminal handling: switching
+`GARAGE_DB_MAX_CONNECTIONS`, `GARAGE_RUNNER_INTERVAL`, `GARAGE_RUNNER_CONCURRENCY`,
+`GARAGE_LOG_DIR`), constructs configuration structs, and passes them to libraries. For `garage run`
+it installs the logging layers of the runner (see Logging): the terminal layer and, when
+`GARAGE_LOG_DIR` is set and not empty, the task log layer built from a `LogConfig` holding that
+directory. It owns keyboard/terminal handling: switching
 to raw mode via `rustix::termios`, reading stdin on a dedicated thread, detecting double-Esc
 (standalone Esc bytes not part of escape sequences, pressed twice within a window) and standalone
 `r` presses. `SIGHUP` is not used because closing the terminal sends it to both the server and the
@@ -55,8 +60,8 @@ Binary: `garage` (crate: `garage-cli`)
 #### Garage runner
 
 The runner polls the storage for active tasks that are ready to run and runs them concurrently,
-oldest first. It receives a `StorageConfig` and an `EventSource` from the CLI — it does not read
-environment variables, handle signals, or interact with the terminal.
+oldest first. It receives a `StorageConfig`, a `LogConfig` and an `EventSource` from the CLI — it
+does not read environment variables, handle signals, or interact with the terminal.
 
 - The runner picks only `ACTIVE` tasks whose `next_process_at` is not later than the current time
   (see Processing delay).
@@ -535,7 +540,10 @@ A missing project directory still postpones the task before the target directory
 
 ##### Logging
 
-The server logs task lifecycle, step lifecycle and hook lifecycle lines. `<task>` is
+The server logs task lifecycle, step lifecycle and hook lifecycle lines. Each line starts with its
+timestamp (UTC, RFC 3339 with microseconds, e.g. `2026-12-14T13:22:24.789922Z`) followed by a
+space. Lines go to the server stderr (see Terminal output) and, when `GARAGE_LOG_DIR` is set, to the
+log files of their task (see Task log files). `<task>` is
 `task <id> '<name>'` or `task <id>` when the task has no name. `<outcome>` is the result of the
 step or hook: `success`, `exit code <n>`, `signal <n>`, `unknown exit status`, `interrupted`,
 `failed result` for a `failed` output object, `invalid output: <error>` for an output that does
@@ -548,10 +556,11 @@ is the step that lists the hook; for a nested hook, it is the hook that lists it
 - Step finishes: `<task>: step '<step>' finished: <outcome>`. It is logged when the step itself
   ends, before its `after` hooks run. For a step or hook that returns properties, the finish line is
   logged after the properties are saved, so a failed save shows as its outcome.
-- Step summary: `<task>: step '<step>' summary: <summary>`, or
-  `<task>: hook '<hook>' of step '<step>' summary: <summary>` for a hook. It is logged right before
-  the finish line of a step or hook with output properties whose output object has a summary, for
-  both `success` and `failed` results.
+- Step summary: a block (see Blocks) with the header `<task>: step '<step>' summary`, or
+  `<task>: hook '<hook>' of step '<step>' summary` for a hook, and the summary as its text. It is
+  logged right before the finish line of a step or hook with output properties whose output object
+  has a summary, for every executor and for both `success` and `failed` results. A blank summary
+  logs nothing.
 - Step skipped: `<task>: step '<step>' skipped: condition '<expression>' is false`.
 - Step condition error: `<task>: step '<step>' condition '<expression>' failed: <error>`.
 - Step crashes: `<task>: step '<step>' crashed`.
@@ -570,22 +579,25 @@ is the step that lists the hook; for a nested hook, it is the hook that lists it
 - Claude progress: every `claude` step and hook logs Claude's messages as they arrive, instead
   of printing its output after the step. `<unit>` is `step '<step>'`, or
   `hook '<hook>' of step '<step>'` for a hook, so each line names its task and step.
-    - Text message: `<task>: <unit> claude: <line>`, one log line per non-blank line of the text.
+    - Text message: a block (see Blocks) with the header `<task>: <unit>` and the text of a `text`
+      content block of an `assistant` event, one block per content block.
     - Tool call: `<task>: <unit> claude tool: <tool> <input>`, where `<input>` is the tool input as
-      compact JSON, cut to 200 characters followed by `...`.
+      compact JSON, cut to 200 characters followed by `...`. It is written to the task log files
+      only, never to the terminal (see Terminal output).
     - A stdout line that is not a JSON object is logged as a text message; other events (the
       system, user and result events) log nothing.
     - Claude stderr: `<task>: <unit> claude stderr: <line>`, one log line per non-blank line.
 - Codex progress: every `codex` step and hook logs Codex's events as they arrive, with the same
   `<unit>` as Claude progress.
-    - Message: `<task>: <unit> codex: <line>`, one log line per non-blank line of the text of an
-      `agent_message` item.
+    - Message: a block (see Blocks) with the header `<task>: <unit>` and the text of a completed
+      `agent_message` item, the final one included (for a step with output properties it holds the
+      output object as JSON).
     - Tool call: `<task>: <unit> codex tool: <type> <input>`, logged once per item when it starts
       (or when it completes, if it never started) for every item other than a message, reasoning,
       to-do list or error, e.g. `codex tool: command_execution {"command":"bash -lc ls"}`. `<type>`
       is the item type and `<input>` is the item as compact JSON without its `id`, `type`, `status`,
       `aggregated_output`, `exit_code`, `result` and `error`, cut to 200 characters followed by
-      `...`.
+      `...`. It is written to the task log files only, never to the terminal (see Terminal output).
     - Error: `<task>: <unit> codex error: <line>` for an `error` event, an `error` item and the
       error of a `turn.failed` event, one log line per non-blank line of its message. Codex reports
       the error of a failed turn only in its event stream.
@@ -594,7 +606,8 @@ is the step that lists the hook; for a nested hook, it is the hook that lists it
     - Codex stderr: `<task>: <unit> codex stderr: <line>`, one log line per non-blank line, so an
       error about a rejected model or effort reaches the log whichever stream Codex writes it to.
 - Command output header: `<task>: step '<step>' cmd output`, or
-  `<task>: hook '<hook>' of step '<step>' cmd output` for a hook.
+  `<task>: hook '<hook>' of step '<step>' cmd output` for a hook. It is followed by the stdout and
+  then the stderr of the command, as they are, without timestamps (see Step execution).
 - Target step passed: `<task>: finished, now FINISHED: target step '<target>' passed`.
 - Step failed: `<task>: finished, now CANCELLED: step '<step>' failed` for a failed `claude`,
   `codex` or `cmd` step process; `<task>: finished, now DRAFT: step '<step>' failed` for a failed
@@ -637,6 +650,67 @@ started. A dependency that passes, including a grouping step or a step skipped b
 not end the run; the next step continues the same run without a new task start line. After a
 restart, the first step of an active task begins a new run. A discarded result or a result that
 cannot be saved does not end the run.
+
+**Blocks.** An agent message (a Claude text message or a Codex message) and a step or hook summary
+are logged as one block:
+
+1. the header line, with the usual timestamp: `<task>: <unit>` for a message, without a `claude:`
+   or `codex:` suffix, and `<task>: <unit> summary` for a summary;
+2. one empty line;
+3. the text as the agent wrote it, line breaks and indentation kept, with leading and trailing blank
+   lines removed;
+4. one empty line.
+
+```
+2026-12-14T13:31:04.326248Z task 90 'x': step 'apply'
+
+Writing `UserSkillGrpcServiceTest` (task 1.4) now.
+
+```
+
+A message whose text is blank (empty or whitespace only) logs nothing. A block is logged as one
+event and written in one piece to the terminal and to the task log file, so the lines of another
+task are never interleaved with it.
+
+**Terminal output.** `garage run` writes every line to its stderr, with the timestamp dimmed unless
+the `NO_COLOR` environment variable is set, except:
+
+- `claude tool` and `codex tool` lines, which are not printed at all; they reach only the task log
+  files;
+- the stdout of a `cmd` step or hook, which is printed to the server stdout, and its stderr, which
+  is printed to the server stderr, both as they are, without timestamps.
+
+`claude stderr`, `codex stderr` and `codex error` lines, the error of a failed Codex turn included,
+are printed like other lines, one prefixed line per non-blank line.
+
+**Task log files.** When `GARAGE_LOG_DIR` is set and not empty, every line that belongs to a task is
+also written to the log files of that task in that directory: the lines printed to the terminal for
+the task, in the same format and with the same timestamp but without colours, the `claude tool` and
+`codex tool` lines hidden from the terminal, and the command output header with the stdout and
+stderr of `cmd` steps and hooks (a newline is added when an output does not end with one). Lines
+that belong to no task (e.g. `server started`, `workflow '<path>' loaded`, workflow reload errors,
+`failed to read tasks`) are printed to the terminal only. Without `GARAGE_LOG_DIR`, or with an
+empty value, no log file is written.
+
+- A log file is named `<task_id>_r<nnnnn>.log`, where `<nnnnn>` is the rotation number as five
+  digits starting at `00000`: `90_r00000.log`, `90_r00001.log`, ... for task 90. Files are written
+  and rotated by `flexi_logger` (`Naming::NumbersDirect`).
+- Rotation: when the current file of a task has grown past 10 MiB (10,485,760 bytes), the next line
+  of the task goes to the file with the next number. A line or block is never split between files,
+  so a file can pass 10 MiB by at most one line or block.
+- Files are appended to: after a server restart the lines of a task continue in its file with the
+  highest existing number, rotating as usual.
+- Garage never deletes, truncates or overwrites a log file: not on rotation, not when the server
+  starts, stops or reloads the workflow, and not when a task finishes, is cancelled or changes in any
+  other way.
+- A relative `GARAGE_LOG_DIR` is resolved against the current directory of the server. A missing
+  directory is created, parent directories included, when a task first logs a line.
+- A file of a task is opened when the task logs its first line in a step run and closed when the
+  step run ends.
+- A failure to create the directory or to open or write a log file does not fail, postpone or change
+  any task and does not stop the server: the lines are still printed to the terminal, and
+  `<timestamp> task <id>: failed to write the log file in '<dir>': <error>` is printed to the server
+  stderr once per step run. The next step run of the task tries again.
 
 ##### Step execution
 
@@ -723,8 +797,9 @@ The command runs with the project directory as its working directory, so
 `cmd = "./scripts/greeting.sh"` runs `<project directory>/scripts/greeting.sh`; when the task has
 `git.target_worktree`, it runs inside that directory instead (see Target worktree). It gets no input
 on stdin. Task overrides are ignored. After the command ends, its stdout is printed
-to the server stdout and its stderr to the server stderr, under the command output header; nothing
-is printed when both are empty. Output is not streamed while the command runs.
+to the server stdout and its stderr to the server stderr, under the command output header, and both
+are written to the task log files (see Logging); nothing is logged when both are empty. Output is
+not streamed while the command runs.
 
 - Exit code 0 is success: the step passes as described in Garage runner. For a step with output
   properties, its stdout must then hold a valid `success` output object (see Step output).
@@ -798,6 +873,8 @@ All environment variables are read by `garage-cli` and passed to libraries as co
 - `GARAGE_DB_MAX_CONNECTIONS` - max connections for reading sqlite db.
 - `GARAGE_RUNNER_INTERVAL` - (default `10`) interval of polling tasks in seconds.
 - `GARAGE_RUNNER_CONCURRENCY` - (default `5`) maximum number of tasks to run simultaneously.
+- `GARAGE_LOG_DIR` - (opt) directory of the task log files (see Logging), absolute or relative to
+  the current directory of the server. When it is missing or empty, no log file is written.
 
 #### Garage executor
 
@@ -1155,5 +1232,10 @@ yet; opening a database at version 4 changes neither its schema nor its rows.
 - Use `clap` library as a command line argument parser.
 - Use `sqlite` database and `sqlx` library to access the database.
 - Use `minijinja` library for templates.
-- Use `tracing` and `tracing-subscriber` for logging.
+- Use `tracing` and `tracing-subscriber` for logging: they create, timestamp, format and print every
+  log line. A per-layer filter keeps the `claude tool` and `codex tool` lines out of the terminal,
+  and a custom layer routes the lines of each task, found by its `task_id`, to its log files.
+- Use `flexi_logger` (0.32) only to write and rotate the task log files (`FileLogWriter` with
+  `Criterion::Size`, `Naming::NumbersDirect`, `Cleanup::Never` and `append`). It requires Rust 1.91,
+  the minimum `rust-version` of the workspace.
 - Use `rustix` for Unix system calls.

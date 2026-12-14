@@ -1,7 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::pin;
 use std::sync::{self, Arc};
@@ -21,14 +20,13 @@ use garage_workflow::{OutputProperty, Step, StepExecutor, Workflow};
 use minijinja::value::{Serde, ValueKind};
 use minijinja::{Environment, UndefinedBehavior};
 use serde_json::{Map, Value, json};
-use tokio::io::AsyncWriteExt;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc::UnboundedReceiver;
-use tracing::{error, info, warn};
+use tracing::{Instrument, error, info, warn};
 
+use crate::logging::{self, CMD_STDERR_TARGET, CMD_STDOUT_TARGET, TOOL_TARGET};
 use crate::output::{self, OutputError, StepOutput, StepResult, Summary};
 use crate::pool::{ReloadResult, Shutdown, StopRequester, Worker};
-use crate::progress::{ClaudeProgress, CodexProgress, Progress};
+use crate::progress::{ClaudeProgress, CodexProgress, Progress, Report};
 use crate::properties as task_properties;
 use crate::queues::{QueueLocks, Queues};
 use crate::step_run::{Condition, Next, StepRun, Unit};
@@ -50,7 +48,6 @@ pub struct Server {
     storage: Storage,
     templates: Templates,
     queues: Queues,
-    output: Mutex<()>,
     open_runs: sync::Mutex<HashSet<i64>>,
     running_units: sync::Mutex<HashMap<i64, RunningUnit>>,
 }
@@ -101,7 +98,6 @@ impl Server {
             storage,
             templates: Templates::new(),
             queues: Queues::default(),
-            output: Mutex::new(()),
             open_runs: sync::Mutex::new(HashSet::new()),
             running_units: sync::Mutex::new(HashMap::new()),
         }
@@ -148,7 +144,12 @@ impl Server {
                 .get(&task.project_id)
                 .ok_or(StorageError::ProjectNotFound(task.project_id))
                 .map(PathBuf::from)?;
-            if let Some(job) = self.prepare(task, target, &workflow, dir).await {
+            let span = logging::task_span(task.id);
+            if let Some(job) = self
+                .prepare(task, target, &workflow, dir)
+                .instrument(span)
+                .await
+            {
                 jobs.push(job);
             }
         }
@@ -384,8 +385,11 @@ impl Server {
         let outcome = self
             .execute(&label, unit, request, &declared, shutdown)
             .await;
-        if let Some(summary) = outcome.summary() {
-            info!("{label}: {unit} summary: {summary}");
+        if let Some(block) = outcome
+            .summary()
+            .and_then(|summary| logging::block(&format!("{label}: {unit} summary"), summary))
+        {
+            info!("{block}");
         }
         let finished = format!("{unit} finished: {outcome}");
         let stop = shutdown.stop_requester();
@@ -465,10 +469,8 @@ impl Server {
             Ok(output) => output,
             Err(err) => return Outcome::Failed(err.into()),
         };
-        if process == Process::Cmd
-            && let Err(err) = self.print_output(label, unit, &output).await
-        {
-            error!("{label}: failed to print {} output: {err}", process.name());
+        if process == Process::Cmd {
+            log_output(label, unit, &output);
         }
         if shutdown.is_cancelled() {
             return Outcome::Interrupted;
@@ -498,20 +500,6 @@ impl Server {
             Ok(returned) => Outcome::Returned(returned),
             Err(err) => Outcome::InvalidOutput(err),
         }
-    }
-
-    async fn print_output(&self, label: &str, unit: &Unit, output: &Output) -> io::Result<()> {
-        if output.stdout.is_empty() && output.stderr.is_empty() {
-            return Ok(());
-        }
-        let _printing = self.output.lock().await;
-        info!("{label}: {unit} {} output", Process::Cmd.name());
-        let mut stdout = tokio::io::stdout();
-        stdout.write_all(&output.stdout).await?;
-        stdout.flush().await?;
-        let mut stderr = tokio::io::stderr();
-        stderr.write_all(&output.stderr).await?;
-        stderr.flush().await
     }
 
     async fn settle(
@@ -788,8 +776,29 @@ fn log_progress(label: &str, unit: &Unit, progress: &mut Option<Progress>, line:
     let Some(progress) = progress else {
         return;
     };
-    for message in progress.read(line) {
-        info!("{label}: {unit} {message}");
+    for report in progress.read(line) {
+        match report {
+            Report::Message(text) => {
+                if let Some(block) = logging::block(&format!("{label}: {unit}"), &text) {
+                    info!("{block}");
+                }
+            }
+            Report::Tool(text) => info!(target: TOOL_TARGET, "{label}: {unit} {text}"),
+            Report::Line(text) => info!("{label}: {unit} {text}"),
+        }
+    }
+}
+
+fn log_output(label: &str, unit: &Unit, output: &Output) {
+    if output.stdout.is_empty() && output.stderr.is_empty() {
+        return;
+    }
+    info!("{label}: {unit} {} output", Process::Cmd.name());
+    if !output.stdout.is_empty() {
+        info!(target: CMD_STDOUT_TARGET, "{}", String::from_utf8_lossy(&output.stdout));
+    }
+    if !output.stderr.is_empty() {
+        info!(target: CMD_STDERR_TARGET, "{}", String::from_utf8_lossy(&output.stderr));
     }
 }
 
@@ -847,8 +856,10 @@ impl Worker for Server {
             first,
         } = job;
         self.set_running(task.id, run.main(), None);
+        let span = logging::task_span(task.id);
         let state = self
             .drive(&mut task, &mut run, &dir, first, &mut shutdown)
+            .instrument(span)
             .await;
         if state == RunState::Ended {
             self.open_runs
@@ -863,7 +874,9 @@ impl Worker for Server {
     }
 
     async fn job_crashed(&self, id: i64, stop: StopRequester) {
-        self.settle_crashed(id, &stop).await;
+        self.settle_crashed(id, &stop)
+            .instrument(logging::task_span(id))
+            .await;
     }
 
     fn reload(&self) -> ReloadResult {

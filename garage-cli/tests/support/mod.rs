@@ -45,7 +45,11 @@ printf '%s\n' "$prompt" >> "$dir/prompts"
 pwd -P >> "$dir/cwds"
 "#;
 const DB_VARS: [&str; 2] = [StorageConfig::URL_VAR, StorageConfig::MAX_CONNECTIONS_VAR];
-const RUNNER_VARS: [&str; 2] = ["GARAGE_RUNNER_INTERVAL", "GARAGE_RUNNER_CONCURRENCY"];
+const RUNNER_VARS: [&str; 3] = [
+    "GARAGE_RUNNER_INTERVAL",
+    "GARAGE_RUNNER_CONCURRENCY",
+    "GARAGE_LOG_DIR",
+];
 const TIMEOUT: Duration = Duration::from_secs(20);
 const POLL_INTERVAL: Duration = Duration::from_millis(10);
 

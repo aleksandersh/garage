@@ -15,6 +15,13 @@ const CODEX_TOOL_DETAILS: [&str; 7] = [
     "error",
 ];
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Report {
+    Message(String),
+    Tool(String),
+    Line(String),
+}
+
 #[derive(Debug)]
 pub enum Progress {
     Claude(ClaudeProgress),
@@ -22,7 +29,7 @@ pub enum Progress {
 }
 
 impl Progress {
-    pub fn read(&mut self, line: &Line) -> Vec<String> {
+    pub fn read(&mut self, line: &Line) -> Vec<Report> {
         match self {
             Self::Claude(progress) => progress.read(line),
             Self::Codex(progress) => progress.read(line),
@@ -36,10 +43,10 @@ pub struct ClaudeProgress {
 }
 
 impl ClaudeProgress {
-    pub fn read(&mut self, line: &Line) -> Vec<String> {
+    pub fn read(&mut self, line: &Line) -> Vec<Report> {
         if line.stream == Stream::Stderr {
             return non_blank(&line.text)
-                .map(|text| format!("claude stderr: {text}"))
+                .map(|text| Report::Line(format!("claude stderr: {text}")))
                 .collect();
         }
         match serde_json::from_str::<Value>(&line.text) {
@@ -51,9 +58,7 @@ impl ClaudeProgress {
                 }
                 _ => Vec::new(),
             },
-            _ => non_blank(&line.text)
-                .map(|text| format!("claude: {text}"))
-                .collect(),
+            _ => message(&line.text),
         }
     }
 
@@ -70,16 +75,14 @@ pub struct CodexProgress {
 }
 
 impl CodexProgress {
-    pub fn read(&mut self, line: &Line) -> Vec<String> {
+    pub fn read(&mut self, line: &Line) -> Vec<Report> {
         if line.stream == Stream::Stderr {
             return non_blank(&line.text)
-                .map(|text| format!("codex stderr: {text}"))
+                .map(|text| Report::Line(format!("codex stderr: {text}")))
                 .collect();
         }
         let Ok(Value::Object(event)) = serde_json::from_str::<Value>(&line.text) else {
-            return non_blank(&line.text)
-                .map(|text| format!("codex: {text}"))
-                .collect();
+            return message(&line.text);
         };
         let item = event.get("item").and_then(Value::as_object);
         match (event.get("type").and_then(Value::as_str), item) {
@@ -103,7 +106,7 @@ impl CodexProgress {
         self.final_message
     }
 
-    fn started(&mut self, item: &Map<String, Value>) -> Vec<String> {
+    fn started(&mut self, item: &Map<String, Value>) -> Vec<Report> {
         match item_type(item) {
             "agent_message" | "error" => Vec::new(),
             kind if CODEX_HIDDEN_ITEMS.contains(&kind) => Vec::new(),
@@ -116,14 +119,12 @@ impl CodexProgress {
         }
     }
 
-    fn completed(&mut self, item: &Map<String, Value>) -> Vec<String> {
+    fn completed(&mut self, item: &Map<String, Value>) -> Vec<Report> {
         match item_type(item) {
             "agent_message" => {
                 let text = item.get("text").and_then(Value::as_str).unwrap_or("");
                 self.final_message = Some(text.to_owned());
-                non_blank(text)
-                    .map(|text| format!("codex: {text}"))
-                    .collect()
+                message(text)
             }
             "error" => error_lines(&error_message(&Value::Object(item.clone()))),
             kind if CODEX_HIDDEN_ITEMS.contains(&kind) => Vec::new(),
@@ -146,17 +147,17 @@ fn item_type(item: &Map<String, Value>) -> &str {
     item.get("type").and_then(Value::as_str).unwrap_or("?")
 }
 
-fn tool_line(item: &Map<String, Value>) -> String {
+fn tool_line(item: &Map<String, Value>) -> Report {
     let input: Map<String, Value> = item
         .iter()
         .filter(|(key, _)| !CODEX_TOOL_DETAILS.contains(&key.as_str()))
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect();
-    format!(
+    Report::Tool(format!(
         "codex tool: {} {}",
         item_type(item),
         shorten(&Value::Object(input).to_string())
-    )
+    ))
 }
 
 fn error_message(error: &Value) -> String {
@@ -166,14 +167,22 @@ fn error_message(error: &Value) -> String {
     }
 }
 
-fn error_lines(message: &str) -> Vec<String> {
-    let lines: Vec<String> = non_blank(message)
-        .map(|text| format!("codex error: {text}"))
+fn error_lines(message: &str) -> Vec<Report> {
+    let lines: Vec<Report> = non_blank(message)
+        .map(|text| Report::Line(format!("codex error: {text}")))
         .collect();
     if lines.is_empty() {
-        vec!["codex error".to_owned()]
+        vec![Report::Line("codex error".to_owned())]
     } else {
         lines
+    }
+}
+
+fn message(text: &str) -> Vec<Report> {
+    if text.trim().is_empty() {
+        Vec::new()
+    } else {
+        vec![Report::Message(text.to_owned())]
     }
 }
 
@@ -181,7 +190,7 @@ fn non_blank(text: &str) -> impl Iterator<Item = &str> {
     text.lines().filter(|line| !line.trim().is_empty())
 }
 
-fn assistant_lines(event: &serde_json::Map<String, Value>) -> Vec<String> {
+fn assistant_lines(event: &serde_json::Map<String, Value>) -> Vec<Report> {
     let Some(content) = event
         .get("message")
         .and_then(|message| message.get("content"))
@@ -194,14 +203,14 @@ fn assistant_lines(event: &serde_json::Map<String, Value>) -> Vec<String> {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 let text = block.get("text").and_then(Value::as_str).unwrap_or("");
-                lines.extend(non_blank(text).map(|text| format!("claude: {text}")));
+                lines.extend(message(text));
             }
             Some("tool_use") => {
                 let name = block.get("name").and_then(Value::as_str).unwrap_or("?");
                 let input = block.get("input").map_or_else(String::new, |input| {
                     format!(" {}", shorten(&input.to_string()))
                 });
-                lines.push(format!("claude tool: {name}{input}"));
+                lines.push(Report::Tool(format!("claude tool: {name}{input}")));
             }
             _ => {}
         }
@@ -229,12 +238,12 @@ mod tests {
         }
     }
 
-    fn read(progress: &mut ClaudeProgress, event: &Value) -> Vec<String> {
+    fn read(progress: &mut ClaudeProgress, event: &Value) -> Vec<Report> {
         progress.read(&stdout(&event.to_string()))
     }
 
     #[test]
-    fn logs_text_messages_line_by_line_and_tool_calls() {
+    fn reports_text_messages_whole_and_tool_calls() {
         let mut progress = ClaudeProgress::default();
 
         let lines = read(
@@ -252,9 +261,8 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "claude: Reading the PRD.",
-                "claude: Then writing code.",
-                r#"claude tool: Bash {"command":"ls"}"#,
+                Report::Message("Reading the PRD.\n\nThen writing code.".to_owned()),
+                Report::Tool(r#"claude tool: Bash {"command":"ls"}"#.to_owned()),
             ]
         );
     }
@@ -272,7 +280,10 @@ mod tests {
         );
 
         let expected = format!("{{\"content\":\"{}", "x".repeat(MAX_TOOL_INPUT - 12));
-        assert_eq!(lines, [format!("claude tool: Write {expected}...")]);
+        assert_eq!(
+            lines,
+            [Report::Tool(format!("claude tool: Write {expected}..."))]
+        );
     }
 
     #[test]
@@ -284,7 +295,7 @@ mod tests {
             json!({"type": "user", "message": {"content": [{"type": "tool_result", "content": "secret"}]}}),
             json!({"type": "result", "subtype": "success", "result": "Done."}),
         ] {
-            assert_eq!(read(&mut progress, &event), Vec::<String>::new(), "{event}");
+            assert_eq!(read(&mut progress, &event), [], "{event}");
         }
     }
 
@@ -327,27 +338,48 @@ mod tests {
     }
 
     #[test]
-    fn plain_lines_and_stderr_are_logged_as_they_are() {
+    fn plain_lines_are_messages_and_stderr_lines_are_prefixed() {
         let mut progress = ClaudeProgress::default();
 
-        assert_eq!(progress.read(&stdout("hello")), ["claude: hello"]);
-        assert_eq!(progress.read(&stdout("  ")), Vec::<String>::new());
-        assert_eq!(progress.read(&stdout("[1, 2]")), ["claude: [1, 2]"]);
+        assert_eq!(
+            progress.read(&stdout("hello")),
+            [Report::Message("hello".to_owned())]
+        );
+        assert_eq!(progress.read(&stdout("  ")), []);
+        assert_eq!(
+            progress.read(&stdout("[1, 2]")),
+            [Report::Message("[1, 2]".to_owned())]
+        );
         assert_eq!(
             progress.read(&Line {
                 stream: Stream::Stderr,
                 text: "warning".to_owned(),
             }),
-            ["claude stderr: warning"]
+            [Report::Line("claude stderr: warning".to_owned())]
         );
     }
 
-    fn codex(progress: &mut CodexProgress, event: &Value) -> Vec<String> {
+    #[test]
+    fn blank_text_messages_report_nothing() {
+        let mut progress = ClaudeProgress::default();
+
+        let lines = read(
+            &mut progress,
+            &json!({"type": "assistant", "message": {"content": [
+                {"type": "text", "text": " \n\t\n"},
+                {"type": "text", "text": ""},
+            ]}}),
+        );
+
+        assert_eq!(lines, []);
+    }
+
+    fn codex(progress: &mut CodexProgress, event: &Value) -> Vec<Report> {
         progress.read(&stdout(&event.to_string()))
     }
 
     #[test]
-    fn codex_messages_are_logged_line_by_line_and_the_last_one_is_kept() {
+    fn codex_messages_are_reported_whole_and_the_last_one_is_kept() {
         let mut progress = CodexProgress::default();
 
         let first = codex(
@@ -359,8 +391,14 @@ mod tests {
             &json!({"type": "item.completed", "item": {"id": "item_3", "type": "agent_message", "text": "{\"result\":\"success\"}"}}),
         );
 
-        assert_eq!(first, ["codex: Reading.", "codex: Done soon."]);
-        assert_eq!(last, [r#"codex: {"result":"success"}"#]);
+        assert_eq!(
+            first,
+            [Report::Message("Reading.\n\nDone soon.".to_owned())]
+        );
+        assert_eq!(
+            last,
+            [Report::Message(r#"{"result":"success"}"#.to_owned())]
+        );
         assert_eq!(progress.turn_error(), None);
         assert_eq!(
             progress.final_message().as_deref(),
@@ -388,12 +426,17 @@ mod tests {
 
         assert_eq!(
             started,
-            [r#"codex tool: command_execution {"command":"bash -lc ls"}"#]
+            [Report::Tool(
+                r#"codex tool: command_execution {"command":"bash -lc ls"}"#.to_owned()
+            )]
         );
-        assert_eq!(completed, Vec::<String>::new());
+        assert_eq!(completed, []);
         assert_eq!(
             file_change,
-            [r#"codex tool: file_change {"changes":[{"kind":"update","path":"a.rs"}]}"#]
+            [Report::Tool(
+                r#"codex tool: file_change {"changes":[{"kind":"update","path":"a.rs"}]}"#
+                    .to_owned()
+            )]
         );
     }
 
@@ -410,7 +453,9 @@ mod tests {
         let expected = format!("{{\"command\":\"{}", "x".repeat(MAX_TOOL_INPUT - 12));
         assert_eq!(
             lines,
-            [format!("codex tool: command_execution {expected}...")]
+            [Report::Tool(format!(
+                "codex tool: command_execution {expected}..."
+            ))]
         );
     }
 
@@ -431,9 +476,20 @@ mod tests {
             &json!({"type": "turn.failed", "error": {"message": "model 'm9' is not supported"}}),
         );
 
-        assert_eq!(error, ["codex error: stream disconnected"]);
-        assert_eq!(item, ["codex error: command failed"]);
-        assert_eq!(failed, ["codex error: model 'm9' is not supported"]);
+        assert_eq!(
+            error,
+            [Report::Line("codex error: stream disconnected".to_owned())]
+        );
+        assert_eq!(
+            item,
+            [Report::Line("codex error: command failed".to_owned())]
+        );
+        assert_eq!(
+            failed,
+            [Report::Line(
+                "codex error: model 'm9' is not supported".to_owned()
+            )]
+        );
         assert_eq!(progress.turn_error(), Some("model 'm9' is not supported"));
     }
 
@@ -449,32 +505,44 @@ mod tests {
             json!({"type": "item.started", "item": {"id": "t", "type": "todo_list", "items": []}}),
             json!({"type": "item.updated", "item": {"id": "t", "type": "todo_list", "items": []}}),
         ] {
-            assert_eq!(
-                codex(&mut progress, &event),
-                Vec::<String>::new(),
-                "{event}"
-            );
+            assert_eq!(codex(&mut progress, &event), [], "{event}");
         }
         assert_eq!(progress.turn_error(), None);
         assert_eq!(progress.final_message(), None);
     }
 
     #[test]
-    fn plain_codex_lines_and_stderr_are_logged_as_they_are() {
+    fn plain_codex_lines_are_messages_and_stderr_lines_are_prefixed() {
         let mut progress = CodexProgress::default();
 
-        assert_eq!(progress.read(&stdout("hello")), ["codex: hello"]);
-        assert_eq!(progress.read(&stdout(" ")), Vec::<String>::new());
+        assert_eq!(
+            progress.read(&stdout("hello")),
+            [Report::Message("hello".to_owned())]
+        );
+        assert_eq!(progress.read(&stdout(" ")), []);
         assert_eq!(
             progress.read(&Line {
                 stream: Stream::Stderr,
                 text: "Error: unknown model 'm9'\n\n  try again".to_owned(),
             }),
             [
-                "codex stderr: Error: unknown model 'm9'",
-                "codex stderr:   try again"
+                Report::Line("codex stderr: Error: unknown model 'm9'".to_owned()),
+                Report::Line("codex stderr:   try again".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn blank_codex_messages_report_nothing_but_are_kept() {
+        let mut progress = CodexProgress::default();
+
+        let lines = codex(
+            &mut progress,
+            &json!({"type": "item.completed", "item": {"id": "m", "type": "agent_message", "text": "\n  \n"}}),
+        );
+
+        assert_eq!(lines, []);
+        assert_eq!(progress.final_message().as_deref(), Some("\n  \n"));
     }
 
     #[test]
@@ -482,7 +550,15 @@ mod tests {
         let mut claude = Progress::Claude(ClaudeProgress::default());
         let mut codex = Progress::Codex(CodexProgress::default());
 
-        assert_eq!(claude.read(&stdout("hi")), ["claude: hi"]);
-        assert_eq!(codex.read(&stdout("hi")), ["codex: hi"]);
+        assert_eq!(
+            claude.read(&stdout("{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}")),
+            [Report::Message("hi".to_owned())]
+        );
+        assert_eq!(
+            codex.read(&stdout(
+                "{\"type\":\"item.started\",\"item\":{\"id\":\"1\",\"type\":\"web_search\"}}"
+            )),
+            [Report::Tool("codex tool: web_search {}".to_owned())]
+        );
     }
 }

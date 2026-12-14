@@ -12,14 +12,18 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use garage_common::{NewProject, ProjectFilter, StorageConfig};
-use garage_runner::RunnerConfig;
+use garage_runner::{LogConfig, RunnerConfig};
 use garage_storage::Storage;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 use crate::commands::{ProjectCommand, TaskCommand};
 use crate::output::{ProjectJson, TaskJson};
 
 const INTERVAL_VAR: &str = "GARAGE_RUNNER_INTERVAL";
 const CONCURRENCY_VAR: &str = "GARAGE_RUNNER_CONCURRENCY";
+const LOG_DIR_VAR: &str = "GARAGE_LOG_DIR";
 const DEFAULT_INTERVAL: u64 = 10;
 const DEFAULT_CONCURRENCY: usize = 5;
 
@@ -80,10 +84,11 @@ async fn run(command: Command) -> anyhow::Result<()> {
 }
 
 async fn run_server(args: RunArgs) -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_target(false)
-        .with_level(false)
+    let log_config = read_log_config();
+    tracing_subscriber::registry()
+        .with(LevelFilter::INFO)
+        .with(garage_runner::terminal_layer())
+        .with(garage_runner::task_log_layer(&log_config))
         .init();
     let interval = parse_env::<NonZeroU64>(
         INTERVAL_VAR,
@@ -173,6 +178,14 @@ fn read_storage_config() -> anyhow::Result<StorageConfig> {
         }
     }
     Ok(config)
+}
+
+fn read_log_config() -> LogConfig {
+    LogConfig {
+        dir: env::var_os(LOG_DIR_VAR)
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from),
+    }
 }
 
 fn parse_env<T: FromStr>(name: &str, default: T) -> anyhow::Result<T> {

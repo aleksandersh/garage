@@ -199,6 +199,7 @@ Set these environment variables:
 - `GARAGE_DB_MAX_CONNECTIONS` — max connections for reading SQLite database
 - `GARAGE_RUNNER_INTERVAL` — polling interval in seconds (default `10`)
 - `GARAGE_RUNNER_CONCURRENCY` — maximum number of concurrent tasks (default `5`)
+- `GARAGE_LOG_DIR` — directory of the per-task log files (no log files when missing or empty)
 
 ## Contribution
 
